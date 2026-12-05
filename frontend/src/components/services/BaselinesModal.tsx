@@ -20,25 +20,25 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [recalculating, setRecalculating] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const currentKey = `${serviceName}:${timeWindow}`;
+  const currentKey = `${activeNamespace}:${serviceName}:${timeWindow}`;
   const loading = loadedKey !== currentKey;
 
   const fetchBaselines = useCallback(async () => {
     setError(null);
     try {
-      const data = await api.getBaselines(serviceName, timeWindow);
+      const data = await api.getBaselines(serviceName, activeNamespace, timeWindow);
       setBaselines(data);
     } catch (err: any) {
       setError(err.message);
     } finally {
-      setLoadedKey(`${serviceName}:${timeWindow}`);
+      setLoadedKey(`${activeNamespace}:${serviceName}:${timeWindow}`);
     }
-  }, [serviceName, timeWindow]);
+  }, [activeNamespace, serviceName, timeWindow]);
 
   useEffect(() => {
     let active = true;
-    const key = `${serviceName}:${timeWindow}`;
-    api.getBaselines(serviceName, timeWindow)
+    const key = `${activeNamespace}:${serviceName}:${timeWindow}`;
+    api.getBaselines(serviceName, activeNamespace, timeWindow)
       .then((data) => {
         if (!active) return;
         setBaselines(data);
@@ -53,7 +53,7 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
     return () => {
       active = false;
     };
-  }, [serviceName, timeWindow]);
+  }, [activeNamespace, serviceName, timeWindow]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

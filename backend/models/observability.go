@@ -71,11 +71,12 @@ type Service struct {
 	Language string `json:"language,omitempty"`
 	// RED metrics sourced from OBI via Prometheus or borrowed from a topology
 	// edge. Zero when there was no measurement in the requested window.
-	Rate          float64 `json:"rate"`
-	ErrorRate     float64 `json:"errorRate"`
-	LatencyP95    float64 `json:"latencyP95"`
-	RateSource    string  `json:"rateSource,omitempty"`
-	LatencySource string  `json:"latencySource,omitempty"`
+	Rate            float64 `json:"rate"`
+	ErrorRate       float64 `json:"errorRate"`
+	LatencyP95      float64 `json:"latencyP95"`
+	RateSource      string  `json:"rateSource,omitempty"`
+	ErrorRateSource string  `json:"errorRateSource,omitempty"`
+	LatencySource   string  `json:"latencySource,omitempty"`
 }
 
 type Endpoint struct {

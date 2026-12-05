@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"github.com/gin-gonic/gin"
 	prometheus "github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/models"
@@ -11,7 +12,7 @@ import (
 
 func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 	name := c.Param("name")
-	if !validNamespace(name) {
+	if !validServiceName(name) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "service name must be a valid Kubernetes name"})
 		return
 	}
@@ -66,88 +67,102 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 		}
 	}
 
-	// 1. HTTP request rate from Prometheus (server or client calling this service)
-	if rateData, err := h.promClient.GetEndpointMetrics(c.Request.Context(), namespace, name, window); err == nil {
-		for _, r := range parseMetricEntries(rateData) {
+	if h.promClient != nil {
+		reqCtx := c.Request.Context()
+		quantiles := []struct {
+			q     string
+			get   func(ep *models.Endpoint) float64
+			field func(ep *models.Endpoint, v float64)
+		}{
+			{"0.5", func(ep *models.Endpoint) float64 { return ep.LatencyP50 }, func(ep *models.Endpoint, v float64) { ep.LatencyP50 = v }},
+			{"0.95", func(ep *models.Endpoint) float64 { return ep.LatencyP95 }, func(ep *models.Endpoint, v float64) { ep.LatencyP95 = v }},
+			{"0.99", func(ep *models.Endpoint) float64 { return ep.LatencyP99 }, func(ep *models.Endpoint, v float64) { ep.LatencyP99 = v }},
+		}
+
+		// Execute all independent PromQL queries concurrently:
+		// 0..5 = rates & errors (HTTP, RPC, DB); 6..14 = 3 quantiles x (HTTP, RPC, DB).
+		queries := make([]func() (json.RawMessage, error), 0, 6+len(quantiles)*3)
+		queries = append(queries,
+			func() (json.RawMessage, error) { return h.promClient.GetEndpointMetrics(reqCtx, namespace, name, window) },
+			func() (json.RawMessage, error) {
+				return h.promClient.GetEndpointRPCMetrics(reqCtx, namespace, name, window, knownServices)
+			},
+			func() (json.RawMessage, error) { return h.promClient.GetEndpointErrors(reqCtx, namespace, name, window) },
+			func() (json.RawMessage, error) {
+				return h.promClient.GetEndpointRPCErrors(reqCtx, namespace, name, window, knownServices)
+			},
+			func() (json.RawMessage, error) { return h.promClient.GetEndpointDBMetrics(reqCtx, namespace, name, window) },
+			func() (json.RawMessage, error) { return h.promClient.GetEndpointDBErrors(reqCtx, namespace, name, window) },
+		)
+		for _, q := range quantiles {
+			qVal := q.q
+			queries = append(queries,
+				func() (json.RawMessage, error) {
+					return h.promClient.GetEndpointLatency(reqCtx, namespace, name, window, qVal)
+				},
+				func() (json.RawMessage, error) {
+					return h.promClient.GetEndpointRPCLatency(reqCtx, namespace, name, window, qVal)
+				},
+				func() (json.RawMessage, error) {
+					return h.promClient.GetEndpointDBLatency(reqCtx, namespace, name, window, qVal)
+				},
+			)
+		}
+		results := prometheus.FetchParallel(queries...)
+
+		// 1. HTTP request rate
+		for _, r := range parseMetricEntries(results[0]) {
 			ep := getEndpoint(r)
 			ep.Rate += entryValue(r)
 			if ep.Rate > 0 {
 				ep.RateSource = models.SourceMetrics
 			}
 		}
-	}
-
-	// 2. gRPC call rate from Prometheus (server or client calling this service)
-	if data, err := h.promClient.GetEndpointRPCMetrics(c.Request.Context(), namespace, name, window, knownServices); err == nil {
-		for _, r := range parseMetricEntries(data) {
+		// 2. gRPC call rate
+		for _, r := range parseMetricEntries(results[1]) {
 			ep := getEndpoint(r)
 			ep.Rate += entryValue(r)
 			if ep.Rate > 0 {
 				ep.RateSource = models.SourceMetrics
 			}
 		}
-	}
-
-	// 3. Error rates
-	if data, err := h.promClient.GetEndpointErrors(c.Request.Context(), namespace, name, window); err == nil {
-		for _, r := range parseMetricEntries(data) {
+		// 3. Error rates (HTTP & RPC)
+		for _, r := range parseMetricEntries(results[2]) {
 			ep := getEndpoint(r)
 			ep.ErrorRate = entryValue(r)
 			ep.ErrorRateSource = models.SourceMetrics
 		}
-	}
-	if data, err := h.promClient.GetEndpointRPCErrors(c.Request.Context(), namespace, name, window, knownServices); err == nil {
-		for _, r := range parseMetricEntries(data) {
+		for _, r := range parseMetricEntries(results[3]) {
 			ep := getEndpoint(r)
 			ep.ErrorRate += entryValue(r)
 			ep.ErrorRateSource = models.SourceMetrics
 		}
-	}
-
-	// 3b. Datastore operations (Redis RESP, SQL, Mongo) as observed by the
-	// callers targeting this datastore. All values are client-observed: the
-	// db_server histogram mis-pairs operations on persistent connections.
-	if rateData, err := h.promClient.GetEndpointDBMetrics(c.Request.Context(), namespace, name, window); err == nil {
-		for _, r := range parseMetricEntries(rateData) {
+		// 3b. Datastore operations (client-observed)
+		for _, r := range parseMetricEntries(results[4]) {
 			ep := getEndpoint(r)
 			ep.Rate += entryValue(r)
 			if ep.Rate > 0 {
 				ep.RateSource = models.SourceClientObserved
 			}
 		}
-	}
-	if data, err := h.promClient.GetEndpointDBErrors(c.Request.Context(), namespace, name, window); err == nil {
-		for _, r := range parseMetricEntries(data) {
+		for _, r := range parseMetricEntries(results[5]) {
 			ep := getEndpoint(r)
 			if v := entryValue(r); v > 0 {
 				ep.ErrorRate = v
 				ep.ErrorRateSource = models.SourceClientObserved
 			}
 		}
-	}
-
-	// 4. Latency quantiles
-	quantiles := []struct {
-		q     string
-		get   func(ep *models.Endpoint) float64
-		field func(ep *models.Endpoint, v float64)
-	}{
-		{"0.5", func(ep *models.Endpoint) float64 { return ep.LatencyP50 }, func(ep *models.Endpoint, v float64) { ep.LatencyP50 = v }},
-		{"0.95", func(ep *models.Endpoint) float64 { return ep.LatencyP95 }, func(ep *models.Endpoint, v float64) { ep.LatencyP95 = v }},
-		{"0.99", func(ep *models.Endpoint) float64 { return ep.LatencyP99 }, func(ep *models.Endpoint, v float64) { ep.LatencyP99 = v }},
-	}
-	for _, q := range quantiles {
-		if data, err := h.promClient.GetEndpointLatency(c.Request.Context(), namespace, name, window, q.q); err == nil {
-			for _, r := range parseMetricEntries(data) {
+		// 4. Latency quantiles
+		for i, q := range quantiles {
+			base := 6 + i*3
+			for _, r := range parseMetricEntries(results[base]) {
 				ep := getEndpoint(r)
 				if v := entryValue(r); v > 0 {
 					q.field(ep, v)
 					ep.LatencySource = models.SourceMetrics
 				}
 			}
-		}
-		if data, err := h.promClient.GetEndpointRPCLatency(c.Request.Context(), namespace, name, window, q.q); err == nil {
-			for _, r := range parseMetricEntries(data) {
+			for _, r := range parseMetricEntries(results[base+1]) {
 				if resolved := prometheus.ResolveRPCTarget(name, r.Metric["rpc_method"], knownServices); !strings.EqualFold(resolved, name) {
 					continue
 				}
@@ -159,9 +174,7 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 					}
 				}
 			}
-		}
-		if data, err := h.promClient.GetEndpointDBLatency(c.Request.Context(), namespace, name, window, q.q); err == nil {
-			for _, r := range parseMetricEntries(data) {
+			for _, r := range parseMetricEntries(results[base+2]) {
 				ep := getEndpoint(r)
 				if q.get(ep) == 0 {
 					if v := entryValue(r); v > 0 {

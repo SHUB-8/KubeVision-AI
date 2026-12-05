@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, Terminal } from 'lucide-react';
 import { api } from '../../services/api';
+import { useApp } from '../../context/useApp';
 import { TraceLogs } from '../../types/api';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 
@@ -38,6 +39,7 @@ const formatTime = (ns: string): string => {
 const SUSPICIOUS = /(\berror\b|\bfail(ed|ure)?\b|\bexception\b|\bpanic\b|\bdenied\b|\brefused\b|\btimeout\b|code:\s*[45]\d\d|status["']?\s*[:=]\s*["']?[45]\d\d|\bat\s+process\.)/i;
 
 export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose }) => {
+  const { activeNamespace } = useApp();
   const [data, setData] = useState<TraceLogs | null>(null);
   const [loadedTraceId, setLoadedTraceId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -54,7 +56,7 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
 
   useEffect(() => {
     let mounted = true;
-    api.getTraceLogs(traceId)
+    api.getTraceLogs(traceId, activeNamespace || undefined)
       .then((result) => {
         if (mounted) {
           setData(result);
@@ -73,7 +75,7 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
     return () => {
       mounted = false;
     };
-  }, [traceId]);
+  }, [traceId, activeNamespace]);
 
   const windowSeconds =
     data && data.endNs > data.startNs ? Math.round((data.endNs - data.startNs) / 1_000_000_000) : 0;

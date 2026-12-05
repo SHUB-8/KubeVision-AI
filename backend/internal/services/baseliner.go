@@ -45,8 +45,9 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 			if !ok {
 				continue
 			}
-			key := fmt.Sprintf("baseline:%s:rate:%s", svc, window)
+			key := fmt.Sprintf("baseline:%s:%s:rate:%s", namespace, svc, window)
 			baseline := models.Baseline{
+				Namespace: namespace,
 				Service:   svc,
 				Endpoint:  "/",
 				Metric:    "rate",
@@ -100,8 +101,9 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 		}
 
 		for svc, value := range svcLatencies {
-			key := fmt.Sprintf("baseline:%s:latency_%s:%s", svc, q.name, window)
+			key := fmt.Sprintf("baseline:%s:%s:latency_%s:%s", namespace, svc, q.name, window)
 			baseline := models.Baseline{
+				Namespace: namespace,
 				Service:   svc,
 				Endpoint:  "/",
 				Metric:    fmt.Sprintf("latency_%s", q.name),
@@ -117,16 +119,22 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 	return nil
 }
 
-func (b *Baseliner) GetBaselines(service, window string) ([]models.Baseline, error) {
-	prefix := fmt.Sprintf("baseline:%s:", service)
+func (b *Baseliner) GetBaselines(namespace, service, window string) ([]models.Baseline, error) {
+	prefix := fmt.Sprintf("baseline:%s:%s:", namespace, service)
+	if namespace == "" {
+		prefix = "baseline:"
+	}
 	data, err := b.store.List(prefix)
 	if err != nil {
 		return nil, err
 	}
-	var baselines []models.Baseline
+	baselines := []models.Baseline{}
 	for _, raw := range data {
 		var bl models.Baseline
 		if err := json.Unmarshal(raw, &bl); err != nil {
+			continue
+		}
+		if bl.Service != service {
 			continue
 		}
 		if window != "" && bl.Window != window {

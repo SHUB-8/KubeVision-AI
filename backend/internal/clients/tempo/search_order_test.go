@@ -1,7 +1,12 @@
 package tempo
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/kubevision/backend/models"
@@ -69,5 +74,43 @@ func TestCandidateStartUnixNanoParsesTempoMetadata(t *testing.T) {
 	}
 	if got := candidateStartUnixNano(tempoTrace{StartTimeUnixNano: "garbage"}); got != 0 {
 		t.Fatalf("invalid metadata should sort last, got %d", got)
+	}
+}
+
+func TestSearchTracesScopesByNamespaceInTraceQL(t *testing.T) {
+	var seenQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/search" {
+			seenQuery = r.URL.Query().Get("q")
+			_ = json.NewEncoder(w).Encode(searchResponse{Traces: []tempoTrace{}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	_, err := c.SearchTraces(context.Background(), "payments", "api", 10, 0, 0, "", "5ms")
+	if err != nil {
+		t.Fatalf("SearchTraces: %v", err)
+	}
+	if !strings.Contains(seenQuery, `resource.k8s.namespace.name = "payments"`) {
+		t.Fatalf("expected namespace filter in TraceQL query, got %q", seenQuery)
+	}
+	if !strings.Contains(seenQuery, `span.rpc.method =~ "(?i)(^|.*[./])`) {
+		t.Fatalf("expected rpc.method fallback in TraceQL query, got %q", seenQuery)
+	}
+}
+
+func TestGetTraceChecksHTTPStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "trace not found", http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	_, err := c.GetTrace(context.Background(), "0123456789abcdef0123456789abcdef")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Fatalf("expected HTTP 404 error, got %v", err)
 	}
 }

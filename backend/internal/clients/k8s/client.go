@@ -195,6 +195,42 @@ func (c *Client) GetClusterInfo(ctx context.Context) (*models.ClusterInfo, error
 	}, nil
 }
 
+func IsSystemNamespace(namespace string) bool {
+	switch namespace {
+	case "kube-system", "kube-public", "kube-node-lease", "monitoring":
+		return true
+	default:
+		return false
+	}
+}
+
+func FilterUserNamespaces(namespaces []string, keep ...string) []string {
+	keepSet := make(map[string]struct{}, len(keep))
+	for _, ns := range keep {
+		if ns != "" {
+			keepSet[ns] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{}, len(namespaces))
+	out := make([]string, 0, len(namespaces))
+	for _, ns := range namespaces {
+		if ns == "" {
+			continue
+		}
+		if IsSystemNamespace(ns) {
+			if _, ok := keepSet[ns]; !ok {
+				continue
+			}
+		}
+		if _, ok := seen[ns]; ok {
+			continue
+		}
+		seen[ns] = struct{}{}
+		out = append(out, ns)
+	}
+	return out
+}
+
 func (c *Client) GetNamespaces(ctx context.Context) ([]string, error) {
 	reqCtx, cancel := c.ctx(ctx)
 	defer cancel()
@@ -209,6 +245,19 @@ func (c *Client) GetNamespaces(ctx context.Context) ([]string, error) {
 		names = append(names, ns.Name)
 	}
 	return names, nil
+}
+
+// WatchAllWarningEvents watches Kubernetes Warning events across the whole
+// cluster, optionally skipping system/observability namespaces.
+func (c *Client) WatchAllWarningEvents(ctx context.Context, skipSystem bool, onWarning func(*corev1.Event)) error {
+	return c.watchWarningEventScopes(ctx, []string{corev1.NamespaceAll}, func(event *corev1.Event) {
+		if skipSystem && IsSystemNamespace(event.Namespace) {
+			return
+		}
+		if onWarning != nil {
+			onWarning(event)
+		}
+	})
 }
 
 // WatchWarningEvents persists only Warning events. Informer updates are
@@ -230,11 +279,14 @@ func (c *Client) WatchWarningEvents(ctx context.Context, namespaces []string, on
 	if len(unique) == 0 {
 		return fmt.Errorf("no namespaces configured for Kubernetes Event watching")
 	}
+	return c.watchWarningEventScopes(ctx, unique, onWarning)
+}
 
-	informers := make([]cache.SharedIndexInformer, 0, len(unique))
-	for _, namespace := range unique {
+func (c *Client) watchWarningEventScopes(ctx context.Context, scopes []string, onWarning func(*corev1.Event)) error {
+	informers := make([]cache.SharedIndexInformer, 0, len(scopes))
+	for _, scope := range scopes {
 		listWatch := cache.NewFilteredListWatchFromClient(
-			c.clientset.CoreV1().RESTClient(), "events", namespace,
+			c.clientset.CoreV1().RESTClient(), "events", scope,
 			func(*metav1.ListOptions) {},
 		)
 		informer := cache.NewSharedIndexInformer(listWatch, &corev1.Event{}, 0, cache.Indexers{})
@@ -249,7 +301,7 @@ func (c *Client) WatchWarningEvents(ctx context.Context, namespaces []string, on
 			AddFunc:    writeWarning,
 			UpdateFunc: func(_, newObj interface{}) { writeWarning(newObj) },
 		}); err != nil {
-			return fmt.Errorf("register Kubernetes Event informer for namespace %q: %w", namespace, err)
+			return fmt.Errorf("register Kubernetes Event informer for scope %q: %w", scope, err)
 		}
 		informers = append(informers, informer)
 	}
@@ -267,7 +319,7 @@ func (c *Client) WatchWarningEvents(ctx context.Context, namespaces []string, on
 		}
 		return fmt.Errorf("Kubernetes Event informer cache failed to sync")
 	}
-	slog.Info("Kubernetes Warning Event informers synchronized", "namespaces", unique)
+	slog.Info("Kubernetes Warning Event informers synchronized", "scopes", scopes)
 	<-ctx.Done()
 	return ctx.Err()
 }

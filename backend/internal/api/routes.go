@@ -19,6 +19,7 @@ import (
 type RouteConfig struct {
 	DefaultNamespace   string
 	ObservedNamespaces []string
+	DynamicNamespaces  bool
 	APIToken           string
 	AllowedOrigins     []string
 }
@@ -36,7 +37,7 @@ func SetupRoutes(ctx context.Context, store *storage.Store, k8sClient *k8s.Clien
 	// is the difference between a 750 kB and a ~250 kB first load.
 	router.Use(gzip.Gzip(gzip.DefaultCompression))
 
-	handlers := NewHandlers(store, k8sClient, promClient, lokiClient, tempoClient, config.DefaultNamespace, config.ObservedNamespaces)
+	handlers := NewHandlers(store, k8sClient, promClient, lokiClient, tempoClient, config.DefaultNamespace, config.ObservedNamespaces, config.DynamicNamespaces)
 	// Baselines are stored only when calculated; without this every Baselines
 	// view is empty after a backend restart until someone clicks recalculate.
 	recalcCtx := ctx

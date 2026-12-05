@@ -80,8 +80,9 @@ export const api = {
     return handleResponse<Endpoint[]>(res).then((d) => d ?? []);
   },
 
-  async getBaselines(serviceName: string, window?: string): Promise<Baseline[]> {
+  async getBaselines(serviceName: string, namespace?: string, window?: string): Promise<Baseline[]> {
     const params = new URLSearchParams();
+    if (namespace) params.set('namespace', namespace);
     if (window) params.set('window', window);
     const res = await fetch(`${BASE_URL}/services/${encodeURIComponent(serviceName)}/baselines?${params.toString()}`);
     return handleResponse<Baseline[]>(res).then((d) => d ?? []);
@@ -102,9 +103,11 @@ export const api = {
     limit: number = 25,
     window?: string,
     status?: string,
-    minDurationMs?: number
+    minDurationMs?: number,
+    namespace?: string
   ): Promise<Trace[]> {
     const params = new URLSearchParams();
+    if (namespace) params.set('namespace', namespace);
     if (serviceName) params.set('serviceName', serviceName);
     params.set('limit', limit.toString());
     if (window) params.set('window', window);
@@ -121,8 +124,11 @@ export const api = {
     return handleResponse<Trace>(res);
   },
 
-  async getTraceLogs(traceId: string): Promise<TraceLogs> {
-    const res = await fetch(`${BASE_URL}/traces/${encodeURIComponent(traceId)}/logs`);
+  async getTraceLogs(traceId: string, namespace?: string): Promise<TraceLogs> {
+    const params = new URLSearchParams();
+    if (namespace) params.set('namespace', namespace);
+    const qs = params.toString();
+    const res = await fetch(`${BASE_URL}/traces/${encodeURIComponent(traceId)}/logs${qs ? `?${qs}` : ''}`);
     return handleResponse<TraceLogs>(res);
   },
 

@@ -29,6 +29,8 @@ const TIME_SCOPED_TABS: ReadonlySet<string> = new Set([
   'events',
 ]);
 
+const DNS1123_LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
 /**
  * Slim status bar: telemetry store health on the left, global query
  * controls on the right. Brand and navigation live in the sidebar.
@@ -42,9 +44,11 @@ export const Header: React.FC = () => {
     setTimeWindow,
     refreshInterval,
     setRefreshInterval,
+    refreshCount,
     triggerRefresh,
     lastRefreshed,
     health,
+    addToast,
   } = useApp();
 
   const windowApplies = TIME_SCOPED_TABS.has(activeTab);
@@ -56,14 +60,18 @@ export const Header: React.FC = () => {
   const nsDropdownRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    let active = true;
     api.getNamespaces()
       .then((nsList) => {
-        if (nsList && nsList.length > 0) {
+        if (active && nsList && nsList.length > 0) {
           setClusterNamespaces(nsList);
         }
       })
       .catch(() => {});
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [refreshCount, showNsDropdown]);
 
   useEffect(() => {
     if (!showNsDropdown) return;
@@ -182,7 +190,12 @@ export const Header: React.FC = () => {
                   onChange={(e) => setCustomNsInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && customNsInput.trim()) {
-                      setActiveNamespace(customNsInput.trim());
+                      const nextNs = customNsInput.trim();
+                      if (!DNS1123_LABEL.test(nextNs)) {
+                        addToast('error', `Invalid Kubernetes namespace "${nextNs}"`);
+                        return;
+                      }
+                      setActiveNamespace(nextNs);
                       setCustomNsInput('');
                       setShowNsDropdown(false);
                     }

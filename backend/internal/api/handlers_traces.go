@@ -48,11 +48,22 @@ func parseTraceWindow(w string) (time.Duration, error) {
 }
 
 func (h *Handlers) SearchTraces(c *gin.Context) {
+	namespace := c.Query("namespace")
+	if namespace != "" {
+		if !validNamespace(namespace) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "namespace must be a valid Kubernetes namespace name"})
+			return
+		}
+		if !h.namespaceAllowed(namespace) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "namespace is not in the configured observed namespace list"})
+			return
+		}
+	}
 	serviceName := c.Query("serviceName")
 	if serviceName == "" {
 		serviceName = c.Query("service")
 	}
-	if serviceName != "" && !validNamespace(serviceName) {
+	if serviceName != "" && !validServiceName(serviceName) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "service name must be a valid Kubernetes name"})
 		return
 	}
@@ -94,7 +105,7 @@ func (h *Handlers) SearchTraces(c *gin.Context) {
 			}
 		}
 	}
-	traces, err := h.tempoClient.SearchTraces(c.Request.Context(), serviceName, limit, startSec, endSec, status, minDuration)
+	traces, err := h.tempoClient.SearchTraces(c.Request.Context(), namespace, serviceName, limit, startSec, endSec, status, minDuration)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

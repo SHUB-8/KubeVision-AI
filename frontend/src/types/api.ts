@@ -69,6 +69,7 @@ export interface Service {
   errorRate: number;
   latencyP95: number;
   rateSource?: MetricSource;
+  errorRateSource?: MetricSource;
   latencySource?: MetricSource;
 }
 
@@ -239,6 +240,7 @@ export interface UISettings {
 }
 
 export interface Baseline {
+  namespace?: string;
   service: string;
   endpoint: string;
   metric: string;

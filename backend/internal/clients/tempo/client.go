@@ -188,7 +188,7 @@ func isSystemOrHealthSpan(s models.Span) bool {
 	return false
 }
 
-func (c *Client) SearchTraces(ctx context.Context, serviceName string, limit int, startSec, endSec int64, status string, minDuration string) ([]models.Trace, error) {
+func (c *Client) SearchTraces(ctx context.Context, namespace string, serviceName string, limit int, startSec, endSec int64, status string, minDuration string) ([]models.Trace, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -210,10 +210,16 @@ func (c *Client) SearchTraces(ctx context.Context, serviceName string, limit int
 		// TraceQL is Tempo's native query engine: it handles exact resource attribute scoping,
 		// duration comparisons (span duration and trace duration), and status filters.
 		var conditions []string
+		if namespace != "" {
+			conditions = append(conditions, fmt.Sprintf(`resource.k8s.namespace.name = %q`, namespace))
+		}
 		if serviceName != "" {
-			// Match server spans on the service OR caller spans explicitly targeting the service (e.g. frontend -> currencyservice)
-			serviceFilter := fmt.Sprintf(`(resource.service.name = %q || span.peer.service = %q || span.server.address =~ "(?i)%s.*")`,
-				serviceName, serviceName, regexp.QuoteMeta(serviceName))
+			// Match server spans on the service OR caller spans targeting the service
+			// (including gRPC client spans where server.address is omitted or
+			// mislabeled on dial failures and only rpc.method names the target).
+			rpcPattern := strings.ReplaceAll(regexp.QuoteMeta(serviceName), `\-`, `[-_]?`)
+			serviceFilter := fmt.Sprintf(`(resource.service.name = %q || span.peer.service = %q || span.server.address =~ "(?i)%s.*" || span.rpc.method =~ "(?i)(^|.*[./])%s(/.*|$)")`,
+				serviceName, serviceName, regexp.QuoteMeta(serviceName), rpcPattern)
 			conditions = append(conditions, serviceFilter)
 		}
 
@@ -271,8 +277,15 @@ func (c *Client) SearchTraces(ctx context.Context, serviceName string, limit int
 		if err != nil && params.Get("q") != "" {
 			// Fallback: If TraceQL syntax failed, try legacy tag search
 			fallbackParams := url.Values{}
+			var tags []string
+			if namespace != "" {
+				tags = append(tags, fmt.Sprintf("k8s.namespace.name=%s", namespace))
+			}
 			if serviceName != "" {
-				fallbackParams.Set("tags", fmt.Sprintf("service.name=%s", serviceName))
+				tags = append(tags, fmt.Sprintf("service.name=%s", serviceName))
+			}
+			if len(tags) > 0 {
+				fallbackParams.Set("tags", strings.Join(tags, " "))
 			}
 			fallbackParams.Set("limit", strconv.Itoa(fetchLimit))
 			if minDur != "" {
@@ -515,6 +528,9 @@ func (c *Client) GetTrace(ctx context.Context, traceID string) ([]models.Span, e
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("tempo returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var traceResp traceResponse

@@ -72,3 +72,22 @@ func TestDetectProtocolFromPort(t *testing.T) {
 		t.Errorf("expected Redis (RESP), got %q", got)
 	}
 }
+
+func TestFilterUserNamespaces(t *testing.T) {
+	input := []string{"kube-system", "monitoring", "default", "boutique", "my-app", "kube-public", "kube-node-lease", "boutique"}
+	got := FilterUserNamespaces(input)
+	want := []string{"default", "boutique", "my-app"}
+	if len(got) != len(want) {
+		t.Fatalf("FilterUserNamespaces = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	kept := FilterUserNamespaces([]string{"monitoring", "boutique"}, "monitoring")
+	if len(kept) != 2 || kept[0] != "monitoring" {
+		t.Errorf("expected keep list to retain monitoring, got %v", kept)
+	}
+}

@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/gin-gonic/gin"
+	"github.com/kubevision/backend/internal/clients/k8s"
 	"github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/models"
 	"log/slog"
@@ -115,10 +117,32 @@ func (h *Handlers) GetClusterInfo(c *gin.Context) {
 }
 
 func (h *Handlers) GetNamespaces(c *gin.Context) {
-	c.JSON(http.StatusOK, h.namespaceList())
+	c.JSON(http.StatusOK, h.activeNamespaces(c.Request.Context()))
 }
 
-func (h *Handlers) namespaceList() []string {
+func (h *Handlers) activeNamespaces(ctx context.Context) []string {
+	if !h.dynamicNamespaces && len(h.observedNamespaces) > 0 {
+		return append([]string(nil), h.observedNamespaces...)
+	}
+	if h.k8sClient != nil {
+		if list, err := h.k8sClient.GetNamespaces(ctx); err == nil {
+			filtered := k8s.FilterUserNamespaces(list, h.defaultNamespace)
+			if len(filtered) > 0 {
+				sort.Slice(filtered, func(i, j int) bool {
+					if filtered[i] == h.defaultNamespace {
+						return true
+					}
+					if filtered[j] == h.defaultNamespace {
+						return false
+					}
+					return filtered[i] < filtered[j]
+				})
+				return filtered
+			}
+		} else {
+			slog.Warn("could not list cluster namespaces, falling back to configured defaults", "error", err)
+		}
+	}
 	if len(h.observedNamespaces) > 0 {
 		return append([]string(nil), h.observedNamespaces...)
 	}
@@ -127,8 +151,12 @@ func (h *Handlers) namespaceList() []string {
 
 func (h *Handlers) GetBaselines(c *gin.Context) {
 	service := c.Param("name")
+	namespace, ok := h.requestNamespace(c)
+	if !ok {
+		return
+	}
 	window := c.Query("window")
-	if !validNamespace(service) {
+	if !validServiceName(service) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "service name must be a valid Kubernetes name"})
 		return
 	}
@@ -136,7 +164,7 @@ func (h *Handlers) GetBaselines(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "window must be a valid Prometheus duration"})
 		return
 	}
-	baselines, err := h.baseliner.GetBaselines(service, window)
+	baselines, err := h.baseliner.GetBaselines(namespace, service, window)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

@@ -55,9 +55,20 @@ func main() {
 	if defaultNamespace == "" {
 		defaultNamespace = models.DefaultNamespace
 	}
-	observedNamespaces, defaultNamespace, err := parseObservedNamespaces(os.Getenv("OBSERVED_NAMESPACES"), defaultNamespace)
-	if err != nil {
-		log.Fatalf("Invalid observed namespace configuration: %v", err)
+	if len(validation.IsDNS1123Label(defaultNamespace)) != 0 {
+		log.Fatalf("Invalid OBSERVED_NAMESPACE %q: must be a valid Kubernetes namespace", defaultNamespace)
+	}
+	rawObserved := strings.TrimSpace(os.Getenv("OBSERVED_NAMESPACES"))
+	dynamicNamespaces := rawObserved == "" || rawObserved == "*"
+	var observedNamespaces []string
+	if dynamicNamespaces {
+		observedNamespaces = []string{defaultNamespace}
+	} else {
+		var err error
+		observedNamespaces, defaultNamespace, err = parseObservedNamespaces(rawObserved, defaultNamespace)
+		if err != nil {
+			log.Fatalf("Invalid observed namespace configuration: %v", err)
+		}
 	}
 
 	clusterName := os.Getenv("CLUSTER_NAME")
@@ -69,7 +80,11 @@ func main() {
 	log.Printf("Prometheus: %s", promURL)
 	log.Printf("Loki:       %s", lokiURL)
 	log.Printf("Tempo:      %s", tempoURL)
-	log.Printf("Namespaces: %s", strings.Join(observedNamespaces, ","))
+	if dynamicNamespaces {
+		log.Printf("Namespaces: * (cluster-wide user namespaces; default=%s)", defaultNamespace)
+	} else {
+		log.Printf("Namespaces: %s", strings.Join(observedNamespaces, ","))
+	}
 
 	mode := strings.ToLower(strings.TrimSpace(os.Getenv("KUBEVISION_MODE")))
 	if mode == "" {
@@ -130,13 +145,19 @@ func main() {
 		background.Add(1)
 		go func() {
 			defer background.Done()
-			err := k8sClient.WatchWarningEvents(runCtx, observedNamespaces, func(event *corev1.Event) {
+			persistWarning := func(event *corev1.Event) {
 				record := k8s.EventRecord(event)
 				key := fmt.Sprintf("event:k8s:%s:%s", record.Namespace, record.UID)
 				if err := store.SetWithTTL(key, record, storage.DefaultRetentionTTL); err != nil {
 					log.Printf("WARN failed to persist Kubernetes Warning Event %s/%s: %v", record.Namespace, record.Name, err)
 				}
-			})
+			}
+			var err error
+			if dynamicNamespaces {
+				err = k8sClient.WatchAllWarningEvents(runCtx, true, persistWarning)
+			} else {
+				err = k8sClient.WatchWarningEvents(runCtx, observedNamespaces, persistWarning)
+			}
 			if err != nil && err != context.Canceled {
 				log.Printf("WARN Kubernetes Warning Event informer stopped: %v", err)
 			}
@@ -146,6 +167,7 @@ func main() {
 	router := api.SetupRoutes(runCtx, store, k8sClient, promClient, lokiClient, tempoClient, api.RouteConfig{
 		DefaultNamespace:   defaultNamespace,
 		ObservedNamespaces: observedNamespaces,
+		DynamicNamespaces:  dynamicNamespaces,
 		APIToken:           apiToken,
 		AllowedOrigins:     allowedOrigins,
 	})

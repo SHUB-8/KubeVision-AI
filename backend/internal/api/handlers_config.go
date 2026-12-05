@@ -12,7 +12,7 @@ func (h *Handlers) GetConfig(c *gin.Context) {
 	if err != nil {
 		settings = defaultSettings(h.defaultNamespace)
 	}
-	if !validNamespace(settings.Namespace) || (len(h.observedNamespaces) > 0 && !containsNamespace(h.observedNamespaces, settings.Namespace)) {
+	if !validNamespace(settings.Namespace) || !h.namespaceAllowed(settings.Namespace) {
 		settings.Namespace = h.defaultNamespace
 	}
 	if !validWindow(settings.TimeWindow) {
@@ -27,7 +27,7 @@ func (h *Handlers) UpdateConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if !validNamespace(settings.Namespace) || (len(h.observedNamespaces) > 0 && !containsNamespace(h.observedNamespaces, settings.Namespace)) {
+	if !validNamespace(settings.Namespace) || !h.namespaceAllowed(settings.Namespace) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "namespace must be one of the configured observed namespaces"})
 		return
 	}

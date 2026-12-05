@@ -21,6 +21,7 @@ type Handlers struct {
 	store              *storage.Store
 	defaultNamespace   string
 	observedNamespaces []string
+	dynamicNamespaces  bool
 	k8sClient          *k8s.Client
 	promClient         *prometheus.Client
 	lokiClient         *loki.Client
@@ -30,11 +31,12 @@ type Handlers struct {
 }
 
 func NewHandlers(store *storage.Store, k8sClient *k8s.Client, promClient *prometheus.Client,
-	lokiClient *loki.Client, tempoClient *tempo.Client, defaultNamespace string, observedNamespaces []string) *Handlers {
+	lokiClient *loki.Client, tempoClient *tempo.Client, defaultNamespace string, observedNamespaces []string, dynamicNamespaces bool) *Handlers {
 	return &Handlers{
 		store:              store,
 		defaultNamespace:   defaultNamespace,
 		observedNamespaces: append([]string(nil), observedNamespaces...),
+		dynamicNamespaces:  dynamicNamespaces,
 		k8sClient:          k8sClient,
 		promClient:         promClient,
 		lokiClient:         lokiClient,
@@ -51,11 +53,8 @@ func NewHandlers(store *storage.Store, k8sClient *k8s.Client, promClient *promet
 // then on every tick.
 func (h *Handlers) StartBaselineAutoRecalc(ctx context.Context, interval time.Duration) {
 	windows := []string{"5m", "15m", "1h"}
-	namespaces := h.observedNamespaces
-	if len(namespaces) == 0 {
-		namespaces = []string{h.defaultNamespace}
-	}
 	recalc := func() {
+		namespaces := h.activeNamespaces(ctx)
 		for _, ns := range namespaces {
 			for _, w := range windows {
 				if err := h.baseliner.CalculateBaselines(ctx, ns, w); err != nil {
@@ -88,17 +87,64 @@ type cachedResponseEntry struct {
 	expires time.Time
 }
 
-var responseCache sync.Map // string -> cachedResponseEntry
+const maxResponseCacheEntries = 128
+
+type ttlResponseCache struct {
+	mu      sync.Mutex
+	entries map[string]cachedResponseEntry
+}
+
+func (c *ttlResponseCache) get(key string) ([]byte, bool) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	if !now.Before(e.expires) {
+		delete(c.entries, key)
+		return nil, false
+	}
+	return e.body, true
+}
+
+func (c *ttlResponseCache) set(key string, body []byte, ttl time.Duration) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]cachedResponseEntry)
+	}
+	for k, e := range c.entries {
+		if !now.Before(e.expires) {
+			delete(c.entries, k)
+		}
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxResponseCacheEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range c.entries {
+			if oldestKey == "" || e.expires.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expires
+			}
+		}
+		if oldestKey != "" {
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = cachedResponseEntry{body: body, expires: now.Add(ttl)}
+}
+
+var responseCache = &ttlResponseCache{entries: make(map[string]cachedResponseEntry)}
 
 // serveCachedJSON serves the cached body for key when fresh; otherwise
 // computes it, caches the marshalled body, and serves that.
 func serveCachedJSON(c *gin.Context, key string, ttl time.Duration, compute func() (any, error)) {
-	if entry, ok := responseCache.Load(key); ok {
-		e := entry.(cachedResponseEntry)
-		if time.Now().Before(e.expires) {
-			c.Data(http.StatusOK, "application/json; charset=utf-8", e.body)
-			return
-		}
+	if body, ok := responseCache.get(key); ok {
+		c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+		return
 	}
 	payload, err := compute()
 	if err != nil {
@@ -111,8 +157,15 @@ func serveCachedJSON(c *gin.Context, key string, ttl time.Duration, compute func
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	responseCache.Store(key, cachedResponseEntry{body: body, expires: time.Now().Add(ttl)})
+	responseCache.set(key, body, ttl)
 	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+}
+
+func (h *Handlers) namespaceAllowed(namespace string) bool {
+	if h.dynamicNamespaces || len(h.observedNamespaces) == 0 {
+		return true
+	}
+	return containsNamespace(h.observedNamespaces, namespace)
 }
 
 func (h *Handlers) requestNamespace(c *gin.Context) (string, bool) {
@@ -121,7 +174,7 @@ func (h *Handlers) requestNamespace(c *gin.Context) (string, bool) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "namespace must be a valid Kubernetes namespace name"})
 		return "", false
 	}
-	if len(h.observedNamespaces) > 0 && !containsNamespace(h.observedNamespaces, namespace) {
+	if !h.namespaceAllowed(namespace) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "namespace is not in the configured observed namespace list"})
 		return "", false
 	}

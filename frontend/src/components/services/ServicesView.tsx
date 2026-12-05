@@ -293,7 +293,10 @@ export const ServicesView: React.FC = () => {
             const isHighLatency = svc.latencyP95 > latencyWarningThreshold;
             const isCriticalLatency = svc.latencyP95 > latencyCriticalThreshold;
             const hasRate = svc.rate > 0;
-            const hasMeasuredRate = hasRate && svc.rateSource === 'metrics';
+            const hasMeasuredError =
+              (hasRate && svc.rateSource === 'metrics') ||
+              svc.errorRateSource === 'metrics' ||
+              svc.errorRateSource === 'client-observed';
             const hasLatency = svc.latencyP95 > 0;
 
             return (
@@ -372,7 +375,7 @@ export const ServicesView: React.FC = () => {
                       </span>
                       <span
                         className={`text-sm font-semibold ${
-                          !hasMeasuredRate
+                          !hasMeasuredError
                             ? 'text-slate-400'
                             : isCriticalError
                               ? 'text-rose-400'
@@ -380,9 +383,12 @@ export const ServicesView: React.FC = () => {
                                 ? 'text-amber-400'
                                 : 'text-slate-300'
                         }`}
-                        title={hasMeasuredRate ? undefined : NO_METRIC_HINT}
+                        title={hasMeasuredError ? undefined : NO_METRIC_HINT}
                       >
-                        {hasMeasuredRate ? formatErrorRate(svc.errorRate) : 'no data'}
+                        {hasMeasuredError ? formatErrorRate(svc.errorRate) : 'no data'}
+                        {hasMeasuredError && svc.errorRateSource === 'client-observed' && (
+                          <span className="ml-1 text-[9px] text-slate-400">{sourceLabel(svc.errorRateSource)}</span>
+                        )}
                       </span>
                     </div>
 

@@ -122,6 +122,7 @@ func (h *Handlers) GetServices(c *gin.Context) {
 			for _, r := range parseMetricEntries(results[1]) {
 				if svc, ok := serviceMap[prometheus.MetricServiceName(r.Metric)]; ok {
 					svc.ErrorRate = entryValue(r)
+					svc.ErrorRateSource = models.SourceMetrics
 				}
 			}
 			// gRPC services have no HTTP series; their error rate and latency come
@@ -129,6 +130,7 @@ func (h *Handlers) GetServices(c *gin.Context) {
 			for _, r := range parseMetricEntries(results[2]) {
 				if svc, ok := serviceMap[prometheus.MetricServiceName(r.Metric)]; ok {
 					svc.ErrorRate += entryValue(r)
+					svc.ErrorRateSource = models.SourceMetrics
 				}
 			}
 			for _, r := range parseMetricEntries(results[3]) {
@@ -169,6 +171,7 @@ func (h *Handlers) GetServices(c *gin.Context) {
 				if svc, ok := serviceMap[serverAddr]; ok && svc.ErrorRate == 0 {
 					if v := entryValue(r); v > 0 {
 						svc.ErrorRate = v
+						svc.ErrorRateSource = models.SourceClientObserved
 					}
 				}
 			}
@@ -179,13 +182,10 @@ func (h *Handlers) GetServices(c *gin.Context) {
 		if h.topologySvc != nil {
 			var topo *models.Topology
 			topoKey := "topology:" + namespace + ":" + window
-			if entry, ok := responseCache.Load(topoKey); ok {
-				e := entry.(cachedResponseEntry)
-				if time.Now().Before(e.expires) {
-					var cachedTopo models.Topology
-					if err := json.Unmarshal(e.body, &cachedTopo); err == nil {
-						topo = &cachedTopo
-					}
+			if body, ok := responseCache.get(topoKey); ok {
+				var cachedTopo models.Topology
+				if err := json.Unmarshal(body, &cachedTopo); err == nil {
+					topo = &cachedTopo
 				}
 			}
 			if topo == nil {

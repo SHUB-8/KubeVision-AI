@@ -114,7 +114,8 @@ export const TracesView: React.FC = () => {
         limit,
         timeWindow || undefined,
         statusFilter || undefined,
-        minDurMs > 0 ? minDurMs : undefined
+        minDurMs > 0 ? minDurMs : undefined,
+        activeNamespace || undefined
       );
       if (seq !== requestSeq.current) return;
       setTraces(data);
@@ -133,12 +134,12 @@ export const TracesView: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedService]);
 
-  // Filter/limit/window/minDuration changes reload visibly; the auto-refresh tick refetches
+  // Filter/limit/window/minDuration/namespace changes reload visibly; the auto-refresh tick refetches
   // in the background so the table never flashes back to a spinner.
   useEffect(() => {
     fetchTraces();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedService, limit, timeWindow, statusFilter, minDurMs]);
+  }, [debouncedService, limit, timeWindow, statusFilter, minDurMs, activeNamespace]);
 
   useEffect(() => {
     if (isFirstRender.current) {

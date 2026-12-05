@@ -36,6 +36,7 @@ type DisplaySettings struct {
 }
 
 type Baseline struct {
+	Namespace string  `json:"namespace,omitempty"`
 	Service   string  `json:"service"`
 	Endpoint  string  `json:"endpoint"`
 	Metric    string  `json:"metric"`
