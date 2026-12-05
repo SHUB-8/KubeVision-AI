@@ -1,5 +1,5 @@
 import React from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp } from '../../context/useApp';
 import { CheckCircle2, AlertTriangle, XCircle, Info, X } from 'lucide-react';
 
 export const ToastContainer: React.FC = () => {
@@ -33,7 +33,8 @@ export const ToastContainer: React.FC = () => {
             <div className="flex-1 text-sm font-medium leading-relaxed">{toast.message}</div>
             <button
               onClick={() => removeToast(toast.id)}
-              className="text-slate-400 hover:text-slate-200 p-1 rounded-lg hover:bg-white/5 transition"
+              className="text-slate-400 hover:text-slate-200 p-1 rounded-sm hover:bg-white/5 transition"
+              aria-label="Dismiss notification"
             >
               <X className="w-4 h-4" />
             </button>

@@ -2,12 +2,12 @@ import React, { memo } from 'react';
 import { Handle, Position, NodeProps } from '@xyflow/react';
 import { AlertTriangle } from 'lucide-react';
 import type { MetricSource } from '../../types/api';
-import { formatBytesRate, formatErrorRate } from '../../lib/format';
-import { languageLabel } from '../common/LanguageBadge';
+import { formatBytesRate, formatErrorRate, languageLabel } from '../../lib/format';
 
 interface ServiceNodeData {
   label: string;
   type: string;
+  directionRole?: 'service' | 'client' | 'egress';
   namespace: string;
   protocol?: string;
   language?: string;
@@ -22,12 +22,15 @@ interface ServiceNodeData {
   onFailingTraces?: () => void;
   /** 'origin' started the cascade, 'inherited' only passed it on. */
   errorRole?: 'origin' | 'inherited';
-  /** For an inherited service: the downstream service that failed first. */
+  /** For an inherited service: the downstream service(s) that failed first. */
   errorCause?: string;
+  errorCauses?: string[];
   onFocusCause?: () => void;
   replicas?: number;
   ready?: number;
   selected?: boolean;
+  latencyWarningThreshold?: number;
+  showAnnotations?: boolean;
 }
 
 export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
@@ -36,19 +39,21 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
   const isCrossNamespace = nodeData.type === 'cross-namespace';
   const isOutgoingEgress = isExternal && (nodeData.label === 'outgoing' || nodeData.label.includes('outgoing'));
   const hasErrors = (nodeData.errorRate || 0) > 0;
-  const isHighLatency = (nodeData.latencyP95 || 0) > 0.5;
+  const latencyThreshold = nodeData.latencyWarningThreshold ?? 0.5;
+  const showAnnotations = nodeData.showAnnotations ?? true;
+  const isHighLatency = (nodeData.latencyP95 || 0) > latencyThreshold;
 
   let borderColor = 'border-slate-700/80 hover:border-cyan-500/60';
 
   if (isExternal) {
     borderColor = 'border-slate-600 border-dashed hover:border-slate-400';
   } else if (isCrossNamespace) {
-    borderColor = 'border-violet-500/60 border-dashed hover:border-violet-300';
+    borderColor = 'border-cyan-500/50 border-dashed hover:border-cyan-300';
   } else if (hasErrors) {
     // Only the service that started the cascade gets the full-strength border;
     // victims stay visible but subordinate.
     borderColor = nodeData.errorRole === 'inherited' ? 'border-rose-400/40' : 'border-rose-500/80';
-  } else if (isHighLatency) {
+  } else if (showAnnotations && isHighLatency) {
     borderColor = 'border-amber-500/80';
   } else if (selected) {
     borderColor = 'border-cyan-400 ring-2 ring-cyan-500/30';
@@ -92,7 +97,7 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
 
   return (
     <div
-      className={`group relative w-60 rounded-md bg-slate-900/95 border p-4 transition-all duration-200 cursor-pointer ${borderColor}`}
+      className={`group relative w-64 rounded-md bg-slate-900/95 border p-4 transition-colors duration-150 cursor-pointer ${borderColor}`}
     >
       {/* Target Handles (incoming) */}
       <Handle
@@ -113,13 +118,13 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
         id="source-right"
         type="source"
         position={Position.Right}
-        className="!bg-indigo-400 !w-2.5 !h-2.5 !border-slate-950"
+        className="!bg-slate-400 !w-2.5 !h-2.5 !border-slate-950"
       />
       <Handle
         id="source-bottom"
         type="source"
         position={Position.Bottom}
-        className="!bg-indigo-400 !w-2.5 !h-2.5 !border-slate-950"
+        className="!bg-slate-400 !w-2.5 !h-2.5 !border-slate-950"
       />
 
       {/* Top row: Name and workload / boundary label */}
@@ -129,7 +134,7 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
             className="font-semibold text-sm text-slate-100 truncate tracking-tight"
             title={
               isOutgoingEgress
-                ? 'External egress traffic leaving the cluster (e.g. cloud metadata queries, external APIs, third-party services)'
+                ? 'External egress traffic leaving the cluster'
                 : nodeData.label
             }
           >
@@ -138,7 +143,7 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
           {nodeData.language && (
             <span
               title={`Runtime language reported by telemetry for ${nodeData.label}: ${nodeData.language}`}
-              className="shrink-0 px-1 py-px rounded bg-slate-800 border border-slate-700 text-[9px] leading-4 text-violet-300 font-mono"
+              className="shrink-0 px-1 py-px rounded-sm bg-slate-800 border border-slate-700 text-[9px] leading-4 text-slate-300 font-mono"
             >
               {languageLabel(nodeData.language)}
             </span>
@@ -146,20 +151,28 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
         </div>
 
         {isExternal || isCrossNamespace ? (
-          <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border font-medium shrink-0 ${
+          <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded-sm border font-medium shrink-0 ${
             isCrossNamespace
-              ? 'border-violet-500/30 bg-violet-500/10 text-violet-300'
+              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
               : 'border-slate-600 bg-slate-800 text-slate-400'
           }`}>
             {isCrossNamespace ? nodeData.namespace || 'cross-namespace' : 'external'}
           </span>
         ) : nodeData.replicas !== undefined ? (
-          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-slate-700/80 bg-slate-800/80 text-slate-300 font-medium flex items-center gap-1 shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-sm border border-slate-700/80 bg-slate-800/80 text-slate-300 font-medium flex items-center gap-1 shrink-0">
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                (nodeData.ready ?? 0) === 0 && nodeData.replicas > 0
+                  ? 'bg-rose-400'
+                  : (nodeData.ready ?? 0) < nodeData.replicas
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-400'
+              }`}
+            />
             {nodeData.ready ?? 0}/{nodeData.replicas}
           </span>
         ) : (
-          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-slate-700/80 bg-slate-800/80 text-slate-400 font-medium shrink-0">
+          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-sm border border-slate-700/80 bg-slate-800/80 text-slate-400 font-medium shrink-0">
             service
           </span>
         )}
@@ -168,8 +181,14 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
       {/* Bottom metrics row */}
       <div className="grid grid-cols-2 gap-2 pt-2.5 border-t border-slate-800/80 text-sm font-mono">
         <div title={hasRate ? sourceNote(nodeData.rateSource) : noDataHint}>
-          <span className="text-slate-400 text-[10px] uppercase block tracking-wider">Inbound Req</span>
-          <span className={`font-medium ${hasRate ? 'text-slate-200' : 'text-slate-400'}`}>
+          <span className="text-slate-400 text-[10px] uppercase block tracking-wider">
+            {nodeData.directionRole === 'egress'
+              ? 'Egress Req'
+              : nodeData.directionRole === 'client'
+                ? 'Outbound Req'
+                : 'Inbound Req'}
+          </span>
+          <span className={`text-[13px] font-medium whitespace-nowrap ${hasRate ? 'text-slate-200' : 'text-slate-400'}`}>
             {hasRate ? `${nodeData.rate!.toFixed(2)} req/s` : (nodeData.bytesRate ? formatBytesRate(nodeData.bytesRate) : 'no data')}
             {hasRate && sourceTag(nodeData.rateSource) && (
               <span className="ml-1 text-[9px] font-normal text-slate-400">{sourceTag(nodeData.rateSource)}</span>
@@ -206,7 +225,7 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
           }}
           title={
             nodeData.errorRole === 'inherited' && nodeData.errorCause
-              ? `Errors here follow a failing call to ${nodeData.errorCause}. Open the failing traces.`
+              ? `Errors here follow failing calls to ${(nodeData.errorCauses?.length ? nodeData.errorCauses : [nodeData.errorCause]).join(', ')}. Open the failing traces.`
               : 'Error rate from measured request status codes. Open the failing traces.'
           }
           className={`mt-2 w-full flex items-center justify-between text-[11px] font-mono px-2 py-1 rounded border transition cursor-pointer ${
@@ -215,10 +234,13 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
               : 'text-rose-400 bg-rose-500/10 border-rose-500/20 hover:bg-rose-500/20 hover:border-rose-500/40'
           }`}
         >
-          <span className="flex items-center gap-1">
-            <AlertTriangle className="w-3 h-3" />
+          <span className="flex items-center gap-1 min-w-0">
+            <AlertTriangle className="w-3 h-3 shrink-0" />
             {nodeData.errorRole === 'inherited' && nodeData.errorCause ? (
-              <span className="truncate">via {nodeData.errorCause}</span>
+              <span className="truncate">
+                via {nodeData.errorCause}
+                {(nodeData.errorCauses?.length ?? 0) > 1 ? ` +${nodeData.errorCauses!.length - 1}` : ''}
+              </span>
             ) : (
               'Errors'
             )}

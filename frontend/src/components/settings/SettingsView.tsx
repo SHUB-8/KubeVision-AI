@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { UISettings, ThresholdSettings, DisplaySettings } from '../../types/api';
 import { LoadingSpinner } from '../common/LoadingSpinner';
@@ -150,17 +150,9 @@ const ThresholdControl: React.FC<ThresholdControlProps> = ({
 
 export const SettingsView: React.FC = () => {
   const { config, updateConfigState, addToast } = useApp();
-  const [formData, setFormData] = useState<UISettings | null>(config);
-  const [saving, setSaving] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'thresholds' | 'display'>('thresholds');
 
-  useEffect(() => {
-    if (config) {
-      setFormData(config);
-    }
-  }, [config]);
-
-  if (!formData) {
+  if (!config) {
     return (
       <div className="p-12 flex justify-center">
         <LoadingSpinner message="Loading configuration from BadgerDB..." />
@@ -168,37 +160,62 @@ export const SettingsView: React.FC = () => {
     );
   }
 
+  return (
+    <SettingsForm
+      key={JSON.stringify(config)}
+      savedConfig={config}
+      activeTab={activeTab}
+      setActiveTab={setActiveTab}
+      onSaved={updateConfigState}
+      addToast={addToast}
+    />
+  );
+};
+
+interface SettingsFormProps {
+  savedConfig: UISettings;
+  activeTab: 'thresholds' | 'display';
+  setActiveTab: (tab: 'thresholds' | 'display') => void;
+  onSaved: (cfg: UISettings) => void;
+  addToast: (type: 'success' | 'error' | 'warning' | 'info', message: string) => void;
+}
+
+const SettingsForm: React.FC<SettingsFormProps> = ({
+  savedConfig,
+  activeTab,
+  setActiveTab,
+  onSaved,
+  addToast,
+}) => {
+  const [formData, setFormData] = useState<UISettings>(savedConfig);
+  const [saving, setSaving] = useState<boolean>(false);
+
   const handleThresholdChange = (key: keyof UISettings['thresholds'], val: number) => {
-    setFormData((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        thresholds: {
-          ...prev.thresholds,
-          [key]: val,
-        },
-      };
-    });
+    setFormData((prev) => ({
+      ...prev,
+      thresholds: {
+        ...prev.thresholds,
+        [key]: val,
+      },
+    }));
   };
 
   const handleDisplayChange = (key: keyof UISettings['display'], val: boolean) => {
-    setFormData((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        display: {
-          ...prev.display,
-          [key]: val,
-        },
-      };
-    });
+    setFormData((prev) => ({
+      ...prev,
+      display: {
+        ...prev.display,
+        [key]: val,
+      },
+    }));
   };
 
   const handleSave = async () => {
     setSaving(true);
     try {
       const updated = await api.updateConfig(formData);
-      updateConfigState(updated);
+      setFormData(updated);
+      onSaved(updated);
       addToast('success', 'Configuration saved');
     } catch (err: any) {
       addToast('error', `Save failed: ${err.message}`);
@@ -207,13 +224,27 @@ export const SettingsView: React.FC = () => {
     }
   };
 
+  const thresholdErrors: string[] = [];
+  if (formData.thresholds.errorRateWarning >= formData.thresholds.errorRateCritical) {
+    thresholdErrors.push('Error Rate Warning must be below Critical.');
+  }
+  if (formData.thresholds.latencyWarning >= formData.thresholds.latencyCritical) {
+    thresholdErrors.push('P95 Latency Warning must be below Critical.');
+  }
+  if (formData.thresholds.cpuWarning >= formData.thresholds.cpuCritical) {
+    thresholdErrors.push('CPU Limit Warning must be below Critical.');
+  }
+  if (formData.thresholds.memoryWarning >= formData.thresholds.memoryCritical) {
+    thresholdErrors.push('Memory Limit Warning must be below Critical.');
+  }
+
   // The page h1 names the view, so no title card repeats it; the form reports
   // instead whether it still matches the persisted config.
-  const isDirty = config ? isConfigDirty(config, formData) : false;
+  const isDirty = isConfigDirty(savedConfig, formData);
 
   return (
-    <div className="p-4 lg:p-8 pb-0 lg:pb-0 max-w-5xl mx-auto flex min-h-full flex-col">
-      <div className="space-y-6 pb-6">
+    <div className="flex min-h-full flex-col">
+      <div className="p-4 lg:p-8 pb-6 max-w-5xl w-full mx-auto space-y-6 flex-1">
         {/* Tabs */}
         <div className="flex items-center gap-2 border-b border-slate-800 pb-2 text-xs font-medium">
           <button
@@ -307,6 +338,70 @@ export const SettingsView: React.FC = () => {
                 />
               </div>
             </div>
+
+            <div className="p-6 rounded-md bg-slate-900/60 border border-slate-800 space-y-5">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                Cluster Resource Thresholds (CPU &amp; Memory)
+              </h3>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs font-mono">
+                <ThresholdControl
+                  id="cpu-warning"
+                  label="CPU Limit Warning"
+                  value={formData.thresholds.cpuWarning}
+                  min={0.1}
+                  max={0.95}
+                  step={0.05}
+                  tone="warn"
+                  readout={`${(formData.thresholds.cpuWarning * 100).toFixed(0)}%`}
+                  unit=""
+                  hint="fraction of pod CPU limit, 0.7 = 70%"
+                  onChange={(val) => handleThresholdChange('cpuWarning', val)}
+                />
+
+                <ThresholdControl
+                  id="cpu-critical"
+                  label="CPU Limit Critical"
+                  value={formData.thresholds.cpuCritical}
+                  min={0.2}
+                  max={1.0}
+                  step={0.05}
+                  tone="crit"
+                  readout={`${(formData.thresholds.cpuCritical * 100).toFixed(0)}%`}
+                  unit=""
+                  hint="fraction of pod CPU limit, 0.9 = 90%"
+                  onChange={(val) => handleThresholdChange('cpuCritical', val)}
+                />
+
+                <ThresholdControl
+                  id="memory-warning"
+                  label="Memory Limit Warning"
+                  value={formData.thresholds.memoryWarning}
+                  min={0.1}
+                  max={0.95}
+                  step={0.05}
+                  tone="warn"
+                  readout={`${(formData.thresholds.memoryWarning * 100).toFixed(0)}%`}
+                  unit=""
+                  hint="fraction of pod memory limit, 0.7 = 70%"
+                  onChange={(val) => handleThresholdChange('memoryWarning', val)}
+                />
+
+                <ThresholdControl
+                  id="memory-critical"
+                  label="Memory Limit Critical"
+                  value={formData.thresholds.memoryCritical}
+                  min={0.2}
+                  max={1.0}
+                  step={0.05}
+                  tone="crit"
+                  readout={`${(formData.thresholds.memoryCritical * 100).toFixed(0)}%`}
+                  unit=""
+                  hint="fraction of pod memory limit, 0.9 = 90%"
+                  onChange={(val) => handleThresholdChange('memoryCritical', val)}
+                />
+              </div>
+            </div>
           </div>
         )}
 
@@ -321,9 +416,11 @@ export const SettingsView: React.FC = () => {
               <label className="flex items-center justify-between p-3.5 rounded-md bg-slate-800/40 border border-slate-700/60 cursor-pointer hover:bg-slate-800/60 transition-colors">
                 <div>
                   <span className="text-slate-200 font-medium block">Show Protocol Statistics</span>
-                  <span className="text-[11px] text-slate-400">Display gRPC & HTTP/1.1 badges on edges and nodes</span>
+                  <span className="text-[11px] text-slate-400">Display protocol labels (gRPC, HTTP/1.1) on topology edges and HTTP/RPC method badges in endpoint lists</span>
                 </div>
                 <input
+                  id="display-show-protocol"
+                  name="showProtocolStats"
                   type="checkbox"
                   checked={formData.display.showProtocolStats}
                   onChange={(e) => handleDisplayChange('showProtocolStats', e.target.checked)}
@@ -334,9 +431,11 @@ export const SettingsView: React.FC = () => {
               <label className="flex items-center justify-between p-3.5 rounded-md bg-slate-800/40 border border-slate-700/60 cursor-pointer hover:bg-slate-800/60 transition-colors">
                 <div>
                   <span className="text-slate-200 font-medium block">Show Kubernetes Metadata</span>
-                  <span className="text-[11px] text-slate-400">Attach Pod names and container labels to traces & logs</span>
+                  <span className="text-[11px] text-slate-400">Show pod and worker node metadata in trace span details and pod badges in log streams</span>
                 </div>
                 <input
+                  id="display-show-k8s"
+                  name="showK8sMetadata"
                   type="checkbox"
                   checked={formData.display.showK8sMetadata}
                   onChange={(e) => handleDisplayChange('showK8sMetadata', e.target.checked)}
@@ -347,9 +446,11 @@ export const SettingsView: React.FC = () => {
               <label className="flex items-center justify-between p-3.5 rounded-md bg-slate-800/40 border border-slate-700/60 cursor-pointer hover:bg-slate-800/60 transition-colors">
                 <div>
                   <span className="text-slate-200 font-medium block">Show Live Annotations</span>
-                  <span className="text-[11px] text-slate-400">Highlight sudden latency anomalies directly on topology graph</span>
+                  <span className="text-[11px] text-slate-400">Highlight nodes exceeding the P95 latency warning threshold on the topology graph and minimap</span>
                 </div>
                 <input
+                  id="display-show-annotations"
+                  name="showAnnotations"
                   type="checkbox"
                   checked={formData.display.showAnnotations}
                   onChange={(e) => handleDisplayChange('showAnnotations', e.target.checked)}
@@ -363,23 +464,27 @@ export const SettingsView: React.FC = () => {
 
       {/* Save bar — pinned to the viewport bottom while the form scrolls, so
           the dirty state and the single save action stay in reach. */}
-      <div className="sticky bottom-0 z-10 -mx-4 lg:-mx-8 mt-auto px-4 lg:px-8 py-3 bg-slate-950 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
-        <p className="text-xs font-mono" role="status">
-          {isDirty ? (
-            <span className="text-amber-400">Unsaved changes</span>
-          ) : (
-            <span className="text-slate-400">All changes saved</span>
-          )}
-        </p>
+      <div className="sticky bottom-0 z-10 mt-auto px-4 lg:px-8 py-3 bg-slate-950 border-t border-slate-800">
+        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs font-mono" role="status">
+            {thresholdErrors.length > 0 ? (
+              <span className="text-rose-400">{thresholdErrors[0]}</span>
+            ) : isDirty ? (
+              <span className="text-amber-400">Unsaved changes</span>
+            ) : (
+              <span className="text-slate-400">All changes saved</span>
+            )}
+          </p>
 
-        <button
-          onClick={handleSave}
-          disabled={saving || !isDirty}
-          className="flex items-center gap-2 px-4 py-2 rounded-md bg-cyan-500 text-slate-950 font-bold text-xs transition-colors enabled:hover:bg-cyan-400 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed"
-        >
-          <Save className={`w-4 h-4 ${saving ? 'animate-spin' : ''}`} />
-          <span>{saving ? 'Saving...' : 'Save Changes'}</span>
-        </button>
+          <button
+            onClick={handleSave}
+            disabled={saving || !isDirty || thresholdErrors.length > 0}
+            className="flex items-center gap-2 px-4 py-2 rounded-md bg-cyan-500 text-slate-950 font-bold text-xs transition-colors enabled:hover:bg-cyan-400 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed"
+          >
+            <Save className={`w-4 h-4 ${saving ? 'animate-spin' : ''}`} />
+            <span>{saving ? 'Saving...' : 'Save Changes'}</span>
+          </button>
+        </div>
       </div>
     </div>
   );

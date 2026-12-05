@@ -229,25 +229,35 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
   }, [trace]);
 
   // Rows currently visible under the collapsed-subtree state: a collapsed span
-  // renders its own row and hides everything beneath it.
+  // renders its own row and hides everything beneath it. Guard against parent
+  // cycles in eBPF/inferred traces so collapsing never recurses infinitely.
   const visibleRows = useMemo(() => {
+    const childrenByParent = new Map<string, Span[]>();
+    for (const s of trace.spans ?? []) {
+      if (!s.parentSpanId) continue;
+      const list = childrenByParent.get(s.parentSpanId) ?? [];
+      list.push(s);
+      childrenByParent.set(s.parentSpanId, list);
+    }
+
     const hidden = new Set<string>();
-    const hideDescendants = (spanId: string) => {
-      for (const child of (childrenMapRef(spanId))) {
+    const visited = new Set<string>();
+    const hideDescendants = (rootId: string) => {
+      const stack = [...(childrenByParent.get(rootId) ?? [])];
+      while (stack.length > 0) {
+        const child = stack.pop()!;
+        if (child.spanId === rootId || visited.has(child.spanId)) continue;
+        visited.add(child.spanId);
         hidden.add(child.spanId);
-        hideDescendants(child.spanId);
+        const grandchildren = childrenByParent.get(child.spanId);
+        if (grandchildren) stack.push(...grandchildren);
       }
     };
-    function childrenMapRef(spanId: string): Span[] {
-      return ((trace.spans ?? []).filter(
-        (s) => s.parentSpanId === spanId
-      ) as Span[]);
-    }
     for (const id of collapsedIds) {
+      visited.add(id);
       hideDescendants(id);
     }
     return hierarchicalSpans.filter((row) => !hidden.has(row.span.spanId));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hierarchicalSpans, collapsedIds, trace]);
 
   // Header duration = the recorded window (earliest span start to latest span
@@ -549,7 +559,7 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
 
               return (
                 <div
-                  key={span.spanId || idx}
+                  key={`${span.spanId || 'span'}-${idx}`}
                   onClick={() => setSelectedSpan(span)}
                   className={`grid grid-cols-12 gap-2 p-2.5 items-center cursor-pointer transition text-xs font-mono group ${
                     isSelected ? 'bg-slate-800/70' : 'hover:bg-slate-800/40'

@@ -4,6 +4,7 @@ import {
   ReactFlow,
   MiniMap,
   Controls,
+  ControlButton,
   Panel,
   Background,
   useNodesState,
@@ -12,12 +13,23 @@ import {
   Node as FlowNode,
   Edge as FlowEdge,
 } from '@xyflow/react';
-import { useApp } from '../../context/AppContext';
+import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { analyzeTopologyCascade, type TopologyCascade } from '../../lib/topologyCascade';
 import type { MetricSource } from '../../types/api';
-import { formatBytesRate } from '../../lib/format';
+import { formatBytesRate, formatErrorRate } from '../../lib/format';
 import { ServiceNode } from './ServiceNode';
+import { NodeDetailPanel } from './NodeDetailPanel';
+import { LoadingSpinner } from '../common/LoadingSpinner';
+import { EmptyState } from '../common/EmptyState';
+import {
+  Search,
+  Zap,
+  AlertTriangle,
+  X,
+  Lock,
+  Unlock,
+} from 'lucide-react';
 
 // Dagre layered layout with responsive direction and viewport-adaptive spacing.
 // Automatically chooses horizontal (LR) or vertical (TB) based on container
@@ -34,7 +46,7 @@ function computeLayoutMap(
   ids: string[],
   conns: { source: string; target: string }[],
   options?: LayoutOptions,
-  NODE_W = 248,
+  NODE_W = 264,
   NODE_H = 108
 ): { positions: Map<string, { x: number; y: number }>; direction: 'LR' | 'TB' } {
   const width = options?.containerWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1200);
@@ -50,10 +62,11 @@ function computeLayoutMap(
     direction = (height > width * 0.95 || width < 850) ? 'TB' : 'LR';
   }
 
-  // Adaptive spacing scaled by viewport size & zoom
+  // Adaptive spacing scaled by viewport size & zoom; give LR generous rank
+  // separation so edge metric pills sit between columns instead of under nodes.
   const zoomScale = 0.85 + 0.15 * Math.min(1.5, Math.max(0.6, zoom));
-  const nodesep = Math.round((direction === 'LR' ? 48 : 56) * zoomScale);
-  const ranksep = Math.round((direction === 'LR' ? 104 : 76) * zoomScale);
+  const nodesep = Math.round((direction === 'LR' ? 58 : 64) * zoomScale);
+  const ranksep = Math.round((direction === 'LR' ? 176 : 96) * zoomScale);
 
   const g = new dagre.graphlib.Graph();
   g.setGraph({
@@ -139,33 +152,30 @@ function computeLayoutMap(
 
   return { positions, direction };
 }
-import { NodeDetailPanel } from './NodeDetailPanel';
-import { LoadingSpinner } from '../common/LoadingSpinner';
-import { EmptyState } from '../common/EmptyState';
-import {
-  Search,
-  Zap,
-  AlertTriangle,
-} from 'lucide-react';
 
 const nodeTypes: any = {
   serviceNode: ServiceNode,
 };
 
 export const DependencyGraph: React.FC = () => {
-  const { activeNamespace, timeWindow, refreshCount, setSelectedService, setTraceSeed, setActiveTab } = useApp();
+  const { activeNamespace, timeWindow, refreshCount, config, setSelectedService, setTraceSeed, setActiveTab } = useApp();
+  const errorWarningThreshold = config?.thresholds.errorRateWarning ?? 0.01;
+  const latencyWarningThreshold = config?.thresholds.latencyWarning ?? 0.5;
+  const showProtocolStats = config?.display.showProtocolStats ?? true;
+  const showAnnotations = config?.display.showAnnotations ?? true;
   const [nodes, setNodes, onNodesChange] = useNodesState<any>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<any>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [cascade, setCascade] = useState<TopologyCascade | null>(null);
+  const [isolatedFlowOrigin, setIsolatedFlowOrigin] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState<string>('');
-  const [, setLayoutDirection] = useState<'LR' | 'TB'>('LR');
   // Edge traffic animation: edges with a measured request rate animate by
   // default (the pre-existing behavior); the toggle switches motion off.
   const [showTrafficAnim, setShowTrafficAnim] = useState<boolean>(true);
+  const [layoutLocked, setLayoutLocked] = useState<boolean>(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const flowInstanceRef = useRef<any>(null);
   // Layout stability across refreshes: the structure key decides when the
@@ -187,213 +197,226 @@ export const DependencyGraph: React.FC = () => {
     };
   }, []);
 
-  const fetchTopologyData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [topoData, servicesData] = await Promise.all([
-        api.getTopology(activeNamespace, timeWindow),
-        api.getServices(activeNamespace, timeWindow),
-      ]);
+  const fetchTopologyData = useCallback(() => {
+    return Promise.all([
+      api.getTopology(activeNamespace, timeWindow),
+      api.getServices(activeNamespace, timeWindow),
+    ])
+      .then(([topoData, servicesData]) => {
+        setError(null);
+        const serviceMap = new Map(servicesData.map((s) => [s.name, s]));
 
-      const serviceMap = new Map(servicesData.map((s) => [s.name, s]));
-
-      const rawNodes = topoData.nodes || [];
-      const rawEdges = topoData.edges || [];
-      // Attribute on the same effective values the nodes render with: the
-      // topology payload omits a zero rate, so a node can still show an error
-      // rate sourced from the services endpoint. Analysing only the raw nodes
-      // made the strip undercount the failing services the badges displayed.
-      const effectiveNodes = rawNodes.map((node) => ({
-        ...node,
-        errorRate: node.errorRate ?? serviceMap.get(node.id)?.errorRate,
-      }));
-      const cascadeInfo = analyzeTopologyCascade(effectiveNodes, rawEdges);
-      setCascade(cascadeInfo);
-
-      // A refresh must not reshuffle the graph: layout (and the auto
-      // LR/TB choice) recompute only when the node/edge STRUCTURE changes.
-      // Pure metric updates keep every node exactly where it was — including
-      // anywhere the user dragged it.
-      const structureKey = JSON.stringify([
-        ...rawNodes.map((n) => n.id).sort(),
-        ...rawEdges.map((e) => `${e.source}->${e.target}`).sort(),
-      ]);
-      const structureChanged = structureKey !== structureKeyRef.current;
-
-      // Layout: responsive adaptive dagre layout based on container dimensions
-      let positions = new Map<string, { x: number; y: number }>();
-      if (structureChanged) {
-        structureKeyRef.current = structureKey;
-        const { width, height } = getContainerSize();
-        const layout = computeLayoutMap(
-          rawNodes.map((n) => n.id),
-          rawEdges.map((e) => ({ source: e.source, target: e.target })),
-          { containerWidth: width, containerHeight: height, zoom: 1, direction: 'auto' }
+        const rawNodes = topoData.nodes || [];
+        const rawEdges = topoData.edges || [];
+        // Attribute on the same effective values the nodes render with: the
+        // topology payload omits a zero rate, so a node can still show an error
+        // rate sourced from the services endpoint. Analysing only the raw nodes
+        // made the strip undercount the failing services the badges displayed.
+        const effectiveNodes = rawNodes.map((node) => ({
+          ...node,
+          errorRate: node.errorRate ?? serviceMap.get(node.id)?.errorRate,
+        }));
+        const cascadeInfo = analyzeTopologyCascade(effectiveNodes, rawEdges);
+        setCascade(cascadeInfo);
+        setIsolatedFlowOrigin((prev) =>
+          prev && cascadeInfo.flows.some((flow) => flow.origin === prev) ? prev : null
         );
-        positions = layout.positions;
-        layoutDirectionRef.current = layout.direction;
-        setLayoutDirection(layout.direction);
-      }
 
-      // Isolated services (no peer telemetry) are moved out of the flow
-      // columns by computeLayoutMap — a disconnected node mid-column reads
-      // as a layout bug.
+        // A refresh must not reshuffle the graph: layout (and the auto
+        // LR/TB choice) recompute only when the node/edge STRUCTURE changes.
+        // Pure metric updates keep every node exactly where it was — including
+        // anywhere the user dragged it.
+        const structureKey = JSON.stringify([
+          ...rawNodes.map((n) => n.id).sort(),
+          ...rawEdges.map((e) => `${e.source}->${e.target}`).sort(),
+        ]);
+        const structureChanged = structureKey !== structureKeyRef.current;
 
-      const flowNodes: FlowNode[] = rawNodes.map((node) => {
-        const svc = serviceMap.get(node.id);
-        const pos = positions.get(node.id) ?? { x: 0, y: 0 };
+        // Layout: responsive adaptive dagre layout based on container dimensions
+        let positions = new Map<string, { x: number; y: number }>();
+        if (structureChanged) {
+          structureKeyRef.current = structureKey;
+          const { width, height } = getContainerSize();
+          const layout = computeLayoutMap(
+            rawNodes.map((n) => n.id),
+            rawEdges.map((e) => ({ source: e.source, target: e.target })),
+            { containerWidth: width, containerHeight: height, zoom: 1, direction: 'auto' }
+          );
+          positions = layout.positions;
+          layoutDirectionRef.current = layout.direction;
+        }
 
-        // Never coalesce an absent value to 0: undefined means "not measured"
-        // and must stay distinguishable from a measured zero on the card.
-        const rate = node.rate || svc?.rate || undefined;
-        const rateSource: MetricSource | undefined = node.rate
-          ? node.rateSource
-          : rate
-            ? 'metrics'
-            : undefined;
-        const latencyP95 = node.latencyP95 || svc?.latencyP95 || undefined;
-        const latencySource: MetricSource | undefined = node.latencyP95
-          ? node.latencySource
-          : latencyP95
-            ? 'metrics'
-            : undefined;
+        // Isolated services (no peer telemetry) are moved out of the flow
+        // columns by computeLayoutMap — a disconnected node mid-column reads
+        // as a layout bug.
+        const incomingSet = new Set(rawEdges.map((e) => e.target));
+        const outgoingSet = new Set(rawEdges.map((e) => e.source));
 
-        return {
-          id: node.id,
-          type: 'serviceNode',
-          position: { x: pos.x, y: pos.y },
-          data: {
-            label: node.label || node.id,
-            type: node.type,
-            namespace: node.namespace || activeNamespace,
-            language: node.language || svc?.language,
-            rate,
-            errorRate: node.errorRate ?? svc?.errorRate ?? undefined,
-            latencyP95,
-            bytesRate: node.bytesRate,
-            rateSource,
-            latencySource,
-            status: svc?.status || 'Running',
-            errorRole: cascadeInfo.roles.get(node.id),
-            errorCause: cascadeInfo.cause.get(node.id),
-            onFocusCause: cascadeInfo.cause.get(node.id)
-              ? () => setSelectedNodeId(cascadeInfo.cause.get(node.id)!)
-              : undefined,
-            onFailingTraces:
-              node.type === 'service'
-                ? () => {
-                    setSelectedService(node.id);
-                    setTraceSeed({ status: 'error' });
-                    setActiveTab('traces');
-                  }
+        const flowNodes: FlowNode[] = rawNodes.map((node) => {
+          const svc = serviceMap.get(node.id);
+          const pos = positions.get(node.id) ?? { x: 0, y: 0 };
+          const isEgress =
+            node.type === 'external' &&
+            (node.label === 'outgoing' || node.id === 'external:outgoing' || node.label.includes('outgoing'));
+          const directionRole: 'service' | 'client' | 'egress' = isEgress
+            ? 'egress'
+            : !incomingSet.has(node.id) && outgoingSet.has(node.id)
+              ? 'client'
+              : 'service';
+
+          // Never coalesce an absent value to 0: undefined means "not measured"
+          // and must stay distinguishable from a measured zero on the card.
+          const rate = node.rate || svc?.rate || undefined;
+          const rateSource: MetricSource | undefined = node.rate
+            ? node.rateSource
+            : rate
+              ? (svc?.rateSource ?? 'metrics')
+              : undefined;
+          const latencyP95 = node.latencyP95 || svc?.latencyP95 || undefined;
+          const latencySource: MetricSource | undefined = node.latencyP95
+            ? node.latencySource
+            : latencyP95
+              ? (svc?.latencySource ?? 'metrics')
+              : undefined;
+
+          return {
+            id: node.id,
+            type: 'serviceNode',
+            position: { x: pos.x, y: pos.y },
+            data: {
+              label: node.label || node.id,
+              type: node.type,
+              directionRole,
+              namespace: node.namespace || activeNamespace,
+              language: node.language || svc?.language,
+              rate,
+              errorRate: node.errorRate ?? svc?.errorRate ?? undefined,
+              latencyP95,
+              bytesRate: node.bytesRate,
+              rateSource,
+              latencySource,
+              status: svc?.status || 'Running',
+              errorRole: cascadeInfo.roles.get(node.id),
+              errorCause: cascadeInfo.cause.get(node.id),
+              errorCauses: cascadeInfo.causes.get(node.id),
+              onFocusCause: cascadeInfo.cause.get(node.id)
+                ? () => setSelectedNodeId(cascadeInfo.cause.get(node.id)!)
                 : undefined,
-            replicas: svc?.replicas,
-            ready: svc?.ready,
-          },
-        };
-      });
+              onFailingTraces:
+                node.type === 'service'
+                  ? () => {
+                      setSelectedService(node.id);
+                      setTraceSeed({ status: 'error' });
+                      setActiveTab('traces');
+                    }
+                  : undefined,
+              replicas: svc?.replicas,
+              ready: svc?.ready,
+              latencyWarningThreshold,
+              showAnnotations,
+            },
+          };
+        });
 
-      const flowEdges: FlowEdge[] = rawEdges.map((edge) => {
-        const edgeErrorRate = edge.errorRate || 0;
-        const hasErrors = edgeErrorRate > 0;
-        // The edge that lands on the origin is the failing call itself; the ones
-        // that merely carry someone else's error outward are drawn subordinate.
-        const isCauseEdge = hasErrors && cascadeInfo.roles.get(edge.target) === 'origin';
-        const strokeColor = edge.inferred
-          ? '#475569'
-          : isCauseEdge
+        const flowEdges: FlowEdge[] = rawEdges.map((edge) => {
+          const edgeErrorRate = edge.errorRate || 0;
+          const hasErrors = edgeErrorRate > 0;
+          // The edge that lands on the origin is the failing call itself; the ones
+          // that merely carry someone else's error outward are drawn subordinate.
+          const isCauseEdge = hasErrors && cascadeInfo.roles.get(edge.target) === 'origin';
+          const strokeColor = isCauseEdge
             ? '#f43f5e'
             : hasErrors
               ? '#fb7185'
               : '#06b6d4';
 
-        let edgeLabel = '';
-        if (edge.inferred) {
-          edgeLabel = 'static map';
-        } else {
-          const parts: string[] = [];
-          if (edge.protocol) parts.push(edge.protocol);
+          const compactParts: string[] = [];
+          if (edge.rate && edge.rate > 0) {
+            compactParts.push(`${edge.rate.toFixed(1)}/s${edge.rateSource === 'estimated' ? ' est.' : ''}`);
+          }
+          if (edge.latencyP95 && edge.latencyP95 > 0) compactParts.push(`${(edge.latencyP95 * 1000).toFixed(1)}ms`);
+          if (edge.errorRate && edge.errorRate > 0) compactParts.push(`${(edge.errorRate * 100).toFixed(1)}% err`);
+          const compactLabel = compactParts.join(' · ') || (showProtocolStats && edge.protocol ? edge.protocol : '');
+
+          const fullParts: string[] = [];
+          if (showProtocolStats && edge.protocol) fullParts.push(edge.protocol);
           // "(est.)" flags a rate inferred from a peer's traffic rather than
           // observed on this link - it must not read as measured.
           if (edge.rate && edge.rate > 0) {
-            parts.push(`${edge.rate.toFixed(1)} req/s${edge.rateSource === 'estimated' ? ' (est.)' : ''}`);
+            fullParts.push(`${edge.rate.toFixed(1)} req/s${edge.rateSource === 'estimated' ? ' (est.)' : ''}`);
           }
-          if (edge.latencyP95 && edge.latencyP95 > 0) parts.push(`${(edge.latencyP95 * 1000).toFixed(1)}ms`);
-          if (edge.bytesRate && edge.bytesRate > 0) parts.push(formatBytesRate(edge.bytesRate));
-          if (edge.errorRate && edge.errorRate > 0) parts.push(`${(edge.errorRate * 100).toFixed(1)}% err`);
-          edgeLabel = parts.join(' • ');
-        }
+          if (edge.latencyP95 && edge.latencyP95 > 0) fullParts.push(`${(edge.latencyP95 * 1000).toFixed(1)}ms`);
+          if (edge.bytesRate && edge.bytesRate > 0) fullParts.push(formatBytesRate(edge.bytesRate));
+          if (edge.errorRate && edge.errorRate > 0) fullParts.push(`${(edge.errorRate * 100).toFixed(1)}% err`);
+          const fullLabel = fullParts.join(' • ');
 
-        return {
-          id: edge.id,
-          source: edge.source,
-          target: edge.target,
-          sourceHandle: layoutDirectionRef.current === 'LR' ? 'source-right' : 'source-bottom',
-          targetHandle: layoutDirectionRef.current === 'LR' ? 'target-left' : 'target-top',
-          // Solid line; dashed is reserved for static-map links. Edges with a
-          // measured request rate animate by default (traffic-as-data); the
-          // Traffic toggle switches the motion off.
-          animated: showTrafficAnim && !edge.inferred && (edge.rate || 0) > 0,
-          style: {
-            stroke: strokeColor,
-            strokeWidth: isCauseEdge ? 2.5 : hasErrors ? 2 : 1.8,
-            strokeDasharray: edge.inferred ? '2 4' : undefined,
-          },
-          // Protocol/rate labels render on every edge (user preference) —
-          // they hide only while focus-mode dims non-adjacent edges.
-          label: edgeLabel,
-          labelStyle: {
-            fill: edge.inferred ? '#8b98ad' : hasErrors ? '#f8a199' : '#38bdf8',
-            fontSize: 11,
-            fontFamily: '"IBM Plex Mono", "JetBrains Mono", monospace',
-            fontWeight: 600,
-          },
-          labelBgStyle: {
-            fill: '#090d16',
-            fillOpacity: 0.95,
-            stroke: hasErrors ? '#f43f5e' : '#1e293b',
-            strokeWidth: 1,
-          },
-          labelBgPadding: [6, 3],
-          labelBgBorderRadius: 4,
-          markerEnd: {
-            type: MarkerType.ArrowClosed,
-            width: 14,
-            height: 14,
-            color: strokeColor,
-          },
-          // Kept off React Flow's schema — display-layer metadata for the
-          // hover/selection label logic in displayedEdges.
-          _label: edgeLabel,
-          _hasErrors: hasErrors,
-          _inferred: !!edge.inferred,
-        } as any;
-      });
-
-
-      // Merge instead of replace: fresh metrics land on the SAME node objects
-      // (positions preserved — including user drags — when structure unchanged).
-      setNodes((prev: any[]) => {
-        const prevById = new Map(prev.map((n) => [n.id, n]));
-        return flowNodes.map((fn) => {
-          const prevNode = prevById.get(fn.id);
-          const position = positions.get(fn.id) ?? prevNode?.position ?? fn.position;
-          return prevNode ? { ...fn, position } : fn;
+          return {
+            id: edge.id,
+            source: edge.source,
+            target: edge.target,
+            sourceHandle: layoutDirectionRef.current === 'LR' ? 'source-right' : 'source-bottom',
+            targetHandle: layoutDirectionRef.current === 'LR' ? 'target-left' : 'target-top',
+            // Edges with a measured request rate animate by default (traffic-as-data);
+            // the Traffic toggle switches the motion off.
+            animated: showTrafficAnim && (edge.rate || 0) > 0,
+            style: {
+              stroke: strokeColor,
+              strokeWidth: isCauseEdge ? 2.5 : hasErrors ? 2 : 1.8,
+            },
+            // Idle edges show a compact rate/latency summary; hover/focus reveals full protocol/throughput details.
+            label: compactLabel,
+            labelStyle: {
+              fill: hasErrors ? '#f8a199' : '#38bdf8',
+              fontSize: 10,
+              fontFamily: '"IBM Plex Mono", "JetBrains Mono", monospace',
+              fontWeight: 500,
+            },
+            labelBgStyle: {
+              fill: '#090d16',
+              fillOpacity: 0.92,
+              stroke: hasErrors ? '#f43f5e' : '#1e293b',
+              strokeWidth: 1,
+            },
+            labelBgPadding: [5, 2],
+            labelBgBorderRadius: 4,
+            markerEnd: {
+              type: MarkerType.ArrowClosed,
+              width: 14,
+              height: 14,
+              color: strokeColor,
+            },
+            // Kept off React Flow's schema — display-layer metadata for the
+            // hover/selection label logic in displayedEdges.
+            _label: fullLabel || compactLabel,
+            _compactLabel: compactLabel,
+            _hasErrors: hasErrors,
+          } as any;
         });
+
+        // Merge instead of replace: fresh metrics land on the SAME node objects
+        // (positions preserved — including user drags — when structure unchanged).
+        setNodes((prev: any[]) => {
+          const prevById = new Map(prev.map((n) => [n.id, n]));
+          return flowNodes.map((fn) => {
+            const prevNode = prevById.get(fn.id);
+            const position = positions.get(fn.id) ?? prevNode?.position ?? fn.position;
+            return prevNode ? { ...fn, position } : fn;
+          });
+        });
+        setEdges(flowEdges);
+        if (structureChanged) {
+          setTimeout(() => {
+            flowInstanceRef.current?.fitView({ padding: 0.15, maxZoom: 1, duration: 350 });
+          }, 50);
+        }
+      })
+      .catch((err: any) => {
+        console.error('Error fetching topology:', err);
+        setError(err.message);
+      })
+      .finally(() => {
+        setLoading(false);
       });
-      setEdges(flowEdges);
-      if (structureChanged) {
-        setTimeout(() => {
-          flowInstanceRef.current?.fitView({ padding: 0.15, maxZoom: 1, duration: 350 });
-        }, 50);
-      }
-    } catch (err: any) {
-      console.error('Error fetching topology:', err);
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
   }, [
     activeNamespace,
     timeWindow,
@@ -401,13 +424,22 @@ export const DependencyGraph: React.FC = () => {
     setEdges,
     getContainerSize,
     showTrafficAnim,
+    latencyWarningThreshold,
+    showProtocolStats,
+    showAnnotations,
     setSelectedService,
     setTraceSeed,
     setActiveTab,
   ]);
 
+  const handleRetry = () => {
+    setLoading(true);
+    setError(null);
+    void fetchTopologyData();
+  };
+
   useEffect(() => {
-    fetchTopologyData();
+    void fetchTopologyData();
   }, [fetchTopologyData, refreshCount]);
 
   const onNodeClick = (_: React.MouseEvent, node: FlowNode) => {
@@ -423,10 +455,37 @@ export const DependencyGraph: React.FC = () => {
     }));
   }, [nodes, filterQuery]);
 
+  useEffect(() => {
+    if (!isolatedFlowOrigin || selectedNodeId) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsolatedFlowOrigin(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isolatedFlowOrigin, selectedNodeId]);
+
+  const activeFlow = useMemo(() => {
+    if (!cascade || cascade.flows.length === 0) return null;
+    if (isolatedFlowOrigin) {
+      return cascade.flows.find((flow) => flow.origin === isolatedFlowOrigin) ?? cascade.flows[0];
+    }
+    return cascade.flows[0];
+  }, [cascade, isolatedFlowOrigin]);
+
+  const isolatedHighlight = useMemo(() => {
+    if (!isolatedFlowOrigin || !activeFlow || activeFlow.origin !== isolatedFlowOrigin) return null;
+    const nodeIds = new Set(activeFlow.path);
+    const hopKeys = new Set<string>();
+    for (let i = 0; i < activeFlow.path.length - 1; i += 1) {
+      hopKeys.add(`${activeFlow.path[i]}->${activeFlow.path[i + 1]}`);
+    }
+    return { nodeIds, hopKeys };
+  }, [isolatedFlowOrigin, activeFlow]);
+
   // Focus mode: hovering (or selecting) a node dims everything that is not
-  // part of its immediate in/out edges — the fastest way to answer "what
-  // does this service talk to".
-  const activeId = hoveredId ?? selectedNodeId;
+  // part of its immediate in/out edges; isolating an error flow highlights the
+  // full multi-hop path for that origin instead.
+  const activeId = hoveredId ?? (isolatedHighlight ? null : selectedNodeId);
   const neighborIds = useMemo(() => {
     if (!activeId) return null;
     const s = new Set<string>([activeId]);
@@ -438,12 +497,20 @@ export const DependencyGraph: React.FC = () => {
   }, [activeId, edges]);
 
   const displayedNodes = useMemo(() => {
-    if (!neighborIds) return filteredNodes;
-    return filteredNodes.map((n: any) => ({
-      ...n,
-      style: { ...(n.style || {}), opacity: neighborIds.has(n.id) ? 1 : 0.3 },
-    }));
-  }, [filteredNodes, neighborIds]);
+    if (neighborIds) {
+      return filteredNodes.map((n: any) => ({
+        ...n,
+        style: { ...(n.style || {}), opacity: neighborIds.has(n.id) ? 1 : 0.3 },
+      }));
+    }
+    if (isolatedHighlight) {
+      return filteredNodes.map((n: any) => ({
+        ...n,
+        style: { ...(n.style || {}), opacity: isolatedHighlight.nodeIds.has(n.id) ? 1 : 0.22 },
+      }));
+    }
+    return filteredNodes;
+  }, [filteredNodes, neighborIds, isolatedHighlight]);
 
   const displayedEdges = useMemo(() => {
     const stripLabel = (e: any) => ({
@@ -452,18 +519,27 @@ export const DependencyGraph: React.FC = () => {
       labelStyle: undefined,
       labelBgStyle: undefined,
     });
-    if (!activeId) {
-      // Idle: every edge shows its protocol/rate label (user preference).
-      return edges;
+    if (activeId) {
+      return edges.map((e: any) => {
+        const keep = e.source === activeId || e.target === activeId;
+        if (!keep) {
+          return { ...stripLabel(e), style: { ...(e.style || {}), opacity: 0.06 } };
+        }
+        return { ...e, label: e._label ?? e.label };
+      });
     }
-    return edges.map((e: any) => {
-      const keep = e.source === activeId || e.target === activeId;
-      if (!keep) {
-        return { ...stripLabel(e), style: { ...(e.style || {}), opacity: 0.06 } };
-      }
-      return { ...e, label: e._label ?? e.label };
-    });
-  }, [edges, activeId]);
+    if (isolatedHighlight) {
+      return edges.map((e: any) => {
+        const keep = isolatedHighlight.hopKeys.has(`${e.source}->${e.target}`);
+        if (!keep) {
+          return { ...stripLabel(e), style: { ...(e.style || {}), opacity: 0.06 } };
+        }
+        return { ...e, label: e._label ?? e.label };
+      });
+    }
+    // Idle: every edge shows its compact rate/latency summary.
+    return edges;
+  }, [edges, activeId, isolatedHighlight]);
 
   const orphanCount = useMemo(
     () => nodes.filter((n: any) => !edges.some((e: any) => e.source === n.id || e.target === n.id)).length,
@@ -472,7 +548,7 @@ export const DependencyGraph: React.FC = () => {
 
   if (loading && nodes.length === 0) {
     return (
-      <div className="flex-1 flex items-center justify-center min-h-[600px]">
+      <div className="flex-1 flex items-center justify-center">
         <LoadingSpinner message="Loading topology…" size="lg" />
       </div>
     );
@@ -485,26 +561,39 @@ export const DependencyGraph: React.FC = () => {
           title="Could not load topology"
           description={error}
           actionText="Retry"
-          onAction={fetchTopologyData}
+          onAction={handleRetry}
         />
       </div>
     );
   }
 
   return (
-    <div className="relative w-full h-full min-h-[480px] bg-slate-950 overflow-hidden flex flex-col">
+    <div className="relative w-full flex-1 min-h-0 bg-slate-950 overflow-hidden flex flex-col">
       {/* Top Overlay Controls Bar */}
-      <div className="absolute top-4 left-4 z-20 flex items-center gap-3">
+      <div className="absolute top-3 left-4 z-20 flex items-center gap-3">
         {/* Search filter */}
         <div className="relative">
           <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
+            id="topology-service-search"
+            name="topologySearch"
             type="text"
             placeholder="Search service..."
+            aria-label="Search service in topology"
             value={filterQuery}
             onChange={(e) => setFilterQuery(e.target.value)}
-            className="w-56 pl-8 pr-3 py-1.5 rounded-md bg-slate-900/90 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
+            className="w-56 pl-8 pr-7 py-1.5 rounded-md bg-slate-900/90 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
           />
+          {filterQuery && (
+            <button
+              type="button"
+              onClick={() => setFilterQuery('')}
+              aria-label="Clear topology search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
         </div>
 
         {/* Legend — every visual encoding explained (Kiali practice) */}
@@ -516,10 +605,6 @@ export const DependencyGraph: React.FC = () => {
           <div className="flex items-center gap-1.5">
             <span className="w-4 h-0 border-t-2 border-rose-500" />
             <span className="text-slate-300">Errors</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="w-4 h-0 border-t-2 border-dashed border-slate-500" />
-            <span className="text-slate-300">Static map</span>
           </div>
         </div>
 
@@ -538,36 +623,78 @@ export const DependencyGraph: React.FC = () => {
         </button>
       </div>
 
-      {/* Cascade strip: one line, only when the graph actually reports errors.
-          Saying "9 failing" without saying which one started it is what made the
-          topology useless for a chain like checkout -> payment. */}
-      {cascade && cascade.failing.size > 0 && (
-        <div className="absolute top-16 left-4 z-20 flex max-w-[min(56rem,calc(100%-2rem))] flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-rose-500/30 bg-slate-950/95 px-3 py-1.5 text-[11px] font-mono text-rose-200">
+      {/* Cascade strip: summarizes active error flows and lets the user isolate
+          and focus any distinct failing origin when multiple chains overlap. */}
+      {cascade && cascade.failing.size > 0 && activeFlow && (
+        <div className="absolute top-16 left-4 z-20 flex max-w-[min(60rem,calc(100%-2rem))] flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-md border border-rose-500/30 bg-slate-950/95 px-3 py-1.5 text-[11px] font-mono text-rose-200">
           <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-          {cascade.chains.length > 0 ? (
-            <span
-              className="truncate"
-              title={`Cascade: ${cascade.chains[0].join(' → ')} (downstream cause last)`}
-            >
-              {cascade.chains[0].join(' → ')}
-            </span>
-          ) : (
-            <span>failing services</span>
-          )}
-          <span className="text-rose-300/60">
-            {cascade.failing.size} failing
-            {cascade.chains.length > 1 ? ` · ${cascade.chains.length} chains` : ''}
-          </span>
-          <button
-            onClick={() => {
-              const originId = cascade.chains[0]?.[cascade.chains[0].length - 1] ?? [...cascade.failing.keys()][0];
-              if (originId) setSelectedNodeId(originId);
-            }}
-            className="ml-auto shrink-0 rounded-sm border border-rose-500/30 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 transition-colors"
-            title="Open the service where the failure started"
+          <span
+            className="truncate"
+            title={`Error flow: ${activeFlow.path.join(' → ')} (downstream cause last)`}
           >
-            Focus cause
-          </button>
+            {activeFlow.path.join(' → ')}
+          </span>
+          <span className="text-rose-300/60 shrink-0">
+            {cascade.failing.size} failing
+          </span>
+          {cascade.flows.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-1 ml-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsolatedFlowOrigin(null);
+                  setSelectedNodeId(null);
+                }}
+                className={`rounded-sm border px-2 py-0.5 text-[10px] transition-colors ${
+                  isolatedFlowOrigin === null
+                    ? 'border-rose-400/60 bg-rose-500/20 text-rose-100 font-semibold'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+                }`}
+                title="Show all error flows"
+              >
+                All ({cascade.flows.length})
+              </button>
+              {cascade.flows.map((flow, idx) => {
+                const isActive = isolatedFlowOrigin === flow.origin;
+                return (
+                  <button
+                    key={flow.origin}
+                    type="button"
+                    onClick={() => {
+                      if (isActive) {
+                        setIsolatedFlowOrigin(null);
+                        setSelectedNodeId(null);
+                      } else {
+                        setIsolatedFlowOrigin(flow.origin);
+                        setSelectedNodeId(flow.origin);
+                      }
+                    }}
+                    aria-pressed={isActive}
+                    className={`rounded-sm border px-2 py-0.5 text-[10px] transition-colors ${
+                      isActive
+                        ? 'border-rose-400 bg-rose-500/25 text-white font-semibold'
+                        : 'border-rose-500/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                    }`}
+                    title={`Isolate and inspect ${flow.path.join(' → ')} (${formatErrorRate(flow.severity)})`}
+                  >
+                    {idx + 1}. {flow.origin} · {formatErrorRate(flow.severity)}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setIsolatedFlowOrigin(activeFlow.origin);
+                setSelectedNodeId(activeFlow.origin);
+              }}
+              className="ml-auto shrink-0 rounded-sm border border-rose-500/30 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 transition-colors"
+              title={`Open and isolate ${activeFlow.origin}`}
+            >
+              Focus cause
+            </button>
+          )}
         </div>
       )}
 
@@ -578,7 +705,7 @@ export const DependencyGraph: React.FC = () => {
             title="No Services Discovered"
             description={`No microservices with active traffic found in namespace "${activeNamespace}".`}
             actionText="Refresh"
-            onAction={fetchTopologyData}
+            onAction={handleRetry}
           />
         ) : (
           <ReactFlow
@@ -587,8 +714,13 @@ export const DependencyGraph: React.FC = () => {
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onNodeClick={onNodeClick}
+            onPaneClick={() => {
+              setSelectedNodeId(null);
+              setIsolatedFlowOrigin(null);
+            }}
             onNodeMouseEnter={(_, node) => setHoveredId(node.id)}
             onNodeMouseLeave={() => setHoveredId(null)}
+            nodesDraggable={!layoutLocked}
             nodeTypes={nodeTypes as any}
             fitView
             onInit={(instance) => {
@@ -605,14 +737,26 @@ export const DependencyGraph: React.FC = () => {
                 isolated · no eBPF peer telemetry
               </Panel>
             )}
-            <Controls className="!bg-slate-900/90 !border !border-slate-700 !rounded-md overflow-hidden" />
+            <Controls
+              showInteractive={false}
+              className="!bg-slate-900/90 !border !border-slate-700 !rounded-md overflow-hidden"
+            >
+              <ControlButton
+                onClick={() => setLayoutLocked((v) => !v)}
+                title={layoutLocked ? 'Unlock layout' : 'Lock layout'}
+                aria-label={layoutLocked ? 'Unlock layout' : 'Lock layout'}
+              >
+                {layoutLocked ? <Lock className="w-3.5 h-3.5 text-cyan-400" /> : <Unlock className="w-3.5 h-3.5" />}
+              </ControlButton>
+            </Controls>
             <MiniMap
               nodeStrokeWidth={3}
               zoomable
               pannable
               className="!bg-slate-900/90 !border !border-slate-800 !rounded-md overflow-hidden"
               nodeColor={(node: any) => {
-                if ((node.data?.errorRate || 0) > 0.01) return '#f43f5e';
+                if ((node.data?.errorRate || 0) > errorWarningThreshold) return '#f43f5e';
+                if (showAnnotations && (node.data?.latencyP95 || 0) > latencyWarningThreshold) return '#f59e0b';
                 return '#06b6d4';
               }}
               maskColor="rgba(9, 13, 22, 0.75)"
@@ -629,6 +773,8 @@ export const DependencyGraph: React.FC = () => {
           <NodeDetailPanel
             serviceName={selected.data?.label || selected.id}
             nodeType={selected.data?.type}
+            nodeNamespace={selected.data?.namespace}
+            directionRole={selected.data?.directionRole}
             onClose={() => setSelectedNodeId(null)}
             language={selected.data?.language}
             stats={{
@@ -639,6 +785,8 @@ export const DependencyGraph: React.FC = () => {
             }}
             errorRole={selected.data?.errorRole}
             causeName={selected.data?.errorCause}
+            causeNames={selected.data?.errorCauses}
+            onSelectService={(id) => setSelectedNodeId(id)}
             onFocusCause={selected.data?.onFocusCause}
           />
         );

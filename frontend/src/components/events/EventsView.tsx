@@ -1,9 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
-import { useApp } from '../../context/AppContext';
+import { AlertTriangle, RefreshCw, Terminal } from 'lucide-react';
+import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { formatAge } from '../../lib/format';
 import type { KubernetesEvent } from '../../types/api';
+
+const LOGGABLE_KINDS = new Set([
+  'Pod',
+  'Deployment',
+  'ReplicaSet',
+  'StatefulSet',
+  'DaemonSet',
+  'Job',
+  'Service',
+]);
 
 /** Relative age with the absolute time in the cell tooltip. */
 function displayTime(value: string): string {
@@ -23,7 +33,45 @@ function windowDurationMs(window: string): number {
 }
 
 export const EventsView: React.FC = () => {
-  const { activeNamespace, refreshCount, refreshInterval, timeWindow } = useApp();
+  const {
+    activeNamespace,
+    refreshCount,
+    refreshInterval,
+    timeWindow,
+    setTimeWindow,
+    setActiveTab,
+    setSelectedService,
+    setLogSeed,
+  } = useApp();
+
+  const openEventLogs = (event: KubernetesEvent) => {
+    const firstMs = Date.parse(event.firstObservedAt);
+    const lastMs = Date.parse(event.lastObservedAt);
+    const anchorStart = Number.isFinite(firstMs) ? firstMs : lastMs;
+    const anchorEnd = Number.isFinite(lastMs) ? lastMs : anchorStart;
+    const padMs = 120_000; // ±2 minutes around the event
+    const hasTime = Number.isFinite(anchorStart) && Number.isFinite(anchorEnd);
+    const eventTime = hasTime
+      ? new Date(anchorEnd).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })
+      : '';
+
+    setSelectedService(null);
+    setLogSeed({
+      pod: event.involvedObjectName,
+      ...(hasTime
+        ? {
+            fromNs: Math.max(0, (anchorStart - padMs) * 1_000_000),
+            toNs: (anchorEnd + padMs) * 1_000_000,
+            label: `event ${eventTime} (±2m)`,
+          }
+        : {}),
+    });
+    setActiveTab('logs');
+  };
   const [events, setEvents] = useState<KubernetesEvent[]>([]);
   const [limit, setLimit] = useState(100);
   const [loading, setLoading] = useState(true);
@@ -79,8 +127,10 @@ export const EventsView: React.FC = () => {
       {/* Toolbar. The time range lives in the header (one place), so the only
           local control is how many persisted events to pull. */}
       <div className="flex flex-wrap items-center justify-end gap-2 text-xs font-mono">
-        <span className="text-slate-400">Limit:</span>
+        <label htmlFor="events-limit" className="text-slate-400">Limit:</label>
         <select
+          id="events-limit"
+          name="eventsLimit"
           value={limit}
           onChange={(e) => setLimit(Number(e.target.value))}
           aria-label="Number of persisted events to load"
@@ -113,6 +163,26 @@ export const EventsView: React.FC = () => {
           <p className="mt-1 text-xs text-slate-400">
             {events.length} outside this range — widen the time range to see them.
           </p>
+          <div className="mt-4 flex items-center justify-center gap-2">
+            {timeWindow !== '1h' && timeWindow !== '6h' && timeWindow !== '24h' && (
+              <button
+                type="button"
+                onClick={() => setTimeWindow('1h')}
+                className="px-3 py-1.5 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-200 transition-colors"
+              >
+                Show last 1h
+              </button>
+            )}
+            {timeWindow !== '24h' && (
+              <button
+                type="button"
+                onClick={() => setTimeWindow('24h')}
+                className="px-3 py-1.5 rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold font-mono transition-colors"
+              >
+                Show last 24h
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="overflow-x-auto rounded-md border border-slate-800 bg-slate-950/40">
@@ -125,12 +195,20 @@ export const EventsView: React.FC = () => {
                 <th className="p-3 text-right">Count</th>
                 <th className="p-3">Message</th>
                 <th className="p-3">Reported By</th>
+                <th className="p-3 text-center">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
-              {windowedEvents.map((event) => (
+              {windowedEvents.map((event) => {
+                const canViewLogs =
+                  Boolean(event.involvedObjectName) &&
+                  LOGGABLE_KINDS.has(event.involvedObjectKind);
+                return (
                 <tr key={event.uid} className="align-top hover:bg-slate-800/30">
-                  <td className="whitespace-nowrap p-3 font-mono text-slate-400" title={`First seen ${new Date(event.firstObservedAt).toLocaleString()}`}>
+                  <td
+                    className="whitespace-nowrap p-3 font-mono text-slate-400"
+                    title={`${new Date(event.lastObservedAt).toLocaleString()} (first seen ${new Date(event.firstObservedAt).toLocaleTimeString()})`}
+                  >
                     {displayTime(event.lastObservedAt)}
                   </td>
                   <td className="p-3">
@@ -144,8 +222,24 @@ export const EventsView: React.FC = () => {
                   <td className="p-3 text-right font-mono text-slate-200">{event.count}</td>
                   <td className="max-w-xl whitespace-normal p-3 text-slate-300">{event.message || '—'}</td>
                   <td className="p-3 text-slate-400">{event.reportingComponent || '—'}</td>
+                  <td className="p-3 text-center whitespace-nowrap">
+                    {canViewLogs ? (
+                      <button
+                        type="button"
+                        onClick={() => openEventLogs(event)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500 text-emerald-400 hover:text-slate-950 font-mono font-semibold border border-emerald-500/30 transition text-[11px]"
+                        title={`View logs for ${event.involvedObjectName} around this event`}
+                      >
+                        <Terminal className="w-3 h-3" />
+                        <span>Logs</span>
+                      </button>
+                    ) : (
+                      <span className="text-slate-600">—</span>
+                    )}
+                  </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
           <div className="flex items-center justify-between border-t border-slate-800 px-3 py-2 text-[10px] text-slate-400">

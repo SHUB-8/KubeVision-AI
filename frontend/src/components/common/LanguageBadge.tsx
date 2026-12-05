@@ -1,29 +1,5 @@
 import React from 'react';
-
-/**
- * Display name for a trace-reported runtime language (telemetry.sdk.language).
- * Raw values not in the map still render (capitalized), so an unknown runtime
- * degrades to readable text instead of being dropped.
- */
-export const languageLabel = (language: string): string => {
-  const raw = language.trim().toLowerCase();
-  if (!raw) return '';
-  const known: Record<string, string> = {
-    go: 'Go',
-    java: 'Java',
-    nodejs: 'Node.js',
-    javascript: 'JavaScript',
-    python: 'Python',
-    cpp: 'C++',
-    csharp: 'C#',
-    dotnet: '.NET',
-    rust: 'Rust',
-    ruby: 'Ruby',
-    php: 'PHP',
-    jvm: 'JVM',
-  };
-  return known[raw] ?? raw.charAt(0).toUpperCase() + raw.slice(1);
-};
+import { languageLabel } from '../../lib/format';
 
 export const LanguageBadge: React.FC<{ language: string }> = ({ language }) => {
   const label = languageLabel(language);

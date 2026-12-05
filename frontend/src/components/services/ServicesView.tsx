@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { Service, Endpoint, MetricSource } from '../../types/api';
-import { formatMs, formatPercent, formatRate } from '../../lib/format';
+import { formatMs, formatErrorRate, formatRate } from '../../lib/format';
 import { StatusBadge } from '../common/StatusBadge';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
@@ -17,6 +17,7 @@ import {
   Search,
   ChevronDown,
   ChevronRight,
+  X,
 } from 'lucide-react';
 
 const NO_METRIC_HINT = 'No matching metric was returned in the selected time window.';
@@ -36,10 +37,20 @@ export const ServicesView: React.FC = () => {
     activeNamespace,
     timeWindow,
     refreshCount,
+    config,
     setActiveTab,
     setSelectedService,
+    setSelectedTraceId,
+    setTraceSeed,
+    setLogSeed,
     selectedService,
+    navResetCount,
+    addToast,
   } = useApp();
+  const errorWarningThreshold = config?.thresholds.errorRateWarning ?? 0.01;
+  const errorCriticalThreshold = config?.thresholds.errorRateCritical ?? 0.05;
+  const latencyWarningThreshold = config?.thresholds.latencyWarning ?? 0.5;
+  const latencyCriticalThreshold = config?.thresholds.latencyCritical ?? 1.0;
 
   const [services, setServices] = useState<Service[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -56,6 +67,15 @@ export const ServicesView: React.FC = () => {
 
   const requestSeq = useRef(0);
   const isFirstRender = useRef(true);
+  const appliedServiceRef = useRef<string | null>(null);
+  const expandedSelectedRef = useRef<string | null>(null);
+  const initialNavResetRef = useRef(navResetCount);
+
+  useEffect(() => {
+    if (navResetCount === initialNavResetRef.current) return;
+    initialNavResetRef.current = navResetCount;
+    setSearchQuery('');
+  }, [navResetCount]);
 
   const fetchServices = async (background = false) => {
     if (!background) setLoading(true);
@@ -88,12 +108,26 @@ export const ServicesView: React.FC = () => {
   }, [refreshCount]);
 
   // Arriving from the topology panel's "Metrics" shortcut: narrow the list
-  // to that service and expand its endpoints once loaded.
+  // to that service once, and expand its endpoints once loaded. Never snap
+  // the search box back on subsequent 15s background refreshes.
   useEffect(() => {
-    if (!selectedService) return;
-    setSearchQuery(selectedService);
-    if (services.some((s) => s.name === selectedService) && !expandedEndpoints[selectedService]) {
-      toggleEndpoints(selectedService);
+    if (!selectedService) {
+      appliedServiceRef.current = null;
+      expandedSelectedRef.current = null;
+      return;
+    }
+    if (appliedServiceRef.current !== selectedService) {
+      appliedServiceRef.current = selectedService;
+      setSearchQuery(selectedService);
+    }
+    if (
+      expandedSelectedRef.current !== selectedService &&
+      services.some((s) => s.name === selectedService)
+    ) {
+      expandedSelectedRef.current = selectedService;
+      if (!expandedEndpoints[selectedService]) {
+        toggleEndpoints(selectedService);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedService, services]);
@@ -111,18 +145,21 @@ export const ServicesView: React.FC = () => {
       const epData = await api.getServiceEndpoints(serviceName, activeNamespace, timeWindow);
       setExpandedEndpoints((prev) => ({ ...prev, [serviceName]: epData }));
     } catch (err: any) {
-      console.error('Failed to load endpoints for service', serviceName, err);
+      addToast('error', `Failed to load endpoints for ${serviceName}: ${err.message}`);
     } finally {
       setLoadingEndpoints((prev) => ({ ...prev, [serviceName]: false }));
     }
   };
 
   const handleDrilldownTraces = (svcName: string) => {
+    setSelectedTraceId(null);
+    setTraceSeed(null);
     setSelectedService(svcName);
     setActiveTab('traces');
   };
 
   const handleDrilldownLogs = (svcName: string) => {
+    setLogSeed(null);
     setSelectedService(svcName);
     setActiveTab('logs');
   };
@@ -182,7 +219,7 @@ export const ServicesView: React.FC = () => {
         )}
         <span className="text-slate-400">
           Max P95
-          <span className={`ml-1.5 font-mono ${maxLatency > 0.5 ? 'text-amber-400' : 'text-slate-100'}`}>
+          <span className={`ml-1.5 font-mono ${maxLatency > latencyWarningThreshold ? 'text-amber-400' : 'text-slate-100'}`}>
             {maxLatency > 0 ? formatMs(maxLatency * 1000) : '—'}
           </span>
         </span>
@@ -193,17 +230,32 @@ export const ServicesView: React.FC = () => {
         <div className="relative w-full sm:w-80">
           <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
+            id="services-search"
+            name="servicesSearch"
             type="text"
             placeholder="Search service name..."
+            aria-label="Search service name"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-3 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
+            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear service search"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2 w-full sm:w-auto justify-end text-xs font-mono">
-          <span className="text-slate-400">Sort By:</span>
+          <label htmlFor="services-sort" className="text-slate-400">Sort By:</label>
           <select
+            id="services-sort"
+            name="servicesSort"
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as any)}
             className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
@@ -236,8 +288,10 @@ export const ServicesView: React.FC = () => {
           {filteredAndSortedServices.map((svc) => {
             const isExpanded = !!expandedEndpoints[svc.name];
             const isLoadingEp = !!loadingEndpoints[svc.name];
-            const hasErrors = svc.errorRate > 0.01;
-            const isHighLatency = svc.latencyP95 > 0.5;
+            const hasErrors = svc.errorRate > errorWarningThreshold;
+            const isCriticalError = svc.errorRate > errorCriticalThreshold;
+            const isHighLatency = svc.latencyP95 > latencyWarningThreshold;
+            const isCriticalLatency = svc.latencyP95 > latencyCriticalThreshold;
             const hasRate = svc.rate > 0;
             const hasMeasuredRate = hasRate && svc.rateSource === 'metrics';
             const hasLatency = svc.latencyP95 > 0;
@@ -253,18 +307,20 @@ export const ServicesView: React.FC = () => {
                       instead of holding a fixed width so the meta line cannot
                       wrap mid-word; the RED and action columns stay fixed, so
                       they still align across rows. */}
-                  <div className="flex items-center gap-3 md:flex-1 md:min-w-0">
-                    <button
-                      onClick={() => toggleEndpoints(svc.name)}
-                      className="p-1 rounded-md text-slate-400 hover:text-cyan-400 hover:bg-slate-800 transition-colors"
-                      title={isExpanded ? 'Collapse Endpoints' : 'Expand Endpoints'}
-                    >
+                  <button
+                    type="button"
+                    onClick={() => toggleEndpoints(svc.name)}
+                    aria-expanded={isExpanded}
+                    aria-label={isExpanded ? `Collapse ${svc.name} endpoints` : `Expand ${svc.name} endpoints`}
+                    className="flex items-center gap-3 md:flex-1 md:min-w-0 text-left group cursor-pointer rounded-md focus:outline-none"
+                  >
+                    <span className="p-1 rounded-md text-slate-400 group-hover:text-cyan-400 group-hover:bg-slate-800 transition-colors">
                       {isExpanded ? (
                         <ChevronDown className="w-5 h-5 text-cyan-400" />
                       ) : (
                         <ChevronRight className="w-5 h-5" />
                       )}
-                    </button>
+                    </span>
 
                     <div className="p-2.5 rounded-md bg-slate-800/80 border border-slate-700/60 text-cyan-400 shrink-0">
                       <Server className="w-5 h-5" />
@@ -272,7 +328,7 @@ export const ServicesView: React.FC = () => {
 
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-sm font-bold text-slate-100 tracking-tight truncate" title={svc.name}>
+                        <span className="text-sm font-bold text-slate-100 group-hover:text-cyan-300 tracking-tight truncate transition-colors" title={svc.name}>
                           {svc.name}
                         </span>
                         <StatusBadge status={svc.status} size="sm" />
@@ -288,7 +344,7 @@ export const ServicesView: React.FC = () => {
                         )}
                       </div>
                     </div>
-                  </div>
+                  </button>
 
                   {/* Middle: RED Telemetry Metrics. Fixed width on md+ keeps the
                       three columns aligned across every row. */}
@@ -318,13 +374,15 @@ export const ServicesView: React.FC = () => {
                         className={`text-sm font-semibold ${
                           !hasMeasuredRate
                             ? 'text-slate-400'
-                            : hasErrors
+                            : isCriticalError
                               ? 'text-rose-400'
-                              : 'text-slate-300'
+                              : hasErrors
+                                ? 'text-amber-400'
+                                : 'text-slate-300'
                         }`}
                         title={hasMeasuredRate ? undefined : NO_METRIC_HINT}
                       >
-                        {hasMeasuredRate ? formatPercent(svc.errorRate) : 'no data'}
+                        {hasMeasuredRate ? formatErrorRate(svc.errorRate) : 'no data'}
                       </span>
                     </div>
 
@@ -336,9 +394,11 @@ export const ServicesView: React.FC = () => {
                         className={`text-sm font-semibold ${
                           !hasLatency
                             ? 'text-slate-400'
-                            : isHighLatency
-                              ? 'text-amber-400'
-                              : 'text-slate-200'
+                            : isCriticalLatency
+                              ? 'text-rose-400'
+                              : isHighLatency
+                                ? 'text-amber-400'
+                                : 'text-slate-200'
                         }`}
                         title={hasLatency ? undefined : NO_METRIC_HINT}
                       >
@@ -393,6 +453,10 @@ export const ServicesView: React.FC = () => {
                     <EndpointList
                       endpoints={expandedEndpoints[svc.name] || []}
                       loading={isLoadingEp}
+                      errorWarningThreshold={errorWarningThreshold}
+                      errorCriticalThreshold={errorCriticalThreshold}
+                      latencyWarningThreshold={latencyWarningThreshold}
+                      latencyCriticalThreshold={latencyCriticalThreshold}
                     />
                   </div>
                 )}

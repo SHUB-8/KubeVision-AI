@@ -184,8 +184,11 @@ export const api = {
     return handleResponse<UISettings>(res);
   },
 
-  async getClusterInfo(): Promise<ClusterInfo> {
-    const res = await fetch(`${BASE_URL}/cluster`);
+  async getClusterInfo(namespace?: string): Promise<ClusterInfo> {
+    const params = new URLSearchParams();
+    if (namespace) params.set('namespace', namespace);
+    const qs = params.toString();
+    const res = await fetch(`${BASE_URL}/cluster${qs ? `?${qs}` : ''}`);
     return handleResponse<ClusterInfo>(res);
   },
 

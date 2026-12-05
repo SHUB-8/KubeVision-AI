@@ -29,6 +29,8 @@ export function formatMs(ms: number | null | undefined): string {
 /** Formats a request rate; returns an em dash when nothing was measured. */
 export function formatRate(ratePerSecond: number | null | undefined, digits = 2): string {
   if (ratePerSecond === null || ratePerSecond === undefined || Number.isNaN(ratePerSecond)) return '—';
+  if (ratePerSecond > 0 && ratePerSecond < 0.001) return '<0.001/s';
+  if (ratePerSecond > 0 && ratePerSecond < 0.01) return `${ratePerSecond.toFixed(3)}/s`;
   return `${ratePerSecond.toFixed(digits)}/s`;
 }
 
@@ -89,4 +91,29 @@ export function formatErrorRate(rate: number | null | undefined): string {
   if (rate < 0.001) return '<0.1%';
   if (rate < 0.01) return `${(rate * 100).toFixed(2)}%`;
   return `${(rate * 100).toFixed(1)}%`;
+}
+
+/**
+ * Display name for a trace-reported runtime language (telemetry.sdk.language).
+ * Raw values not in the map still render (capitalized), so an unknown runtime
+ * degrades to readable text instead of being dropped.
+ */
+export function languageLabel(language: string): string {
+  const raw = language.trim().toLowerCase();
+  if (!raw) return '';
+  const known: Record<string, string> = {
+    go: 'Go',
+    java: 'Java',
+    nodejs: 'Node.js',
+    javascript: 'JavaScript',
+    python: 'Python',
+    cpp: 'C++',
+    csharp: 'C#',
+    dotnet: '.NET',
+    rust: 'Rust',
+    ruby: 'Ruby',
+    php: 'PHP',
+    jvm: 'JVM',
+  };
+  return known[raw] ?? raw.charAt(0).toUpperCase() + raw.slice(1);
 }

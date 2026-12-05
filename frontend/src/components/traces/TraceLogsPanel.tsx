@@ -15,8 +15,11 @@ const displayLine = (line: string): string => {
   if (!trimmed.startsWith('{')) return trimmed;
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    const message = parsed.message ?? parsed.log ?? parsed.msg;
-    return typeof message === 'string' ? message : trimmed;
+    const message = parsed.log ?? parsed.message ?? parsed.msg;
+    if (typeof message === 'string') {
+      return message.trim() === '' ? '(empty stdout line)' : message;
+    }
+    return trimmed;
   } catch {
     return trimmed;
   }
@@ -36,28 +39,36 @@ const SUSPICIOUS = /(\berror\b|\bfail(ed|ure)?\b|\bexception\b|\bpanic\b|\bdenie
 
 export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose }) => {
   const [data, setData] = useState<TraceLogs | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loadedTraceId, setLoadedTraceId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [onlySuspicious, setOnlySuspicious] = useState<boolean>(true);
+  const loading = loadedTraceId !== traceId;
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     let mounted = true;
-    setLoading(true);
     api.getTraceLogs(traceId)
       .then((result) => {
         if (mounted) {
           setData(result);
-          const count = (result?.entries ?? []).filter((entry) => SUSPICIOUS.test(displayLine(entry.line))).length;
-          if (count === 0 && (result?.entries ?? []).length > 0) {
-            setOnlySuspicious(false);
-          }
+          setError(null);
+          const entries = result?.entries ?? [];
+          const count = entries.filter((entry) => SUSPICIOUS.test(displayLine(entry.line))).length;
+          setOnlySuspicious(!(count === 0 && entries.length > 0));
         }
       })
       .catch((err: Error) => {
         if (mounted) setError(err.message);
       })
       .finally(() => {
-        if (mounted) setLoading(false);
+        if (mounted) setLoadedTraceId(traceId);
       });
     return () => {
       mounted = false;

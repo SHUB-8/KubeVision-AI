@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { Endpoint } from '../../types/api';
 import {
@@ -13,12 +13,13 @@ import {
   Globe,
 } from 'lucide-react';
 import { LoadingSpinner } from '../common/LoadingSpinner';
-import { languageLabel } from '../common/LanguageBadge';
-import { formatBytesRate, formatRate, formatMs, formatErrorRate } from '../../lib/format';
+import { formatBytesRate, formatErrorRate, formatMs, formatRate, languageLabel } from '../../lib/format';
 
 interface NodeDetailPanelProps {
   serviceName: string;
   nodeType?: string;
+  nodeNamespace?: string;
+  directionRole?: 'service' | 'client' | 'egress';
   onClose: () => void;
   /** Runtime language reported by telemetry for this node, when known. */
   language?: string;
@@ -26,53 +27,80 @@ interface NodeDetailPanelProps {
   stats?: { errorRate?: number; latencyP95?: number; rate?: number; bytesRate?: number };
   /** 'origin' started the cascade, 'inherited' only passed it on. */
   errorRole?: 'origin' | 'inherited';
-  /** For an inherited service: the downstream service that failed first. */
+  /** For an inherited service: the downstream service(s) that failed first. */
   causeName?: string;
+  causeNames?: string[];
+  onSelectService?: (serviceId: string) => void;
   onFocusCause?: () => void;
 }
 
 export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   serviceName,
   nodeType,
+  nodeNamespace,
+  directionRole,
   onClose,
   language,
   stats,
   errorRole,
   causeName,
+  causeNames,
+  onSelectService,
   onFocusCause,
 }) => {
-  const { activeNamespace, timeWindow, setActiveTab, setSelectedService, setLogSeed, setTraceSeed } = useApp();
+  const {
+    activeNamespace,
+    timeWindow,
+    config,
+    setActiveTab,
+    setSelectedService,
+    setSelectedTraceId,
+    setLogSeed,
+    setTraceSeed,
+  } = useApp();
   const [endpoints, setEndpoints] = useState<Endpoint[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
   const isExternal = nodeType === 'external' || serviceName.includes('outgoing') || serviceName.startsWith('external:');
+  const isCrossNamespace = nodeType === 'cross-namespace';
+  const targetNamespace = nodeNamespace || activeNamespace;
+  const skipEndpoints = isExternal || isCrossNamespace;
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const currentKey = `${serviceName}:${targetNamespace}:${timeWindow}`;
+  const loading = !skipEndpoints && loadedKey !== currentKey;
 
   useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (skipEndpoints) return;
     let isMounted = true;
-    if (isExternal) {
-      setLoading(false);
-      return;
-    }
-    async function loadEndpoints() {
-      setLoading(true);
-      setError(null);
-      try {
-        const data = await api.getServiceEndpoints(serviceName, activeNamespace, timeWindow);
-        if (isMounted) setEndpoints(data);
-      } catch (err: any) {
+    const key = `${serviceName}:${targetNamespace}:${timeWindow}`;
+    api.getServiceEndpoints(serviceName, targetNamespace, timeWindow)
+      .then((data) => {
+        if (!isMounted) return;
+        setEndpoints(data);
+        setError(null);
+      })
+      .catch((err: any) => {
         if (isMounted) setError(err.message);
-      } finally {
-        if (isMounted) setLoading(false);
-      }
-    }
-    loadEndpoints();
+      })
+      .finally(() => {
+        if (isMounted) setLoadedKey(key);
+      });
     return () => {
       isMounted = false;
     };
-  }, [serviceName, activeNamespace, timeWindow, isExternal]);
+  }, [serviceName, targetNamespace, timeWindow, skipEndpoints]);
 
   const goToTraces = () => {
+    setSelectedTraceId(null);
+    setTraceSeed(null);
     setSelectedService(serviceName);
     setActiveTab('traces');
   };
@@ -80,10 +108,13 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   // Degraded-state actions: jump straight to the evidence instead of making
   // the user re-type filters. Thresholds match the row coloring used across
   // the app (>1% errors, >500ms p95).
+  const latencyWarningThreshold = config?.thresholds.latencyWarning ?? 0.5;
+  const showProtocolStats = config?.display.showProtocolStats ?? true;
   const hasErrors = (stats?.errorRate ?? 0) > 0;
-  const isSlow = (stats?.latencyP95 ?? 0) > 0.5;
+  const isSlow = (stats?.latencyP95 ?? 0) > latencyWarningThreshold;
   const isDegraded = hasErrors || isSlow;
   const goToFailingTraces = () => {
+    setSelectedTraceId(null);
     setTraceSeed({ status: 'error' });
     setSelectedService(serviceName);
     setActiveTab('traces');
@@ -96,12 +127,14 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   const goWithSlowTraces = () => {
     const p95Ms = (stats?.latencyP95 ?? 0) * 1000;
     const threshold = p95Ms > 100 ? Math.round(p95Ms * 0.5) : 100;
+    setSelectedTraceId(null);
     setTraceSeed({ minDurationMs: threshold });
     setSelectedService(serviceName);
     setActiveTab('traces');
   };
 
   const goToLogs = () => {
+    setLogSeed(null);
     setSelectedService(serviceName);
     setActiveTab('logs');
   };
@@ -112,7 +145,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   };
 
   return (
-    <div className="absolute top-4 right-4 bottom-4 w-96 max-w-[calc(100vw-2rem)] bg-slate-900/95 border border-slate-700/80 rounded-md flex flex-col z-30 overflow-hidden animate-in fade-in slide-in-from-right-4 duration-200">
+    <div className="absolute top-4 right-4 bottom-4 w-96 max-w-[calc(100vw-2rem)] bg-slate-900/95 border border-slate-700/80 rounded-md flex flex-col z-30 overflow-hidden">
       {/* Header */}
       <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-800/40">
         <div className="flex items-center gap-2.5 overflow-hidden">
@@ -124,11 +157,11 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
               {isExternal && serviceName === 'outgoing' ? 'outgoing (egress)' : serviceName}
             </h3>
             <p className="text-[11px] font-mono text-slate-400">
-              {isExternal ? 'type: external dependency' : `ns: ${activeNamespace}`}
+              {isExternal ? 'type: external dependency' : `ns: ${targetNamespace}`}
               {language && (
                 <span
                   title={`Runtime language reported by telemetry: ${language}`}
-                  className="ml-1.5 px-1 py-px rounded bg-slate-800 border border-slate-700 text-[10px] text-violet-300"
+                  className="ml-1.5 px-1 py-px rounded-sm bg-slate-800 border border-slate-700 text-[10px] text-slate-300"
                 >
                   {languageLabel(language)}
                 </span>
@@ -138,41 +171,50 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
         </div>
         <button
           onClick={onClose}
-          className="p-1.5 text-slate-400 hover:text-slate-200 rounded-lg hover:bg-slate-800 transition"
+          aria-label="Close service panel"
+          className="p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 transition"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      {/* Action Shortcut Bar */}
-      <div className="grid grid-cols-3 gap-1 p-2 bg-slate-950/40 border-b border-slate-800/80 text-[11px] font-medium">
-        <button
-          onClick={goToServices}
-          className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50 transition"
-        >
-          <Activity className="w-3 h-3 text-cyan-400" />
-          <span>Metrics</span>
-        </button>
-        <button
-          onClick={goToTraces}
-          className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg bg-slate-800/70 hover:bg-indigo-500/15 text-slate-300 hover:text-indigo-300 border border-slate-700/50 transition"
-        >
-          <GitBranch className="w-3 h-3 text-indigo-400" />
-          <span>Traces</span>
-        </button>
-        <button
-          onClick={goToLogs}
-          className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg bg-slate-800/70 hover:bg-emerald-500/15 text-slate-300 hover:text-emerald-300 border border-slate-700/50 transition"
-        >
-          <Terminal className="w-3 h-3 text-emerald-400" />
-          <span>Logs</span>
-        </button>
-      </div>
+      {/* Action Shortcut Bar — only shown for services inside the active namespace */}
+      {!skipEndpoints && (
+        <div className="grid grid-cols-3 gap-1 p-2 bg-slate-950/40 border-b border-slate-800/80 text-[11px] font-medium">
+          <button
+            onClick={goToServices}
+            className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50 transition"
+          >
+            <Activity className="w-3 h-3 text-cyan-400" />
+            <span>Metrics</span>
+          </button>
+          <button
+            onClick={goToTraces}
+            className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50 transition"
+          >
+            <GitBranch className="w-3 h-3 text-cyan-400" />
+            <span>Traces</span>
+          </button>
+          <button
+            onClick={goToLogs}
+            className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50 transition"
+          >
+            <Terminal className="w-3 h-3 text-cyan-400" />
+            <span>Logs</span>
+          </button>
+        </div>
+      )}
 
       {/* Live Telemetry Summary */}
       <div className="grid grid-cols-3 gap-2 px-3 py-2 bg-slate-950/40 border-b border-slate-800 text-[10px] font-mono">
         <div>
-          <span className="text-slate-400 uppercase block tracking-wider text-[9px]">Inbound</span>
+          <span className="text-slate-400 uppercase block tracking-wider text-[9px]">
+            {directionRole === 'egress'
+              ? 'Egress'
+              : directionRole === 'client'
+                ? 'Outbound'
+                : 'Inbound'}
+          </span>
           <span className="text-slate-200 font-medium">
             {stats?.rate ? `${stats.rate.toFixed(1)}/s` : '—'}
           </span>
@@ -210,11 +252,13 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                 : `Slow: p95 ${((stats?.latencyP95 ?? 0) * 1000).toFixed(0)} ms`}
             </span>
           </div>
-          {hasErrors && errorRole === 'inherited' && causeName && (
+          {hasErrors && errorRole === 'inherited' && (causeNames?.length || causeName) && (
             <p className="text-[11px] leading-relaxed text-rose-200/90">
               Its own calls are failing downstream in{' '}
-              <span className="font-semibold text-rose-200">{causeName}</span> — start there, not
-              with this service's logs.
+              <span className="font-semibold text-rose-200">
+                {(causeNames?.length ? causeNames : [causeName!]).join(', ')}
+              </span>{' '}
+              — start there, not with this service's logs.
             </p>
           )}
           {hasErrors && errorRole === 'origin' && (
@@ -222,33 +266,35 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
               This is where the failure starts: its own calls fail while its callers stay clean.
             </p>
           )}
-          <div className={`grid gap-1.5 ${hasErrors && isSlow ? 'grid-cols-3' : hasErrors ? 'grid-cols-2' : 'grid-cols-1'}`}>
+          <div className="flex flex-wrap gap-1.5">
             {hasErrors && (
               <>
                 <button
                   onClick={goToFailingTraces}
-                  className="flex items-center justify-center gap-1 py-1.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 transition"
+                  className="flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 transition"
                   title="Open Tempo traces filtered to failing spans (server-side)"
                 >
-                  <GitBranch className="w-3 h-3" />
+                  <GitBranch className="w-3 h-3 shrink-0" />
                   <span>Failing traces</span>
                 </button>
-                {errorRole === 'inherited' && causeName && onFocusCause && (
-                  <button
-                    onClick={onFocusCause}
-                    className="flex items-center justify-center gap-1 py-1.5 rounded-md bg-slate-800/70 hover:bg-slate-700 border border-slate-700 text-slate-200 transition"
-                    title={`Inspect ${causeName}, the service where this cascade starts`}
-                  >
-                    <AlertTriangle className="w-3 h-3 text-rose-400" />
-                    <span>Cause: {causeName}</span>
-                  </button>
-                )}
+                {errorRole === 'inherited' &&
+                  (causeNames?.length ? causeNames : causeName ? [causeName] : []).map((target) => (
+                    <button
+                      key={target}
+                      onClick={() => (onSelectService ? onSelectService(target) : onFocusCause?.())}
+                      className="flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-slate-700 border border-slate-700 text-slate-200 transition"
+                      title={`Inspect ${target}, the failing downstream dependency`}
+                    >
+                      <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0" />
+                      <span className="truncate">Cause: {target}</span>
+                    </button>
+                  ))}
                 <button
                   onClick={goWithErrorLogs}
-                  className="flex items-center justify-center gap-1 py-1.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 transition"
+                  className="flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 transition"
                   title="Open Loki logs filtered to error lines"
                 >
-                  <Terminal className="w-3 h-3" />
+                  <Terminal className="w-3 h-3 shrink-0" />
                   <span>Error logs</span>
                 </button>
               </>
@@ -256,10 +302,10 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
             {isSlow && (
               <button
                 onClick={goWithSlowTraces}
-                className="flex items-center justify-center gap-1 py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 transition"
+                className="flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 transition"
                 title="Open Tempo traces filtered to slow requests (≥ 100 ms)"
               >
-                <Clock className="w-3 h-3" />
+                <Clock className="w-3 h-3 shrink-0" />
                 <span>Slow traces</span>
               </button>
             )}
@@ -269,24 +315,28 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
 
       {/* Content */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        {isExternal ? (
-          <div className="p-3.5 bg-slate-800/40 border border-slate-700/60 rounded-md text-xs font-mono space-y-2.5">
+        {isCrossNamespace ? (
+          <div className="p-3.5 bg-slate-800/40 border border-slate-700/60 rounded-md text-xs font-mono space-y-2">
+            <div className="flex items-center gap-2 text-cyan-300 font-semibold">
+              <Server className="w-4 h-4 text-cyan-400" />
+              <span>Cross-Namespace Dependency</span>
+            </div>
+            <p className="text-slate-300 text-[11px] leading-relaxed">
+              This workload runs in namespace <code className="text-cyan-300">{targetNamespace}</code>, outside the currently selected <code className="text-slate-200">{activeNamespace}</code> view.
+            </p>
+          </div>
+        ) : isExternal ? (
+          <div className="p-3.5 bg-slate-800/40 border border-slate-700/60 rounded-md text-xs font-mono space-y-2">
             <div className="flex items-center gap-2 text-cyan-300 font-semibold">
               <Globe className="w-4 h-4 text-cyan-400" />
               <span>External Egress Traffic</span>
             </div>
             <p className="text-slate-300 text-[11px] leading-relaxed">
-              This node aggregates network traffic originating from workloads in this namespace that exit the Kubernetes cluster.
+              Aggregated outbound network calls from workloads in this namespace to destinations that did not resolve to an internal Kubernetes service.
             </p>
-            <div className="p-2.5 rounded bg-slate-900/60 border border-slate-700/40 text-[10px] text-slate-400 space-y-1">
-              <span className="text-slate-300 font-semibold block">Common Egress Targets:</span>
-              <div>• Cloud Instance Metadata (<code className="text-cyan-300">169.254.169.254</code>)</div>
-              <div>• External payment gateways &amp; third-party APIs</div>
-              <div>• External DNS, monitoring, and telemetry ingestion</div>
-            </div>
-            <div className="text-[10px] text-slate-400 italic">
-              Grouped and observed via eBPF socket flows (<code className="text-slate-300">rename_unresolved_hosts_outgoing</code>).
-            </div>
+            <p className="text-[10px] text-slate-400 leading-relaxed">
+              Server-side endpoint metrics and latency histograms are not instrumented on external hosts.
+            </p>
           </div>
         ) : (
           <div>
@@ -300,12 +350,14 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
             {loading ? (
               <LoadingSpinner message="Loading endpoints…" size="sm" />
             ) : error ? (
-              <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs">
+              <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs">
                 {error}
               </div>
             ) : endpoints.length === 0 ? (
               <p className="text-xs text-slate-400 italic py-2">
-                No HTTP/gRPC endpoints recorded in this window.
+                {directionRole === 'client'
+                  ? 'This workload generates outbound traffic and exposes no inbound endpoints.'
+                  : 'No HTTP/gRPC endpoints recorded in this window.'}
               </p>
             ) : (
               <div className="space-y-2">
@@ -318,7 +370,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                       <span className="text-[11px] font-mono font-medium text-cyan-300 break-all">
                         {ep.path}
                       </span>
-                      {ep.method && (
+                      {showProtocolStats && ep.method && (
                         <span className="text-[9px] px-1 py-0.5 font-mono uppercase bg-slate-700 text-slate-300 rounded font-semibold shrink-0">
                           {ep.method}
                         </span>
@@ -329,19 +381,19 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                       <div>
                         <span className="text-slate-400 block">Rate</span>
                         <span className="text-slate-200">
-                          {ep.rate > 0 ? `${ep.rate.toFixed(2)}/s` : <span className="text-slate-400">not measured</span>}
+                          {ep.rate > 0 ? formatRate(ep.rate) : <span className="text-slate-400">not measured</span>}
                         </span>
                       </div>
                       <div>
                         <span className="text-slate-400 block">P95</span>
                         <span className="text-slate-200">
-                          {ep.latencyP95 > 0 ? `${(ep.latencyP95 * 1000).toFixed(0)} ms` : <span className="text-slate-400">not measured</span>}
+                          {ep.latencyP95 > 0 ? formatMs(ep.latencyP95 * 1000) : <span className="text-slate-400">not measured</span>}
                         </span>
                       </div>
                       <div>
                         <span className="text-slate-400 block">P99</span>
                         <span className="text-slate-200">
-                          {ep.latencyP99 > 0 ? `${(ep.latencyP99 * 1000).toFixed(0)} ms` : <span className="text-slate-400">not measured</span>}
+                          {ep.latencyP99 > 0 ? formatMs(ep.latencyP99 * 1000) : <span className="text-slate-400">not measured</span>}
                         </span>
                       </div>
                     </div>

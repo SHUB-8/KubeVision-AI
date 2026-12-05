@@ -1,10 +1,10 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Trace, Span } from '../../types/api';
 import { formatNs } from '../../lib/format';
 import { serviceStep } from '../../lib/serviceColor';
 import { isFailingSpan } from '../../lib/trace';
 import type { CascadeInfo } from '../../lib/cascade';
-import { Search, RotateCcw, ChevronRight, X } from 'lucide-react';
+import { Search, RotateCcw, ChevronRight, X, AlertTriangle } from 'lucide-react';
 
 interface TraceFlameGraphProps {
   trace: Trace;
@@ -85,7 +85,7 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
   const [pinnedId, setPinnedId] = useState<string | null>(null);
   const [zoomRootId, setZoomRootId] = useState<string | null>(null);
 
-  const { flameRows, windowNs, traceNs, nodeMap, errorCount } = useMemo(() => {
+  const { flameRows, windowNs, traceNs, nodeMap, errorCount, inferredCount } = useMemo(() => {
     const spans = trace.spans ?? [];
     if (spans.length === 0) {
       return {
@@ -94,6 +94,7 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
         traceNs: 1,
         nodeMap: new Map<string, FlameNode>(),
         errorCount: 0,
+        inferredCount: 0,
       };
     }
 
@@ -126,6 +127,7 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
     const nodeMap = new Map<string, FlameNode>();
     const visited = new Set<string>();
     let errorCount = 0;
+    let inferredCount = 0;
 
     const build = (
       span: Span,
@@ -168,7 +170,8 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
         }
       }
       node.selfTimeNs = Math.max(0, dur - childTotal);
-      if (span.statusCode && !span.statusCode.includes('OK')) errorCount += 1;
+      if (isFailingSpan(span)) errorCount += 1;
+      if (span.parentInferred || span.rpcNameInferred) inferredCount += 1;
 
       (rows[depth] ??= []).push(node);
       return node;
@@ -199,8 +202,19 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
       return { nodes: ordered, lanes: Math.max(1, laneEnds.length) };
     });
 
-    return { flameRows: packedRows, windowNs, traceNs, nodeMap, errorCount };
+    return { flameRows: packedRows, windowNs, traceNs, nodeMap, errorCount, inferredCount };
   }, [trace, zoomRootId]);
+
+  useEffect(() => {
+    if (!pinnedId && !zoomRootId) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (pinnedId) setPinnedId(null);
+      else if (zoomRootId) setZoomRootId(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pinnedId, zoomRootId]);
 
   const searchActive = searchTerm.trim() !== '';
 
@@ -240,7 +254,10 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
   // A span opened in the detail drawer stays highlighted, even from the
   // waterfall view, so switching layouts never loses the selection.
   const highlightedId = pinnedId ?? selectedSpanId ?? null;
-  const percentOfTrace = (node: FlameNode) => ((node.span.duration / traceNs) * 100).toFixed(1);
+  const percentOfTrace = (node: FlameNode) => {
+    const pct = (node.span.duration / traceNs) * 100;
+    return pct > 0 && pct < 0.1 ? '<0.1' : pct.toFixed(1);
+  };
 
   return (
     <div className="space-y-3 font-mono">
@@ -250,6 +267,8 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
         <div className="relative w-full sm:w-80">
           <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
+            id="flamegraph-span-search"
+            name="flamegraphSearch"
             type="text"
             placeholder="Search service or operation…"
             value={searchTerm}
@@ -286,6 +305,24 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
             Reset zoom
           </button>
         )}
+
+        {cascade?.origin && (
+          <button
+            type="button"
+            onClick={() => {
+              setZoomRootId(null);
+              setPinnedId(cascade.origin!.spanId);
+              onSelectSpan(cascade.origin!);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-xs text-rose-300 transition-colors"
+            title={`Jump to failure origin: ${cascade.origin.serviceName} (${cascade.origin.operationName})`}
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>Jump to failure</span>
+          </button>
+        )}
+
+        <span className="sr-only">Flame graph controls</span>
       </div>
 
       {breadcrumbs.length > 0 && (
@@ -318,6 +355,7 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
       {/* Canvas: axis, guides and bars share one min-width wrapper, so they stay
           registered with each other when the graph scrolls horizontally. */}
       <div
+        onClick={() => setPinnedId(null)}
         onPointerMove={handlePointerMove}
         onPointerLeave={() => {
           setHoveredNode(null);
@@ -359,7 +397,7 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
             <div className="relative">
               {flameRows.map((row, depth) => (
                 <div key={depth} className="relative" style={{ height: row.lanes * ROW_H }}>
-                  {row.nodes.map((node) => {
+                  {row.nodes.map((node, nodeIdx) => {
                     const isPinned = highlightedId === node.span.spanId;
                     const isError = isFailingSpan(node.span);
                     const errorRole = cascade?.roles.get(node.span.spanId);
@@ -375,14 +413,20 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
                         : ERROR_STYLE
                       : styleFor(node.span.serviceName);
 
+                    const isInferred = Boolean(node.span.parentInferred || node.span.rpcNameInferred);
+
                     return (
                       <button
-                        key={node.span.spanId}
+                        key={`${node.span.spanId}-${nodeIdx}`}
                         type="button"
                         aria-pressed={isPinned}
                         aria-label={`${node.span.serviceName}: ${node.span.operationName} — ${formatNs(node.span.duration)}`}
-                        onClick={() => setPinnedId(node.span.spanId)}
-                        onDoubleClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPinnedId(node.span.spanId);
+                        }}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
                           setZoomRootId(node.span.spanId);
                           setPinnedId(null);
                         }}
@@ -394,11 +438,17 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
                           height: BAR_H,
                         }}
                         className={`absolute flex items-center gap-1 overflow-hidden rounded-[2px] border px-1.5 text-left text-[10px] cursor-pointer transition-[filter,box-shadow] duration-150 hover:brightness-110 ${style.bg} ${style.border} ${style.text} ${
-                          isPinned ? 'ring-2 ring-cyan-400 z-20' : 'z-10'
+                          isPinned ? 'ring-2 ring-white ring-offset-1 ring-offset-slate-950 z-20' : 'z-10'
                         } ${dimmed ? 'opacity-25' : ''} ${
                           isMatch ? 'outline outline-1 outline-slate-100/80 z-20' : ''
                         }`}
                       >
+                        {isInferred && (
+                          <span
+                            className="shrink-0 w-1.5 h-1.5 rounded-full bg-amber-400 ring-1 ring-slate-950/60"
+                            title="Inferred link or RPC method (recovered, not directly observed)"
+                          />
+                        )}
                         {/* Label steps down with the bar instead of truncating
                             everything to the same useless fragment. */}
                         {node.widthPct >= 4 && (
@@ -456,7 +506,7 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
             <div className="text-[11px] font-medium text-slate-200 mb-1.5 break-all">
               {hoveredNode.span.operationName}
             </div>
-            {hoveredNode.span.statusCode && !hoveredNode.span.statusCode.includes('OK') && (
+            {isFailingSpan(hoveredNode.span) && (
               <div className="mb-1.5 text-[10px]">
                 {cascade?.roles.get(hoveredNode.span.spanId) === 'propagated' ? (
                   <span className="text-rose-300/80">inherited failure</span>
@@ -478,20 +528,40 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
                 </div>
               )}
             </div>
-            <div className="mt-1.5 pt-1.5 border-t border-slate-800 text-[9px] text-slate-400">
-              click to pin · double-click to zoom
-            </div>
+            {(hoveredNode.span.parentInferred || hoveredNode.span.rpcNameInferred) && (
+              <div className="mt-1.5 pt-1.5 border-t border-slate-800 text-[10px] text-amber-300">
+                {[
+                  hoveredNode.span.parentInferred ? 'link inferred' : null,
+                  hoveredNode.span.rpcNameInferred ? 'method inferred' : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {errorCount > 0 && (
-        <div
-          className="flex items-center gap-1.5 px-1 text-[10px] text-slate-400"
-          title="Spans whose recorded status is not OK"
-        >
-          <span className="h-2 w-2 rounded-[1px] bg-rose-600" />
-          error span
+      {(errorCount > 0 || inferredCount > 0) && (
+        <div className="flex flex-wrap items-center gap-4 px-1 text-[10px] text-slate-400">
+          {errorCount > 0 && (
+            <div
+              className="flex items-center gap-1.5"
+              title="Failing spans (solid rose = failure origin, translucent rose = inherited failure)"
+            >
+              <span className="h-2 w-2 rounded-[1px] bg-rose-600" />
+              <span>error span ({errorCount})</span>
+            </div>
+          )}
+          {inferredCount > 0 && (
+            <div
+              className="flex items-center gap-1.5"
+              title="Amber dot = parent link or RPC method recovered by KubeVision from the paired span, not observed on the wire"
+            >
+              <span className="h-2 w-2 rounded-full bg-amber-400" />
+              <span>inferred ({inferredCount})</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -551,12 +621,14 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
             >
               Zoom subtree
             </button>
-            <button
-              onClick={() => onSelectSpan(pinnedNode.span)}
-              className="px-2.5 py-1 rounded-sm bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-[11px] font-semibold transition-colors"
-            >
-              Inspect span
-            </button>
+            {selectedSpanId !== pinnedNode.span.spanId && (
+              <button
+                onClick={() => onSelectSpan(pinnedNode.span)}
+                className="px-2.5 py-1 rounded-sm bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-[11px] font-semibold transition-colors"
+              >
+                Inspect span
+              </button>
+            )}
             <button
               onClick={() => setPinnedId(null)}
               className="p-1 rounded-sm text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"

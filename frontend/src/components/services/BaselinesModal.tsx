@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
-import { useApp } from '../../context/AppContext';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { Baseline } from '../../types/api';
 import { X, RefreshCw, Database, TrendingUp } from 'lucide-react';
 import { LoadingSpinner } from '../common/LoadingSpinner';
+import { formatAge, formatMs, formatRate } from '../../lib/format';
 
 interface BaselinesModalProps {
   serviceName: string;
@@ -16,12 +17,13 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
 }) => {
   const { activeNamespace, timeWindow, addToast } = useApp();
   const [baselines, setBaselines] = useState<Baseline[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [recalculating, setRecalculating] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const currentKey = `${serviceName}:${timeWindow}`;
+  const loading = loadedKey !== currentKey;
 
-  const fetchBaselines = async () => {
-    setLoading(true);
+  const fetchBaselines = useCallback(async () => {
     setError(null);
     try {
       const data = await api.getBaselines(serviceName, timeWindow);
@@ -29,13 +31,37 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
     } catch (err: any) {
       setError(err.message);
     } finally {
-      setLoading(false);
+      setLoadedKey(`${serviceName}:${timeWindow}`);
     }
-  };
+  }, [serviceName, timeWindow]);
 
   useEffect(() => {
-    fetchBaselines();
+    let active = true;
+    const key = `${serviceName}:${timeWindow}`;
+    api.getBaselines(serviceName, timeWindow)
+      .then((data) => {
+        if (!active) return;
+        setBaselines(data);
+        setError(null);
+      })
+      .catch((err: any) => {
+        if (active) setError(err.message);
+      })
+      .finally(() => {
+        if (active) setLoadedKey(key);
+      });
+    return () => {
+      active = false;
+    };
   }, [serviceName, timeWindow]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const handleRecalculate = async () => {
     setRecalculating(true);
@@ -51,8 +77,17 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 animate-in fade-in duration-200">
-      <div className="bg-slate-900 border border-slate-700/80 rounded-md w-full max-w-2xl overflow-hidden flex flex-col max-h-[85vh]">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="baselines-modal-title"
+    >
+      <div
+        className="bg-slate-900 border border-slate-700/80 rounded-md w-full max-w-2xl overflow-hidden flex flex-col max-h-[85vh]"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Modal Header */}
         <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-800/40">
           <div className="flex items-center gap-3">
@@ -60,17 +95,18 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
               <Database className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
-                <span>Historical Baselines</span>
+              <h3 id="baselines-modal-title" className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                <span>Stored Baselines</span>
                 <span className="font-mono text-cyan-400">({serviceName})</span>
               </h3>
               <p className="text-xs text-slate-400 font-mono">
-                Persisted in BadgerDB (7-day exponential moving norm)
+                Prometheus RED snapshots persisted in BadgerDB (7-day retention)
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
+            aria-label="Close baselines modal"
             className="p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 transition-colors"
           >
             <X className="w-5 h-5" />
@@ -79,9 +115,9 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
 
         {/* Modal Body */}
         <div className="p-6 overflow-y-auto flex-1 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-4">
             <span className="text-xs text-slate-400">
-              Baseliner calculates moving standard deviations and expected golden signal envelopes.
+              Snapshots of request rate and P50/P95/P99 latency for the {timeWindow} window.
             </span>
             <button
               onClick={handleRecalculate}
@@ -104,7 +140,7 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
               <TrendingUp className="w-8 h-8 text-slate-500 mx-auto mb-2" />
               <p className="text-xs text-slate-300 font-medium">No saved baselines found for this service</p>
               <p className="text-[11px] text-slate-400 mt-1">
-                Click "Recalculate Now" to evaluate Prometheus telemetry over the last window and establish baselines.
+                Click "Recalculate Now" to snapshot Prometheus telemetry for the {timeWindow} window.
               </p>
             </div>
           ) : (
@@ -112,9 +148,8 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
               <table className="w-full text-left text-xs font-mono">
                 <thead className="bg-slate-800/60 text-slate-400 border-b border-slate-800 text-[11px] uppercase">
                   <tr>
-                    <th className="p-3">Endpoint / Metric</th>
-                    <th className="p-3">Metric Type</th>
-                    <th className="p-3 text-right">Baseline Value</th>
+                    <th className="p-3">Metric</th>
+                    <th className="p-3 text-right">Snapshot Value</th>
                     <th className="p-3 text-right">Window</th>
                     <th className="p-3 text-right">Updated</th>
                   </tr>
@@ -122,14 +157,16 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
                 <tbody className="divide-y divide-slate-800/60 text-slate-200">
                   {baselines.map((b, idx) => (
                     <tr key={idx} className="hover:bg-slate-800/30 transition">
-                      <td className="p-3 font-semibold text-cyan-300 break-all">{b.endpoint || '/'}</td>
-                      <td className="p-3 text-slate-400">{b.metric}</td>
+                      <td className="p-3 font-semibold text-cyan-300">{b.metric}</td>
                       <td className="p-3 text-right text-emerald-400 font-bold">
-                        {b.metric.includes('latency') ? `${(b.value * 1000).toFixed(1)} ms` : b.value.toFixed(2)}
+                        {b.metric.includes('latency') ? formatMs(b.value * 1000) : formatRate(b.value)}
                       </td>
                       <td className="p-3 text-right text-slate-400">{b.window}</td>
-                      <td className="p-3 text-right text-slate-400 text-[10px]">
-                        {b.updatedAt ? new Date(b.updatedAt).toLocaleTimeString() : 'Recent'}
+                      <td
+                        className="p-3 text-right text-slate-400 text-[10px]"
+                        title={b.updatedAt ? new Date(b.updatedAt).toLocaleString() : undefined}
+                      >
+                        {b.updatedAt ? `${formatAge(b.updatedAt)} ago` : 'Recent'}
                       </td>
                     </tr>
                   ))}

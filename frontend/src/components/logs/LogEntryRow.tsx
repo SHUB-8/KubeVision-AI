@@ -5,6 +5,7 @@ import { Copy, Check } from 'lucide-react';
 interface LogEntryRowProps {
   entry: LogEntry;
   rawMode?: boolean;
+  showK8sMetadata?: boolean;
   /** When provided, the pod badge becomes a button that isolates this pod's stream. */
   onPodClick?: (pod: string) => void;
 }
@@ -19,7 +20,12 @@ const middleEllipsis = (value: string, head = 15, tail = 4): string => {
   return `${value.slice(0, head)}…${value.slice(-tail)}`;
 };
 
-export const LogEntryRow: React.FC<LogEntryRowProps> = ({ entry, rawMode, onPodClick }) => {
+export const LogEntryRow: React.FC<LogEntryRowProps> = ({
+  entry,
+  rawMode,
+  showK8sMetadata = true,
+  onPodClick,
+}) => {
   const [copied, setCopied] = useState(false);
 
   const copyLine = () => {
@@ -33,7 +39,13 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({ entry, rawMode, onPodC
   let levelBadgeColor = 'text-cyan-400 bg-cyan-500/10 border-cyan-500/20';
 
   const lineLower = entry.line.toLowerCase();
-  if (lineLower.includes('error') || lineLower.includes('fail') || lineLower.includes('fatal') || lineLower.includes('panic')) {
+  if (
+    lineLower.includes('error') ||
+    lineLower.includes('fail') ||
+    lineLower.includes('fatal') ||
+    lineLower.includes('panic') ||
+    lineLower.includes('exception')
+  ) {
     level = 'ERROR';
     levelBadgeColor = 'text-rose-400 bg-rose-500/10 border-rose-500/30 font-bold';
   } else if (lineLower.includes('warn')) {
@@ -44,22 +56,31 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({ entry, rawMode, onPodC
     levelBadgeColor = 'text-slate-400 bg-slate-800 border-slate-700';
   }
 
-  // Parse JSON if possible. Only a non-empty message field counts — an empty
-  // `log` value must fall through to `message` (and then the raw line) rather
-  // than dump the whole JSON payload into the row.
+  // Parse JSON if possible. When Fluent Bit emits an empty `log: ""` record
+  // (e.g. a blank stdout newline), render an explicit quiet marker rather than
+  // dumping the entire Fluent Bit container-metadata envelope in parsed mode.
   let displayMessage = entry.line;
+  let isEmptyLine = false;
   let parsedJson: any = null;
   if (!rawMode) {
     try {
       parsedJson = JSON.parse(entry.line);
-      const candidate =
-        typeof parsedJson.log === 'string' && parsedJson.log.trim() !== ''
-          ? parsedJson.log
-          : typeof parsedJson.message === 'string' && parsedJson.message.trim() !== ''
-            ? parsedJson.message
-            : null;
-      if (candidate !== null) {
-        displayMessage = candidate.trim();
+      if (typeof parsedJson.log === 'string') {
+        const trimmed = parsedJson.log.trim();
+        if (trimmed === '') {
+          isEmptyLine = true;
+          displayMessage = '(empty stdout line)';
+        } else {
+          displayMessage = trimmed;
+        }
+      } else if (typeof parsedJson.message === 'string') {
+        const trimmed = parsedJson.message.trim();
+        if (trimmed === '') {
+          isEmptyLine = true;
+          displayMessage = '(empty log line)';
+        } else {
+          displayMessage = trimmed;
+        }
       }
     } catch {
       // not json
@@ -96,25 +117,31 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({ entry, rawMode, onPodC
       </span>
 
       {/* Pod badge — click to isolate this pod's stream */}
-      {onPodClick ? (
-        <button
-          onClick={() => onPodClick(podName)}
-          className="text-[10px] px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 border border-slate-700/60 truncate max-w-[140px] shrink-0 hover:text-cyan-300 hover:border-cyan-500/40 transition-colors"
-          title={`Show only logs from ${podName}`}
-        >
-          {podLabel}
-        </button>
-      ) : (
-        <span
-          className="text-[10px] px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 border border-slate-700/60 truncate max-w-[140px] shrink-0"
-          title={podName}
-        >
-          {podLabel}
-        </span>
+      {showK8sMetadata && (
+        onPodClick ? (
+          <button
+            onClick={() => onPodClick(podName)}
+            className="text-[10px] px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 border border-slate-700/60 truncate max-w-[140px] shrink-0 hover:text-cyan-300 hover:border-cyan-500/40 transition-colors"
+            title={`Show only logs from ${podName}`}
+          >
+            {podLabel}
+          </button>
+        ) : (
+          <span
+            className="text-[10px] px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 border border-slate-700/60 truncate max-w-[140px] shrink-0"
+            title={podName}
+          >
+            {podLabel}
+          </span>
+        )
       )}
 
       {/* Log message */}
-      <div className="flex-1 break-all text-slate-200 leading-relaxed overflow-hidden">
+      <div
+        className={`flex-1 break-all leading-relaxed overflow-hidden ${
+          isEmptyLine ? 'text-slate-500 italic' : 'text-slate-200'
+        }`}
+      >
         {displayMessage}
       </div>
 

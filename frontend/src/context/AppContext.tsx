@@ -1,55 +1,7 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, ReactNode } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, ReactNode } from 'react';
 import { HealthResponse, UISettings } from '../types/api';
 import { api } from '../services/api';
-
-export type TabType = 'topology' | 'services' | 'traces' | 'logs' | 'events' | 'cluster' | 'incidents' | 'settings';
-
-export interface ToastMessage {
-  id: string;
-  type: 'success' | 'error' | 'warning' | 'info';
-  message: string;
-}
-
-interface AppContextType {
-  activeTab: TabType;
-  setActiveTab: (tab: TabType) => void;
-  activeNamespace: string;
-  setActiveNamespace: (ns: string) => void;
-  timeWindow: string;
-  setTimeWindow: (w: string) => void;
-  refreshInterval: number;
-  setRefreshInterval: (sec: number) => void;
-  refreshCount: number;
-  triggerRefresh: () => void;
-  lastRefreshed: Date;
-  health: HealthResponse | null;
-  config: UISettings | null;
-  updateConfigState: (newConfig: UISettings) => void;
-  toasts: ToastMessage[];
-  addToast: (type: ToastMessage['type'], message: string) => void;
-  removeToast: (id: string) => void;
-  selectedService: string | null;
-  setSelectedService: (svc: string | null) => void;
-  selectedTraceId: string | null;
-  setSelectedTraceId: (traceId: string | null) => void;
-  // One-shot seeds for cross-view navigation with preset filters (e.g. the
-  // topology panel's "error logs" / "slow traces" actions). Consumers apply
-  // the seed once and clear it.
-  // fromNs/toNs anchor the log query to the failing span's own time: jumping
-  // from a trace that happened minutes ago must not land in the live 5m window.
-  logSeed: { keyword?: string; pod?: string; fromNs?: number; toNs?: number } | null;
-  setLogSeed: (
-    seed: { keyword?: string; pod?: string; fromNs?: number; toNs?: number } | null
-  ) => void;
-  traceSeed: { minDurationMs?: number; status?: 'error' } | null;
-  setTraceSeed: (seed: { minDurationMs?: number; status?: 'error' } | null) => void;
-  /** True once the persisted config (namespace, window) has been applied.
-   *  Views gate their first fetch on this: otherwise every view fires one
-   *  request without the saved namespace and a second one right after. */
-  configReady: boolean;
-}
-
-const AppContext = createContext<AppContextType | undefined>(undefined);
+import { AppContext, AppContextType, TabType, ToastMessage } from './useApp';
 
 const TAB_IDS: TabType[] = [
   'topology', 'services', 'traces', 'logs', 'events', 'cluster', 'incidents', 'settings',
@@ -88,9 +40,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     pod?: string;
     fromNs?: number;
     toNs?: number;
+    label?: string;
   } | null>(null);
   const [traceSeed, setTraceSeed] = useState<{ minDurationMs?: number; status?: 'error' } | null>(null);
+  const [navResetCount, setNavResetCount] = useState<number>(0);
   const [configReady, setConfigReady] = useState(false);
+
+  const triggerNavReset = useCallback(() => {
+    setNavResetCount((c) => c + 1);
+  }, []);
 
   const addToast = useCallback((type: ToastMessage['type'], message: string) => {
     const id = Math.random().toString(36).substring(2, 9);
@@ -118,36 +76,41 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, []);
 
-  // Runs once on mount. The saved namespace/timeWindow/refreshInterval are
-  // applied here only - re-applying on later runs would snap the user's
-  // in-session selections back to the stored config.
-  const fetchConfig = useCallback(async () => {
-    try {
-      const cfg = await api.getConfig();
-      setConfig(cfg);
-      if (cfg.namespace) {
-        setActiveNamespace(cfg.namespace);
-      }
-      if (cfg.timeWindow) {
-        setTimeWindow(cfg.timeWindow);
-      }
-      if (cfg.refreshInterval) {
-        setRefreshInterval(cfg.refreshInterval);
-      }
-    } catch (err: any) {
-      console.warn('Failed to fetch config:', err.message);
-    } finally {
-      // Gate initial view fetches even when the config request fails: the
-      // backend default namespace is used either way, so one fetch is enough.
-      setConfigReady(true);
-    }
-  }, []);
-
-  // Initial load
+  // Initial load — runs once on mount. The saved namespace/timeWindow/refreshInterval
+  // are applied here only so later ticks never snap user selections back.
   useEffect(() => {
-    fetchHealth();
-    fetchConfig();
-  }, [fetchHealth, fetchConfig]);
+    let active = true;
+    api.getHealth()
+      .then((data) => {
+        if (active) setHealth(data);
+      })
+      .catch((err: any) => {
+        console.warn('Failed to fetch health status:', err.message);
+      });
+    api.getConfig()
+      .then((cfg) => {
+        if (!active) return;
+        setConfig(cfg);
+        if (cfg.namespace) {
+          setActiveNamespace(cfg.namespace);
+        }
+        if (cfg.timeWindow) {
+          setTimeWindow(cfg.timeWindow);
+        }
+        if (cfg.refreshInterval) {
+          setRefreshInterval(cfg.refreshInterval);
+        }
+      })
+      .catch((err: any) => {
+        console.warn('Failed to fetch config:', err.message);
+      })
+      .finally(() => {
+        if (active) setConfigReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Periodic health check & auto-refresh trigger
   useEffect(() => {
@@ -222,6 +185,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setLogSeed,
       traceSeed,
       setTraceSeed,
+      navResetCount,
+      triggerNavReset,
       configReady,
     }),
     [
@@ -242,6 +207,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       selectedTraceId,
       logSeed,
       traceSeed,
+      navResetCount,
+      triggerNavReset,
       configReady,
     ]
   );
@@ -251,12 +218,4 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       {children}
     </AppContext.Provider>
   );
-};
-
-export const useApp = () => {
-  const context = useContext(AppContext);
-  if (!context) {
-    throw new Error('useApp must be used within an AppProvider');
-  }
-  return context;
 };

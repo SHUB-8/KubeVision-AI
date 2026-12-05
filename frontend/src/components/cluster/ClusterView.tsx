@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { useApp } from '../../context/AppContext';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
-import { ClusterInfo, PodInfo, PVCInfo } from '../../types/api';
+import { ClusterInfo, PodInfo } from '../../types/api';
 import { formatAge, formatCores, formatBytes } from '../../lib/format';
 import { PodDetailModal } from './PodDetailModal';
 import { StatusBadge } from '../common/StatusBadge';
@@ -13,11 +13,15 @@ import {
   Terminal,
   Database,
   HardDrive,
-  Layers,
+  X,
 } from 'lucide-react';
 
 export const ClusterView: React.FC = () => {
-  const { refreshCount, setActiveTab, setSelectedService } = useApp();
+  const { activeNamespace, refreshCount, config, setActiveTab, setSelectedService, setLogSeed } = useApp();
+  const cpuWarn = config?.thresholds.cpuWarning ?? 0.7;
+  const cpuCrit = config?.thresholds.cpuCritical ?? 0.9;
+  const memWarn = config?.thresholds.memoryWarning ?? 0.7;
+  const memCrit = config?.thresholds.memoryCritical ?? 0.9;
   const [clusterInfo, setClusterInfo] = useState<ClusterInfo | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -28,37 +32,41 @@ export const ClusterView: React.FC = () => {
   const [subTab, setSubTab] = useState<'pods' | 'storage'>('pods');
 
   const requestSeq = useRef(0);
-  const isFirstRender = useRef(true);
 
-  const fetchClusterInfo = async (background = false) => {
+  const loadClusterInfo = useCallback((namespace: string, background = false) => {
     if (!background) setLoading(true);
     setError(null);
     const seq = ++requestSeq.current;
-    try {
-      const data = await api.getClusterInfo();
-      if (seq !== requestSeq.current) return;
-      setClusterInfo(data);
-    } catch (err: any) {
-      if (seq !== requestSeq.current) return;
-      setError(err.message);
-    } finally {
-      if (seq === requestSeq.current) setLoading(false);
-    }
+    api.getClusterInfo(namespace)
+      .then((data) => {
+        if (seq !== requestSeq.current) return;
+        setClusterInfo(data);
+        setError(null);
+      })
+      .catch((err: any) => {
+        if (seq !== requestSeq.current) return;
+        setError(err.message);
+      })
+      .finally(() => {
+        if (seq === requestSeq.current) setLoading(false);
+      });
+  }, []);
+
+  const handleRetry = () => {
+    loadClusterInfo(activeNamespace, false);
   };
 
-  // Cluster info has no other query inputs: the first refreshCount tick loads
-  // visibly, later ticks refetch in the background.
   useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      fetchClusterInfo();
-      return;
-    }
-    fetchClusterInfo(true);
+    loadClusterInfo(activeNamespace, false);
+  }, [activeNamespace, loadClusterInfo]);
+
+  useEffect(() => {
+    if (refreshCount === 0) return;
+    loadClusterInfo(activeNamespace, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshCount]);
 
-  const pods = clusterInfo?.pods || [];
+  const pods = useMemo(() => clusterInfo?.pods ?? [], [clusterInfo]);
 
   const filteredPods = useMemo(() => {
     return pods.filter((p) => {
@@ -86,9 +94,8 @@ export const ClusterView: React.FC = () => {
   );
 
   const handleOpenPodLogs = (pod: PodInfo) => {
-    const parts = pod.name.split('-');
-    const svcName = pod.workloadName || (parts.length > 2 ? parts.slice(0, -2).join('-') : parts[0]);
-    setSelectedService(svcName);
+    setSelectedService(null);
+    setLogSeed({ pod: pod.name });
     setActiveTab('logs');
   };
 
@@ -120,7 +127,7 @@ export const ClusterView: React.FC = () => {
         {clusterInfo?.memoryUsageBytes ? (
           <span className="text-slate-400">
             Cluster Mem
-            <span className="ml-1.5 font-mono text-indigo-300">
+            <span className="ml-1.5 font-mono text-cyan-300">
               {formatBytes(clusterInfo.memoryUsageBytes)}
               {clusterInfo.memoryTotalBytes ? ` / ${formatBytes(clusterInfo.memoryTotalBytes)}` : ''}
             </span>
@@ -173,17 +180,32 @@ export const ClusterView: React.FC = () => {
             <div className="relative w-full sm:w-80">
               <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
+                id="cluster-pod-search"
+                name="clusterPodSearch"
                 type="text"
                 placeholder="Search pod name or IP..."
+                aria-label="Search pod name or IP"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-3 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
+                className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear pod search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-3 w-full sm:w-auto justify-end text-xs font-mono">
-              <span className="text-slate-400">Filter:</span>
+              <label htmlFor="cluster-status-filter" className="text-slate-400">Filter:</label>
               <select
+                id="cluster-status-filter"
+                name="clusterStatusFilter"
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
                 className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
@@ -204,7 +226,7 @@ export const ClusterView: React.FC = () => {
               title="Cluster Query Failed"
               description={error}
               actionText="Retry"
-              onAction={() => fetchClusterInfo()}
+              onAction={handleRetry}
             />
           ) : filteredPods.length === 0 ? (
             <EmptyState
@@ -238,6 +260,7 @@ export const ClusterView: React.FC = () => {
                       const hasRestarts = p.restarts > 0;
                       const hasCpu = (p.cpuUsageCores ?? 0) > 0;
                       const hasMem = (p.memoryUsageBytes ?? 0) > 0;
+                      const cpuRatio = p.cpuLimitCores && p.cpuUsageCores ? p.cpuUsageCores / p.cpuLimitCores : 0;
                       const memRatio = p.memoryLimitBytes && p.memoryUsageBytes ? p.memoryUsageBytes / p.memoryLimitBytes : 0;
 
                       return (
@@ -259,7 +282,17 @@ export const ClusterView: React.FC = () => {
                           <td className="p-4 text-slate-200">
                             {hasCpu ? (
                               <span>
-                                {formatCores(p.cpuUsageCores)}
+                                <span
+                                  className={
+                                    cpuRatio > cpuCrit
+                                      ? 'text-rose-400 font-semibold'
+                                      : cpuRatio > cpuWarn
+                                        ? 'text-amber-400 font-semibold'
+                                        : ''
+                                  }
+                                >
+                                  {formatCores(p.cpuUsageCores)}
+                                </span>
                                 {p.cpuLimitCores ? (
                                   <span className="text-slate-400 text-[10px] ml-1">/ {formatCores(p.cpuLimitCores)}</span>
                                 ) : null}
@@ -271,7 +304,15 @@ export const ClusterView: React.FC = () => {
                           <td className="p-4 text-slate-200">
                             {hasMem ? (
                               <span>
-                                <span className={memRatio > 0.85 ? 'text-rose-400 font-semibold' : ''}>
+                                <span
+                                  className={
+                                    memRatio > memCrit
+                                      ? 'text-rose-400 font-semibold'
+                                      : memRatio > memWarn
+                                        ? 'text-amber-400 font-semibold'
+                                        : ''
+                                  }
+                                >
                                   {formatBytes(p.memoryUsageBytes)}
                                 </span>
                                 {p.memoryLimitBytes ? (
@@ -295,7 +336,10 @@ export const ClusterView: React.FC = () => {
                               {p.restarts}
                             </span>
                           </td>
-                          <td className="p-4 text-right text-slate-400 text-[11px]">
+                          <td
+                            className="p-4 text-right text-slate-400 text-[11px]"
+                            title={p.age ? new Date(p.age).toLocaleString() : undefined}
+                          >
                             {formatAge(p.age)}
                           </td>
                           <td className="p-4 text-center">
@@ -304,7 +348,7 @@ export const ClusterView: React.FC = () => {
                                 e.stopPropagation();
                                 handleOpenPodLogs(p);
                               }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500 text-emerald-400 hover:text-slate-950 font-semibold border border-emerald-500/30 transition text-[11px]"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500 text-emerald-400 hover:text-slate-950 font-semibold border border-emerald-500/30 transition text-[11px]"
                               title="Stream Pod Logs"
                             >
                               <Terminal className="w-3.5 h-3.5" />

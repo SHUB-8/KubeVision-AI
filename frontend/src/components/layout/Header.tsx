@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { useApp } from '../../context/AppContext';
+import React, { useState, useEffect, useRef } from 'react';
+import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import {
   RefreshCw,
@@ -53,6 +53,7 @@ export const Header: React.FC = () => {
   const [customNsInput, setCustomNsInput] = useState('');
   const [showNsDropdown, setShowNsDropdown] = useState(false);
   const [clusterNamespaces, setClusterNamespaces] = useState<string[]>([]);
+  const nsDropdownRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     api.getNamespaces()
@@ -64,6 +65,24 @@ export const Header: React.FC = () => {
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (!showNsDropdown) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (nsDropdownRef.current && !nsDropdownRef.current.contains(event.target as Node)) {
+        setShowNsDropdown(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setShowNsDropdown(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showNsDropdown]);
+
   const handleManualRefresh = () => {
     setIsRefreshing(true);
     triggerRefresh();
@@ -72,18 +91,34 @@ export const Header: React.FC = () => {
 
   // Health as a plain status dot + label — color carries the only meaning.
   const storeStatus = (name: string, status?: string) => {
-    const isOk = status === 'ok' || (status ? !status.startsWith('error') : false);
+    const known = status !== undefined && status !== '';
+    const isOk =
+      known &&
+      status !== 'not connected' &&
+      !status.startsWith('error');
+    const dotClass = !known
+      ? 'bg-slate-500'
+      : isOk
+        ? 'bg-emerald-500'
+        : 'bg-rose-500';
     return (
       <span
         key={name}
-        title={`${name}: ${status || 'unknown'}`}
+        title={`${name}: ${status || 'checking…'}`}
         className="flex items-center gap-1.5 text-[11px] font-mono text-slate-400"
       >
-        <span className={`w-1.5 h-1.5 rounded-full ${isOk ? 'bg-emerald-500' : 'bg-rose-500'}`} />
+        <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
         {name}
       </span>
     );
   };
+
+  const namespaceOptions = Array.from(
+    new Set(
+      [activeNamespace, ...clusterNamespaces, ...(clusterNamespaces.length === 0 ? ['default'] : [])]
+        .filter(Boolean)
+    )
+  );
 
   return (
     <header className="sticky top-0 z-40 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-slate-800 bg-slate-950 px-4">
@@ -92,14 +127,14 @@ export const Header: React.FC = () => {
         {storeStatus('Prometheus', health?.prometheus)}
         {storeStatus('Loki', health?.loki)}
         {storeStatus('Tempo', health?.tempo)}
-        {storeStatus('K8s', health?.k8s ? health.k8s.split(' ')[0] : 'connected')}
+        {storeStatus('K8s', health?.k8s ? health.k8s.split(' ')[0] : undefined)}
       </div>
       <div className="lg:hidden font-semibold text-[13px] text-slate-100">KubeVision</div>
 
       {/* Global query controls */}
       <div className="flex items-center gap-2">
         {/* Namespace picker */}
-        <div className="relative">
+        <div className="relative" ref={nsDropdownRef}>
           <button
             onClick={() => setShowNsDropdown(!showNsDropdown)}
             aria-expanded={showNsDropdown}
@@ -107,7 +142,7 @@ export const Header: React.FC = () => {
             className="flex items-center gap-1.5 h-7 px-2 rounded-md border border-slate-800 bg-slate-900 text-xs text-slate-300 hover:border-slate-600 transition-colors"
           >
             <Layers className="w-3.5 h-3.5 text-slate-500" />
-            <span className="font-mono text-slate-100">{activeNamespace}</span>
+            <span className="font-mono text-slate-100">{activeNamespace || 'default'}</span>
             <ChevronDown className="w-3 h-3 text-slate-500" />
           </button>
 
@@ -119,10 +154,7 @@ export const Header: React.FC = () => {
               <div className="px-3 pb-1.5 pt-1 text-[10px] font-medium uppercase tracking-wider text-slate-400">
                 Namespace
               </div>
-              {(clusterNamespaces.length > 0
-                ? Array.from(new Set([activeNamespace, ...clusterNamespaces]))
-                : [activeNamespace, 'default']
-              ).map((ns) => (
+              {namespaceOptions.map((ns) => (
                 <button
                   key={ns}
                   role="menuitem"
@@ -142,6 +174,8 @@ export const Header: React.FC = () => {
               ))}
               <div className="border-t border-slate-800 p-2">
                 <input
+                  id="header-custom-namespace"
+                  name="customNamespace"
                   type="text"
                   placeholder="Custom namespace…"
                   value={customNsInput}
@@ -208,6 +242,8 @@ export const Header: React.FC = () => {
         {/* Refresh */}
         <div className="flex items-center gap-1 h-7 rounded-md border border-slate-800 bg-slate-900 px-1">
           <select
+            id="header-refresh-interval"
+            name="refreshInterval"
             value={refreshInterval}
             onChange={(e) => setRefreshInterval(Number(e.target.value))}
             aria-label="Auto-refresh interval"

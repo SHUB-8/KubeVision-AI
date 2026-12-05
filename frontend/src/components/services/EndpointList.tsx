@@ -1,12 +1,24 @@
 import React from 'react';
 import { Endpoint } from '../../types/api';
+import { formatErrorRate, formatMs, formatRate } from '../../lib/format';
 
 interface EndpointListProps {
   endpoints: Endpoint[];
   loading?: boolean;
+  errorWarningThreshold?: number;
+  errorCriticalThreshold?: number;
+  latencyWarningThreshold?: number;
+  latencyCriticalThreshold?: number;
 }
 
-export const EndpointList: React.FC<EndpointListProps> = ({ endpoints, loading }) => {
+export const EndpointList: React.FC<EndpointListProps> = ({
+  endpoints,
+  loading,
+  errorWarningThreshold = 0.01,
+  errorCriticalThreshold = 0.05,
+  latencyWarningThreshold = 0.5,
+  latencyCriticalThreshold = 1.0,
+}) => {
   if (loading) {
     return (
       <div className="py-6 text-center text-xs text-slate-400 font-mono">
@@ -39,8 +51,10 @@ export const EndpointList: React.FC<EndpointListProps> = ({ endpoints, loading }
         </thead>
         <tbody className="divide-y divide-slate-800/60">
           {endpoints.map((ep, idx) => {
-            const hasErrors = ep.errorRate > 0.01;
-            const isSlowP95 = ep.latencyP95 > 0.5;
+            const hasErrors = ep.errorRate > errorWarningThreshold;
+            const isCritError = ep.errorRate > errorCriticalThreshold;
+            const isSlowP95 = ep.latencyP95 > latencyWarningThreshold;
+            const isCritP95 = ep.latencyP95 > latencyCriticalThreshold;
 
             return (
               <tr key={idx} className="hover:bg-slate-800/40 transition">
@@ -54,34 +68,34 @@ export const EndpointList: React.FC<EndpointListProps> = ({ endpoints, loading }
                 </td>
                 <td className="p-3 text-right text-slate-200">
                   {ep.rate > 0 ? (
-                    `${ep.rate.toFixed(2)}/s`
+                    formatRate(ep.rate)
                   ) : (
                     <span className="text-slate-400">not measured</span>
                   )}
                 </td>
-                <td className={`p-3 text-right font-semibold ${ep.rate > 0 && hasErrors ? 'text-rose-400' : 'text-slate-400'}`}>
-                  {ep.rate > 0 ? `${(ep.errorRate * 100).toFixed(1)}%` : 'not measured'}
+                <td className={`p-3 text-right font-semibold ${ep.rate > 0 && isCritError ? 'text-rose-400' : ep.rate > 0 && hasErrors ? 'text-amber-400' : 'text-slate-400'}`}>
+                  {ep.rate > 0 ? formatErrorRate(ep.errorRate) : 'not measured'}
                   {ep.rate > 0 && ep.errorRateSource && ep.errorRateSource !== 'metrics' && (
                     <span className="ml-1 text-[9px] font-normal text-slate-400">{ep.errorRateSource}</span>
                   )}
                 </td>
                 <td className="p-3 text-right text-slate-300">
                   {ep.latencyP50 > 0 ? (
-                    `${(ep.latencyP50 * 1000).toFixed(1)} ms`
+                    formatMs(ep.latencyP50 * 1000)
                   ) : (
                     <span className="text-slate-400">not measured</span>
                   )}
                 </td>
-                <td className={`p-3 text-right font-semibold ${isSlowP95 ? 'text-amber-400' : 'text-slate-200'}`}>
+                <td className={`p-3 text-right font-semibold ${isCritP95 ? 'text-rose-400' : isSlowP95 ? 'text-amber-400' : 'text-slate-200'}`}>
                   {ep.latencyP95 > 0 ? (
-                    `${(ep.latencyP95 * 1000).toFixed(1)} ms`
+                    formatMs(ep.latencyP95 * 1000)
                   ) : (
                     <span className="text-slate-400">not measured</span>
                   )}
                 </td>
                 <td className="p-3 text-right text-slate-400">
                   {ep.latencyP99 > 0 ? (
-                    `${(ep.latencyP99 * 1000).toFixed(1)} ms`
+                    formatMs(ep.latencyP99 * 1000)
                   ) : (
                     <span className="text-slate-400">not measured</span>
                   )}

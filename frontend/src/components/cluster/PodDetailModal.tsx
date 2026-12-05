@@ -1,9 +1,9 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { PodInfo } from '../../types/api';
-import { useApp } from '../../context/AppContext';
+import { useApp } from '../../context/useApp';
 import { X, Cpu, Terminal } from 'lucide-react';
 import { StatusBadge } from '../common/StatusBadge';
-import { formatCores, formatBytes } from '../../lib/format';
+import { formatAge, formatCores, formatBytes } from '../../lib/format';
 
 interface PodDetailModalProps {
   pod: PodInfo;
@@ -11,20 +11,39 @@ interface PodDetailModalProps {
 }
 
 export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) => {
-  const { setActiveTab, setSelectedService } = useApp();
+  const { config, setActiveTab, setSelectedService, setLogSeed } = useApp();
+  const cpuWarn = config?.thresholds.cpuWarning ?? 0.7;
+  const cpuCrit = config?.thresholds.cpuCritical ?? 0.9;
+  const memWarn = config?.thresholds.memoryWarning ?? 0.7;
+  const memCrit = config?.thresholds.memoryCritical ?? 0.9;
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const handleOpenLogs = () => {
-    // extract service name from pod name (e.g. cartservice-xxx -> cartservice)
-    const parts = pod.name.split('-');
-    const svcName = pod.workloadName || (parts.length > 2 ? parts.slice(0, -2).join('-') : parts[0]);
-    setSelectedService(svcName);
+    setSelectedService(null);
+    setLogSeed({ pod: pod.name });
     setActiveTab('logs');
     onClose();
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 animate-in fade-in duration-200">
-      <div className="bg-slate-900 border border-slate-700/80 rounded-md w-full max-w-lg overflow-hidden flex flex-col">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="pod-modal-title"
+    >
+      <div
+        className="bg-slate-900 border border-slate-700/80 rounded-md w-full max-w-lg overflow-hidden flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-800/40">
           <div className="flex items-center gap-3">
@@ -32,7 +51,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
               <Cpu className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-100 truncate max-w-sm" title={pod.name}>
+              <h3 id="pod-modal-title" className="text-sm font-bold text-slate-100 truncate max-w-sm" title={pod.name}>
                 {pod.name}
               </h3>
               <p className="text-xs text-slate-400 font-mono">
@@ -42,6 +61,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
           </div>
           <button
             onClick={onClose}
+            aria-label="Close pod modal"
             className="p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 transition-colors"
           >
             <X className="w-5 h-5" />
@@ -74,8 +94,13 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
               <span className="text-slate-300">{pod.namespace}</span>
             </div>
             <div>
-              <span className="text-slate-400 text-[10px] block">Created Age</span>
-              <span className="text-slate-300 truncate">{pod.age}</span>
+              <span className="text-slate-400 text-[10px] block">Age</span>
+              <span
+                className="text-slate-300 truncate block"
+                title={pod.age ? new Date(pod.age).toLocaleString() : undefined}
+              >
+                {formatAge(pod.age)}
+              </span>
             </div>
           </div>
 
@@ -92,7 +117,13 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
               {pod.cpuLimitCores && pod.cpuUsageCores ? (
                 <div className="w-full bg-slate-700/50 h-1.5 rounded-full overflow-hidden">
                   <div
-                    className="bg-cyan-400 h-full rounded-full transition-all"
+                    className={`h-full rounded-full transition-all ${
+                      pod.cpuUsageCores / pod.cpuLimitCores > cpuCrit
+                        ? 'bg-rose-400'
+                        : pod.cpuUsageCores / pod.cpuLimitCores > cpuWarn
+                          ? 'bg-amber-400'
+                          : 'bg-cyan-400'
+                    }`}
                     style={{ width: `${Math.min(100, (pod.cpuUsageCores / pod.cpuLimitCores) * 100)}%` }}
                   />
                 </div>
@@ -111,9 +142,9 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
                 <div className="w-full bg-slate-700/50 h-1.5 rounded-full overflow-hidden">
                   <div
                     className={`h-full rounded-full transition-all ${
-                      pod.memoryUsageBytes / pod.memoryLimitBytes > 0.85
+                      pod.memoryUsageBytes / pod.memoryLimitBytes > memCrit
                         ? 'bg-rose-400'
-                        : pod.memoryUsageBytes / pod.memoryLimitBytes > 0.7
+                        : pod.memoryUsageBytes / pod.memoryLimitBytes > memWarn
                         ? 'bg-amber-400'
                         : 'bg-emerald-400'
                     }`}

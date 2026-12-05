@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Span } from '../../types/api';
-import { X, GitBranch, Copy, Check, Terminal, Server } from 'lucide-react';
-import { useApp } from '../../context/AppContext';
+import { X, GitBranch, Copy, Check, Terminal } from 'lucide-react';
+import { useApp } from '../../context/useApp';
 import { formatNs } from '../../lib/format';
+import { isFailingSpan } from '../../lib/trace';
 import type { ErrorRole } from '../../lib/cascade';
 
 interface SpanDetailProps {
@@ -29,7 +30,8 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
   culprit,
   onSelectSpan,
 }) => {
-  const { setActiveTab, setSelectedService, setLogSeed } = useApp();
+  const { config, setActiveTab, setSelectedService, setLogSeed } = useApp();
+  const showK8sMetadata = config?.display.showK8sMetadata ?? true;
   const [copied, setCopied] = useState(false);
 
   const copyJson = () => {
@@ -42,12 +44,31 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
   const nodeName = span.nodeName || span.attributes?.['k8s.node.name'];
 
   const handleOpenPodLogs = () => {
-    if (span.serviceName) setSelectedService(span.serviceName);
-    if (podName) setLogSeed({ pod: podName });
+    const pad = 15_000_000_000; // 15s either side, in nanoseconds
+    const hasWindow = Number.isFinite(span.startTime) && span.startTime > 0;
+    setSelectedService(podName ? null : span.serviceName || null);
+    setLogSeed({
+      ...(podName ? { pod: podName } : {}),
+      ...(hasWindow
+        ? {
+            fromNs: Math.max(0, span.startTime - pad),
+            toNs: span.startTime + (span.duration || 0) + pad,
+            label: 'around span',
+          }
+        : {}),
+    });
     setActiveTab('logs');
   };
 
-  const isError = span.statusCode && !span.statusCode.includes('OK');
+  const isError = isFailingSpan(span);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
   const culpritService = culprit?.serviceName;
 
   // The cause is frequently logged by the callee, not by this span's service —
@@ -57,12 +78,13 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
     // Anchor on the failing call itself: a trace opened minutes later must not
     // land in the live window where the failure is already gone.
     const anchor = origin ?? span;
-    const pad = 2_000_000_000; // 2s either side, in nanoseconds
+    const pad = 5_000_000_000; // 5s either side, in nanoseconds
     setSelectedService(culpritService);
     setLogSeed({
       keyword: 'error',
       fromNs: Math.max(0, anchor.startTime - pad),
       toNs: anchor.startTime + (anchor.duration || 0) + pad,
+      label: 'around failure',
     });
     setActiveTab('logs');
   };
@@ -127,7 +149,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
               {Number.isFinite(span.startTime) ? new Date(span.startTime / 1_000_000).toLocaleTimeString() : '—'}
             </span>
           </div>
-          {podName && (
+          {showK8sMetadata && podName && (
             <div className="col-span-2">
               <span className="text-slate-400 text-[10px] block">Pod Replica</span>
               <span className="text-cyan-300 font-semibold truncate block" title={podName}>
@@ -135,7 +157,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
               </span>
             </div>
           )}
-          {nodeName && (
+          {showK8sMetadata && nodeName && (
             <div className="col-span-2">
               <span className="text-slate-400 text-[10px] block">Worker Node</span>
               <span className="text-slate-300 truncate block" title={nodeName}>
@@ -145,7 +167,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
           )}
         </div>
 
-        {podName && (
+        {showK8sMetadata && podName && (
           <button
             onClick={handleOpenPodLogs}
             className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 transition text-xs font-semibold"

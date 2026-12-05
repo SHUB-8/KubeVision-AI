@@ -48,8 +48,6 @@ export interface Edge {
   bytesRate?: number;
   rateSource?: MetricSource;
   latencySource?: MetricSource;
-  /** True on links from the static fallback map (no peer telemetry). */
-  inferred?: boolean;
 }
 
 export interface Topology {
@@ -247,52 +245,4 @@ export interface Baseline {
   value: number;
   window: string;
   updatedAt: string;
-}
-
-export interface AnomalyEvent {
-  id: string;
-  timestamp: string;
-  service: string;
-  metric: string;
-  stage1Score: number;
-  stage2ZScore: number;
-  confidenceGatePassed: boolean;
-  severity: 'critical' | 'warning' | 'info';
-  status: 'active' | 'analyzed' | 'resolved';
-  summary: string;
-}
-
-export interface RCAReport {
-  id: string;
-  anomalyId: string;
-  timestamp: string;
-  service: string;
-  title: string;
-  executiveSummary: string;
-  rootCauseHypothesis: string;
-  blastRadius: string[];
-  confidenceScore: number;
-  reflectionPassed: boolean;
-  evidenceGathered: {
-    metrics: boolean;
-    logs: boolean;
-    k8sEvents: boolean;
-    networkTraces: boolean;
-  };
-  supportingEvidence: {
-    type: 'metric' | 'log' | 'trace' | 'k8s';
-    description: string;
-    refId?: string;
-  }[];
-  recommendedActions: string[];
-  validationStatus: 'validated' | 'provisional';
-}
-
-export interface LLMConfig {
-  role: string;
-  provider: 'openai' | 'gemini' | 'groq' | 'ollama';
-  model: string;
-  temperature: number;
-  maxTokens: number;
-  fallbackProvider: string;
 }

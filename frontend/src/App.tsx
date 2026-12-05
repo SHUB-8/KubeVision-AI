@@ -1,7 +1,9 @@
 import React, { Suspense } from 'react';
-import { AppProvider, useApp } from './context/AppContext';
+import { AppProvider } from './context/AppContext';
+import { useApp } from './context/useApp';
 import { Header } from './components/layout/Header';
-import { Navigation, MobileNav, TABS } from './components/layout/Navigation';
+import { Navigation, MobileNav } from './components/layout/Navigation';
+import { TABS } from './components/layout/tabs';
 import { ToastContainer } from './components/layout/Toast';
 import { LoadingSpinner } from './components/common/LoadingSpinner';
 
@@ -59,12 +61,18 @@ const MainContent: React.FC = () => {
     );
   }
 
+  const isTopology = activeTab === 'topology';
+
   return (
-    <main className="flex-1 min-h-0 overflow-y-auto">
+    <main
+      className={`flex-1 min-h-0 flex flex-col ${
+        isTopology ? 'overflow-hidden' : 'overflow-y-auto'
+      }`}
+    >
       {/* Every view, topology included, opens on the same title block so the
           page chrome does not shift between tabs. */}
       {meta && (
-        <div className="px-6 pt-4 pb-2">
+        <div className="px-6 pt-3 pb-2 shrink-0">
           <h1 className="text-[15px] font-semibold text-slate-100">{meta.label}</h1>
           <p className="text-xs text-slate-400">{meta.description}</p>
         </div>
@@ -76,7 +84,13 @@ const MainContent: React.FC = () => {
           </div>
         }
       >
-        <View />
+        {isTopology ? (
+          <div className="flex-1 min-h-0 flex flex-col">
+            <View />
+          </div>
+        ) : (
+          <View />
+        )}
       </Suspense>
     </main>
   );

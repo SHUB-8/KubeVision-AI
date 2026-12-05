@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { Trace } from '../../types/api';
 import { TraceWaterfall } from './TraceWaterfall';
-import { traceDurationMs, traceSpanCount, traceStartNs, traceHasError } from '../../lib/trace';
+import { traceDurationMs, traceSpanCount, traceStartNs, traceHasError, isFailingSpan } from '../../lib/trace';
 import { formatMs, formatAge } from '../../lib/format';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
@@ -13,6 +13,7 @@ import {
   AlertTriangle,
   Copy,
   Check,
+  X,
 } from 'lucide-react';
 
 const MIN_DURATIONS = [
@@ -33,6 +34,8 @@ export const TracesView: React.FC = () => {
     setSelectedTraceId,
     traceSeed,
     setTraceSeed,
+    navResetCount,
+    addToast,
   } = useApp();
 
   const [traces, setTraces] = useState<Trace[]>([]);
@@ -83,6 +86,18 @@ export const TracesView: React.FC = () => {
 
   const requestSeq = useRef(0);
   const isFirstRender = useRef(true);
+  const initialNavResetRef = useRef(navResetCount);
+
+  useEffect(() => {
+    if (navResetCount === initialNavResetRef.current) return;
+    initialNavResetRef.current = navResetCount;
+    setServiceFilter('');
+    setDebouncedService('');
+    setErrorsOnly(false);
+    setStatusFilter('');
+    setMinDurMs(0);
+    setActiveTrace(null);
+  }, [navResetCount]);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedService(serviceFilter), 300);
@@ -174,7 +189,8 @@ export const TracesView: React.FC = () => {
       const data = await api.getTraceDetail(traceId);
       setActiveTrace(data);
     } catch (err: any) {
-      console.error('Failed to load trace detail:', err);
+      addToast('error', `Failed to load trace ${traceId.slice(0, 8)}: ${err.message}`);
+      setSelectedTraceId(null);
     } finally {
       setLoadingDetail(false);
     }
@@ -201,13 +217,26 @@ export const TracesView: React.FC = () => {
         <div className="relative w-full sm:w-80">
           <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
+            id="traces-service-filter"
+            name="traceServiceFilter"
             type="text"
             list="trace-services"
             placeholder="Filter by service name..."
+            aria-label="Filter traces by service name"
             value={serviceFilter}
             onChange={(e) => setServiceFilter(e.target.value)}
-            className="w-full pl-9 pr-3 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
+            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
           />
+          {serviceFilter && (
+            <button
+              type="button"
+              onClick={() => setServiceFilter('')}
+              aria-label="Clear service filter"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
           <datalist id="trace-services">
             {serviceNames.map((name) => (
               <option key={name} value={name} />
@@ -220,7 +249,7 @@ export const TracesView: React.FC = () => {
             onClick={() => {
               const next = !errorsOnly;
               setErrorsOnly(next);
-              if (!next) setStatusFilter('');
+              setStatusFilter(next ? 'error' : '');
             }}
             className={`flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium transition ${
               errorsOnly
@@ -234,6 +263,9 @@ export const TracesView: React.FC = () => {
           </button>
 
           <select
+            id="traces-min-duration"
+            name="traceMinDuration"
+            aria-label="Minimum trace duration"
             value={minDurMs}
             onChange={(e) => setMinDurMs(Number(e.target.value))}
             className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
@@ -244,8 +276,10 @@ export const TracesView: React.FC = () => {
             ))}
           </select>
 
-          <span className="text-slate-400">Limit:</span>
+          <label htmlFor="traces-limit" className="text-slate-400">Limit:</label>
           <select
+            id="traces-limit"
+            name="traceLimit"
             value={limit}
             onChange={(e) => setLimit(Number(e.target.value))}
             className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
@@ -342,7 +376,7 @@ export const TracesView: React.FC = () => {
                   return (
                   <tr
                     key={t.traceId}
-                    onClick={() => loadTraceDetail(t.traceId)}
+                    onClick={() => setSelectedTraceId(t.traceId)}
                     className="hover:bg-slate-800/40 cursor-pointer transition group"
                   >
                     <td className="p-4 text-center">
@@ -378,7 +412,7 @@ export const TracesView: React.FC = () => {
                       </div>
                       {(() => {
                         const failure = (t.spans ?? []).find(
-                          (s) => s.statusMessage && s.statusCode && !s.statusCode.includes('OK')
+                          (s) => s.statusMessage && isFailingSpan(s)
                         );
                         return failure?.statusMessage ? (
                           <div
@@ -422,9 +456,9 @@ export const TracesView: React.FC = () => {
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          loadTraceDetail(t.traceId);
+                          setSelectedTraceId(t.traceId);
                         }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500/10 hover:bg-cyan-500 text-cyan-400 hover:text-slate-950 font-semibold border border-cyan-500/30 transition text-[11px]"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-cyan-500/10 hover:bg-cyan-500 text-cyan-400 hover:text-slate-950 font-semibold border border-cyan-500/30 transition text-[11px]"
                       >
                         <span>Waterfall</span>
                         <ChevronRight className="w-3.5 h-3.5" />

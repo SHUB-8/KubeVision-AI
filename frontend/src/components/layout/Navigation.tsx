@@ -1,41 +1,23 @@
 import React from 'react';
-import { useApp, TabType } from '../../context/AppContext';
-import {
-  LifeBuoy,
-  Waypoints,
-  Server,
-  GitBranch,
-  Terminal,
-  Activity,
-  Boxes,
-  Zap,
-  SlidersHorizontal,
-} from 'lucide-react';
-
-export interface TabItem {
-  id: TabType;
-  label: string;
-  description: string;
-  icon: React.ComponentType<{ className?: string }>;
-}
-
-export const TABS: TabItem[] = [
-  { id: 'topology', label: 'Topology', description: 'Live service dependency graph from eBPF peer flows', icon: Waypoints },
-  { id: 'services', label: 'Services', description: 'RED metrics per service, with endpoint drill-down', icon: Server },
-  { id: 'traces', label: 'Traces', description: 'Distributed trace search and span waterfall', icon: GitBranch },
-  { id: 'logs', label: 'Logs', description: 'Pod log stream from Loki', icon: Terminal },
-  { id: 'events', label: 'K8s Events', description: 'Persisted Kubernetes Warning Events', icon: Activity },
-  { id: 'cluster', label: 'Cluster', description: 'Nodes, pods and cluster health', icon: Boxes },
-  { id: 'incidents', label: 'Incidents', description: 'Anomaly pipeline and root-cause analysis', icon: Zap },
-  { id: 'settings', label: 'Settings', description: 'Alert thresholds and display options', icon: SlidersHorizontal },
-];
+import { useApp } from '../../context/useApp';
+import { LifeBuoy } from 'lucide-react';
+import { TABS } from './tabs';
 
 /**
  * Sidebar navigation (desktop). The mobile variant renders from the same
  * TABS list — see MobileNav in App.tsx.
  */
 export const Navigation: React.FC = () => {
-  const { activeTab, setActiveTab, setSelectedService } = useApp();
+  const { activeTab, setActiveTab, setSelectedService, setSelectedTraceId, setLogSeed, setTraceSeed, triggerNavReset } = useApp();
+
+  const navigateTab = (tabId: typeof TABS[number]['id']) => {
+    setSelectedService(null);
+    setSelectedTraceId(null);
+    setLogSeed(null);
+    setTraceSeed(null);
+    triggerNavReset();
+    setActiveTab(tabId);
+  };
 
   return (
     <nav
@@ -57,10 +39,7 @@ export const Navigation: React.FC = () => {
           return (
             <button
               key={tab.id}
-              onClick={() => {
-                setSelectedService(null);
-                setActiveTab(tab.id);
-              }}
+              onClick={() => navigateTab(tab.id)}
               aria-current={isActive ? 'page' : undefined}
               className={`relative w-full flex items-center gap-2.5 pl-4 pr-3 py-1.5 text-[13px] transition-colors ${
                 isActive
@@ -86,7 +65,7 @@ export const Navigation: React.FC = () => {
 
 /** Horizontal nav for <md screens, rendered under the status bar. */
 export const MobileNav: React.FC = () => {
-  const { activeTab, setActiveTab, setSelectedService } = useApp();
+  const { activeTab, setActiveTab, setSelectedService, setSelectedTraceId, setLogSeed, setTraceSeed, triggerNavReset } = useApp();
   // The native scrollbar drew a stray pill under the tabs on mobile; it stays
   // scrollable, only the bar itself is hidden.
   return (
@@ -102,6 +81,10 @@ export const MobileNav: React.FC = () => {
             key={tab.id}
             onClick={() => {
               setSelectedService(null);
+              setSelectedTraceId(null);
+              setLogSeed(null);
+              setTraceSeed(null);
+              triggerNavReset();
               setActiveTab(tab.id);
             }}
             aria-current={isActive ? 'page' : undefined}
