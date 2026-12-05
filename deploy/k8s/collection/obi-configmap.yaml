@@ -15,7 +15,12 @@ data:
   obi-config.yml: |
     discovery:
       instrument:
-        - k8s_namespace: boutique
+        - k8s_namespace: "*"
+      exclude_instrument:
+        - k8s_namespace: kube-system
+        - k8s_namespace: monitoring
+        - k8s_namespace: kube-public
+        - k8s_namespace: kube-node-lease
     routes:
       unmatched: heuristic
       ignore_mode: all
