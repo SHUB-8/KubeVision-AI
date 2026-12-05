@@ -206,18 +206,216 @@ func (c *Client) GetServiceRPCLatency(ctx context.Context, namespace, window, qu
 	return c.Query(ctx, query)
 }
 
+// normalizeServiceLookupKey strips punctuation differences (-/_) so protobuf
+// gRPC service names like "PaymentService" or "RecommendationService" match
+// Kubernetes service names ("paymentservice" or "payment-service").
+func normalizeServiceLookupKey(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	lower = strings.ReplaceAll(lower, "-", "")
+	lower = strings.ReplaceAll(lower, "_", "")
+	return lower
+}
+
+// BuildServiceLookup constructs a normalized name → canonical K8s service map.
+func BuildServiceLookup(names ...string) map[string]string {
+	lookup := make(map[string]string, len(names)*2)
+	RegisterServiceLookupNames(lookup, names...)
+	return lookup
+}
+
+// RegisterServiceLookupNames merges additional canonical service names into lookup.
+func RegisterServiceLookupNames(lookup map[string]string, names ...string) {
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		exact := strings.ToLower(strings.TrimSpace(name))
+		if _, exists := lookup[exact]; !exists {
+			lookup[exact] = name
+		}
+		norm := normalizeServiceLookupKey(name)
+		if norm != "" {
+			if _, exists := lookup[norm]; !exists {
+				lookup[norm] = name
+			}
+		}
+	}
+}
+
+// ResolveRPCTarget corrects client-side gRPC server_address misattribution.
+// When a Kubernetes destination workload has 0 running pods or a TCP dial fails,
+// eBPF/OBI can stamp server_address with an adjacent workload while keeping the
+// true protobuf service in rpc_method (e.g. "hipstershop.PaymentService/Charge").
+// When rpc_method resolves unambiguously to a known cluster service, prefer it.
+func ResolveRPCTarget(serverAddress, rpcMethod string, knownServices map[string]string) string {
+	if rpcMethod == "" || rpcMethod == "_OTHER" || len(knownServices) == 0 {
+		return serverAddress
+	}
+	trimmed := strings.TrimPrefix(rpcMethod, "/")
+	slash := strings.IndexByte(trimmed, '/')
+	if slash <= 0 {
+		return serverAddress
+	}
+	protoSvc := trimmed[:slash]
+	if dot := strings.LastIndexByte(protoSvc, '.'); dot >= 0 {
+		protoSvc = protoSvc[dot+1:]
+	}
+	if canonical, ok := knownServices[strings.ToLower(protoSvc)]; ok {
+		return canonical
+	}
+	if canonical, ok := knownServices[normalizeServiceLookupKey(protoSvc)]; ok {
+		return canonical
+	}
+	return serverAddress
+}
+
 // GetEndpointRPCMetrics returns the gRPC call rate per method (from server metrics or client calls targeting this service).
-func (c *Client) GetEndpointRPCMetrics(ctx context.Context, namespace, service, window string) (json.RawMessage, error) {
-	query := fmt.Sprintf(`sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,k8s_owner_name=%q}[%s])) by (rpc_method) or sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q,server_address=~%q}[%s])) by (rpc_method)`, namespace, service, window, namespace, serverAddressPattern(service), window)
-	return c.Query(ctx, query)
+func (c *Client) GetEndpointRPCMetrics(ctx context.Context, namespace, service, window string, knownServices map[string]string) (json.RawMessage, error) {
+	if len(knownServices) == 0 {
+		query := fmt.Sprintf(`sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,k8s_owner_name=%q}[%s])) by (rpc_method) or sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q,server_address=~%q}[%s])) by (rpc_method)`, namespace, service, window, namespace, serverAddressPattern(service), window)
+		return c.Query(ctx, query)
+	}
+	srvQ := fmt.Sprintf(`sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,k8s_owner_name=%q}[%s])) by (rpc_method)`, namespace, service, window)
+	cliQ := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (rpc_method, server_address)`, namespace, window)
+	res := FetchParallel(
+		func() (json.RawMessage, error) { return c.Query(ctx, srvQ) },
+		func() (json.RawMessage, error) { return c.Query(ctx, cliQ) },
+	)
+	return mergeEndpointRPCSeries(res[0], res[1], service, knownServices)
 }
 
 // GetEndpointRPCErrors returns the fraction of gRPC calls per method whose
 // status is not "OK".
-func (c *Client) GetEndpointRPCErrors(ctx context.Context, namespace, service, window string) (json.RawMessage, error) {
-	total := fmt.Sprintf(`(sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,k8s_owner_name=%q}[%s])) by (rpc_method) or sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q,server_address=~%q}[%s])) by (rpc_method))`, namespace, service, window, namespace, serverAddressPattern(service), window)
-	errors := fmt.Sprintf(`(sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,k8s_owner_name=%q,rpc_response_status_code!="OK"}[%s])) by (rpc_method) or sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q,server_address=~%q,rpc_response_status_code!="OK"}[%s])) by (rpc_method))`, namespace, service, window, namespace, serverAddressPattern(service), window)
-	return c.Query(ctx, fmt.Sprintf(`(%s) / (%s)`, errors, total))
+func (c *Client) GetEndpointRPCErrors(ctx context.Context, namespace, service, window string, knownServices map[string]string) (json.RawMessage, error) {
+	if len(knownServices) == 0 {
+		total := fmt.Sprintf(`(sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,k8s_owner_name=%q}[%s])) by (rpc_method) or sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q,server_address=~%q}[%s])) by (rpc_method))`, namespace, service, window, namespace, serverAddressPattern(service), window)
+		errors := fmt.Sprintf(`(sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,k8s_owner_name=%q,rpc_response_status_code!="OK"}[%s])) by (rpc_method) or sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q,server_address=~%q,rpc_response_status_code!="OK"}[%s])) by (rpc_method))`, namespace, service, window, namespace, serverAddressPattern(service), window)
+		return c.Query(ctx, fmt.Sprintf(`(%s) / (%s)`, errors, total))
+	}
+	srvTotQ := fmt.Sprintf(`sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,k8s_owner_name=%q}[%s])) by (rpc_method)`, namespace, service, window)
+	srvErrQ := fmt.Sprintf(`sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,k8s_owner_name=%q,rpc_response_status_code!="OK"}[%s])) by (rpc_method)`, namespace, service, window)
+	cliTotQ := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (rpc_method, server_address)`, namespace, window)
+	cliErrQ := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])) by (rpc_method, server_address)`, namespace, window)
+	res := FetchParallel(
+		func() (json.RawMessage, error) { return c.Query(ctx, srvTotQ) },
+		func() (json.RawMessage, error) { return c.Query(ctx, srvErrQ) },
+		func() (json.RawMessage, error) { return c.Query(ctx, cliTotQ) },
+		func() (json.RawMessage, error) { return c.Query(ctx, cliErrQ) },
+	)
+	return mergeEndpointRPCErrorRatios(res[0], res[1], res[2], res[3], service, knownServices)
+}
+
+func mergeEndpointRPCSeries(srvRaw, cliRaw json.RawMessage, service string, knownServices map[string]string) (json.RawMessage, error) {
+	methods := make(map[string]float64)
+	for _, entry := range ParseMetricEntries(srvRaw) {
+		if m := entry.Metric["rpc_method"]; m != "" {
+			methods[m] += entry.FloatValue()
+		}
+	}
+	cliMethods := make(map[string]float64)
+	for _, entry := range ParseMetricEntries(cliRaw) {
+		m := entry.Metric["rpc_method"]
+		if m == "" {
+			continue
+		}
+		target := resolveClientAddressTarget(entry.Metric["server_address"], m, knownServices)
+		if strings.EqualFold(target, service) {
+			cliMethods[m] += entry.FloatValue()
+		}
+	}
+	for m, v := range cliMethods {
+		if _, hasSrv := methods[m]; !hasSrv {
+			methods[m] = v
+		}
+	}
+	return marshalRPCMethodVector(methods)
+}
+
+func mergeEndpointRPCErrorRatios(srvTotRaw, srvErrRaw, cliTotRaw, cliErrRaw json.RawMessage, service string, knownServices map[string]string) (json.RawMessage, error) {
+	srvTot := make(map[string]float64)
+	srvErr := make(map[string]float64)
+	for _, entry := range ParseMetricEntries(srvTotRaw) {
+		if m := entry.Metric["rpc_method"]; m != "" {
+			srvTot[m] += entry.FloatValue()
+		}
+	}
+	for _, entry := range ParseMetricEntries(srvErrRaw) {
+		if m := entry.Metric["rpc_method"]; m != "" {
+			srvErr[m] += entry.FloatValue()
+		}
+	}
+	cliTot := make(map[string]float64)
+	cliErr := make(map[string]float64)
+	for _, entry := range ParseMetricEntries(cliTotRaw) {
+		m := entry.Metric["rpc_method"]
+		if m == "" {
+			continue
+		}
+		target := resolveClientAddressTarget(entry.Metric["server_address"], m, knownServices)
+		if strings.EqualFold(target, service) {
+			cliTot[m] += entry.FloatValue()
+		}
+	}
+	for _, entry := range ParseMetricEntries(cliErrRaw) {
+		m := entry.Metric["rpc_method"]
+		if m == "" {
+			continue
+		}
+		target := resolveClientAddressTarget(entry.Metric["server_address"], m, knownServices)
+		if strings.EqualFold(target, service) {
+			cliErr[m] += entry.FloatValue()
+		}
+	}
+
+	ratios := make(map[string]float64)
+	allMethods := make(map[string]struct{}, len(srvTot)+len(cliTot))
+	for m := range srvTot {
+		allMethods[m] = struct{}{}
+	}
+	for m := range cliTot {
+		allMethods[m] = struct{}{}
+	}
+	for m := range allMethods {
+		tot := srvTot[m]
+		if cliTot[m] > tot {
+			tot = cliTot[m]
+		}
+		errRate := srvErr[m]
+		if cliErr[m] > errRate {
+			errRate = cliErr[m]
+		}
+		if tot > 0 && errRate > 0 {
+			r := errRate / tot
+			if r > 1 {
+				r = 1
+			}
+			ratios[m] = r
+		}
+	}
+	return marshalRPCMethodVector(ratios)
+}
+
+func resolveClientAddressTarget(serverAddress, rpcMethod string, knownServices map[string]string) string {
+	clean := serverAddress
+	if colon := strings.IndexByte(clean, ':'); colon > 0 {
+		clean = clean[:colon]
+	}
+	if dot := strings.IndexByte(clean, '.'); dot > 0 {
+		clean = clean[:dot]
+	}
+	return ResolveRPCTarget(clean, rpcMethod, knownServices)
+}
+
+func marshalRPCMethodVector(methods map[string]float64) (json.RawMessage, error) {
+	now := time.Now().Unix()
+	out := make([]map[string]any, 0, len(methods))
+	for method, val := range methods {
+		out = append(out, map[string]any{
+			"metric": map[string]string{"rpc_method": method},
+			"value":  []any{now, strconv.FormatFloat(FiniteMetricValue(val), 'f', -1, 64)},
+		})
+	}
+	return json.Marshal(out)
 }
 
 // GetEndpointRPCLatency returns a gRPC latency quantile per method.
@@ -232,24 +430,19 @@ func (c *Client) GetEndpointLatency(ctx context.Context, namespace, service, win
 	return c.Query(ctx, query)
 }
 
-func (c *Client) GetServerMetrics(ctx context.Context, namespace, window string) (json.RawMessage, error) {
-	query := fmt.Sprintf(`sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, http_route)`, namespace, window)
-	return c.Query(ctx, query)
-}
-
 func (c *Client) GetClientMetrics(ctx context.Context, namespace, window string) (json.RawMessage, error) {
 	query := fmt.Sprintf(`sum(rate(http_client_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, http_route, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
 	return c.Query(ctx, query)
 }
 
 func (c *Client) GetRPCClientMetrics(ctx context.Context, namespace, window string) (json.RawMessage, error) {
-	query := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
+	query := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name, rpc_method)`, namespace, window)
 	return c.Query(ctx, query)
 }
 
 // GetClientLatencyByEdge returns p95 latency for each client->server interaction edge
 func (c *Client) GetClientLatencyByEdge(ctx context.Context, namespace, window, quantile string) (json.RawMessage, error) {
-	query := fmt.Sprintf(`histogram_quantile(%s, sum(rate(rpc_client_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name))`, quantile, namespace, window)
+	query := fmt.Sprintf(`histogram_quantile(%s, sum(rate(rpc_client_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name, rpc_method))`, quantile, namespace, window)
 	return c.Query(ctx, query)
 }
 
@@ -270,27 +463,47 @@ func (c *Client) GetClientLatencyByServer(ctx context.Context, namespace, window
 // different label (gRPC: rpc_response_status_code != "OK"; DB and messaging:
 // error_type), and a single AND-combined selector would exclude the other
 // families' series, so the terms are queried separately and merged here.
-func (c *Client) GetClientErrorsByServer(ctx context.Context, namespace, window string) (json.RawMessage, error) {
-	by := ` by (server_address, server_service_namespace, server_k8s_namespace_name)`
-	families := []struct{ metric, errFilter string }{
-		{"rpc_client_call_duration_seconds_count", `rpc_response_status_code!="OK"`},
-		{"db_client_operation_duration_seconds_count", `error_type!=""`},
-		{"messaging_client_operation_duration_seconds_count", `error_type!=""`},
-	}
-	totalQ := fmt.Sprintf(`sum(rate({__name__=~"rpc_client_call_duration_seconds_count|db_client_operation_duration_seconds_count|messaging_client_operation_duration_seconds_count",k8s_namespace_name=%q}[%s]))%s`, namespace, window, by)
-
-	totals, err := c.Query(ctx, totalQ)
-	if err != nil {
-		return nil, err
-	}
-	var totalEntries []promInstantVector
-	if err := json.Unmarshal(totals, &totalEntries); err != nil {
-		return nil, err
+func (c *Client) GetClientErrorsByServer(ctx context.Context, namespace, window string, knownServices map[string]string) (json.RawMessage, error) {
+	rpcBy := ` by (server_address, server_service_namespace, server_k8s_namespace_name, rpc_method)`
+	nonRPCBy := ` by (server_address, server_service_namespace, server_k8s_namespace_name)`
+	families := []struct{ metric, errFilter, groupBy string }{
+		{"rpc_client_call_duration_seconds_count", `rpc_response_status_code!="OK"`, rpcBy},
+		{"db_client_operation_duration_seconds_count", `error_type!=""`, nonRPCBy},
+		{"messaging_client_operation_duration_seconds_count", `error_type!=""`, nonRPCBy},
 	}
 
-	errSums := make(map[string]float64, len(totalEntries))
+	rawTotals := FetchParallel(
+		func() (json.RawMessage, error) {
+			return c.Query(ctx, fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q}[%s]))%s`, namespace, window, rpcBy))
+		},
+		func() (json.RawMessage, error) {
+			return c.Query(ctx, fmt.Sprintf(`sum(rate({__name__=~"db_client_operation_duration_seconds_count|messaging_client_operation_duration_seconds_count",k8s_namespace_name=%q}[%s]))%s`, namespace, window, nonRPCBy))
+		},
+	)
+
+	targetTotals := make(map[string]float64)
+	targetMeta := make(map[string]map[string]string)
+	for _, rawTot := range rawTotals {
+		var entries []promInstantVector
+		if len(rawTot) == 0 || json.Unmarshal(rawTot, &entries) != nil {
+			continue
+		}
+		for _, t := range entries {
+			target := ResolveRPCTarget(t.Metric["server_address"], t.Metric["rpc_method"], knownServices)
+			targetTotals[target] += t.Value
+			if _, exists := targetMeta[target]; !exists {
+				targetMeta[target] = map[string]string{
+					"server_address":            target,
+					"server_service_namespace":  t.Metric["server_service_namespace"],
+					"server_k8s_namespace_name": t.Metric["server_k8s_namespace_name"],
+				}
+			}
+		}
+	}
+
+	errSums := make(map[string]float64, len(targetTotals))
 	for _, fam := range families {
-		errQ := fmt.Sprintf(`sum(rate(%s{k8s_namespace_name=%q,%s}[%s]))%s`, fam.metric, namespace, fam.errFilter, window, by)
+		errQ := fmt.Sprintf(`sum(rate(%s{k8s_namespace_name=%q,%s}[%s]))%s`, fam.metric, namespace, fam.errFilter, window, fam.groupBy)
 		raw, err := c.Query(ctx, errQ)
 		if err != nil {
 			return nil, err
@@ -300,22 +513,21 @@ func (c *Client) GetClientErrorsByServer(ctx context.Context, namespace, window 
 			return nil, err
 		}
 		for _, e := range entries {
-			errSums[e.Metric["server_address"]] += e.Value
+			target := ResolveRPCTarget(e.Metric["server_address"], e.Metric["rpc_method"], knownServices)
+			errSums[target] += e.Value
 		}
 	}
 
-	out := make([]map[string]any, 0, len(totalEntries))
-	for _, t := range totalEntries {
-		total := t.Value
+	now := time.Now().Unix()
+	out := make([]map[string]any, 0, len(targetTotals))
+	for target, total := range targetTotals {
 		ratio := 0.0
 		if total > 0 {
-			ratio = errSums[t.Metric["server_address"]] / total
+			ratio = errSums[target] / total
 		}
-		// Same shape as a Prometheus instant vector so the API-layer
-		// parseMetricEntries consumes it unchanged.
 		out = append(out, map[string]any{
-			"metric": t.Metric,
-			"value":  []any{time.Now().Unix(), strconv.FormatFloat(ratio, 'f', -1, 64)},
+			"metric": targetMeta[target],
+			"value":  []any{now, strconv.FormatFloat(FiniteMetricValue(ratio), 'f', -1, 64)},
 		})
 	}
 	return json.Marshal(out)
@@ -348,8 +560,8 @@ func (v *promInstantVector) UnmarshalJSON(b []byte) error {
 
 // GetClientErrorsByEdge returns the error rate for each client->server interaction edge
 func (c *Client) GetClientErrorsByEdge(ctx context.Context, namespace, window string) (json.RawMessage, error) {
-	total := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
-	errors := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
+	total := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name, rpc_method)`, namespace, window)
+	errors := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name, rpc_method)`, namespace, window)
 	return c.Query(ctx, fmt.Sprintf(`(%s) / (%s)`, errors, total))
 }
 
@@ -362,12 +574,6 @@ func (c *Client) GetNetworkFlows(ctx context.Context, namespace, window string) 
 // GetOutboundNetworkFlows returns eBPF network flow rates originating in the namespace
 func (c *Client) GetOutboundNetworkFlows(ctx context.Context, namespace, window string) (json.RawMessage, error) {
 	query := fmt.Sprintf(`sum(rate(obi_network_flow_bytes_total{k8s_src_namespace=%q}[%s])) by (k8s_src_owner_name, k8s_dst_owner_name, k8s_src_namespace, k8s_dst_namespace, direction)`, namespace, window)
-	return c.Query(ctx, query)
-}
-
-// GetServiceThroughput returns incoming byte throughput per destination service in the namespace
-func (c *Client) GetServiceThroughput(ctx context.Context, namespace, window string) (json.RawMessage, error) {
-	query := fmt.Sprintf(`sum(rate(obi_network_flow_bytes_total{k8s_dst_namespace=%q}[%s])) by (k8s_dst_owner_name)`, namespace, window)
 	return c.Query(ctx, query)
 }
 

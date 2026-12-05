@@ -158,9 +158,7 @@ func main() {
 		router.Static("/assets", frontendDist+"/assets")
 		router.StaticFile("/", frontendDist+"/index.html")
 		router.StaticFile("/favicon.ico", frontendDist+"/favicon.ico")
-		router.NoRoute(func(c *gin.Context) {
-			c.File(frontendDist + "/index.html")
-		})
+		router.NoRoute(noRouteHandler(frontendDist))
 		log.Printf("Serving frontend from %s", frontendDist)
 	}
 
@@ -193,6 +191,18 @@ func main() {
 	cancelRun()
 	background.Wait()
 	fmt.Println("Server exited gracefully")
+}
+
+func noRouteHandler(frontendDist string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		// SPA fallback for anything that is not an API path. A mistyped API
+		// path must read as 404 JSON, not as index.html with a 200.
+		if p := c.Request.URL.Path; p == "/api" || strings.HasPrefix(p, "/api/") {
+			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+			return
+		}
+		c.File(frontendDist + "/index.html")
+	}
 }
 
 func parseObservedNamespaces(raw, preferred string) ([]string, string, error) {

@@ -88,6 +88,15 @@ func (h *Handlers) GetServices(c *gin.Context) {
 		// the enrichment only.
 		if h.promClient != nil {
 			reqCtx := c.Request.Context()
+			knownServices := prometheus.BuildServiceLookup()
+			for name := range serviceMap {
+				prometheus.RegisterServiceLookupNames(knownServices, name)
+			}
+			if svcProtocols, err := h.k8sClient.GetServicePortProtocols(reqCtx, namespace); err == nil {
+				for svcName := range svcProtocols {
+					prometheus.RegisterServiceLookupNames(knownServices, svcName)
+				}
+			}
 			results := prometheus.FetchParallel(
 				func() (json.RawMessage, error) { return h.promClient.GetServiceRates(reqCtx, namespace, window) },
 				func() (json.RawMessage, error) { return h.promClient.GetServiceErrors(reqCtx, namespace, window) },
@@ -97,7 +106,9 @@ func (h *Handlers) GetServices(c *gin.Context) {
 				func() (json.RawMessage, error) {
 					return h.promClient.GetClientLatencyByServer(reqCtx, namespace, window, "0.95")
 				},
-				func() (json.RawMessage, error) { return h.promClient.GetClientErrorsByServer(reqCtx, namespace, window) },
+				func() (json.RawMessage, error) {
+					return h.promClient.GetClientErrorsByServer(reqCtx, namespace, window, knownServices)
+				},
 			)
 			for _, r := range parseMetricEntries(results[0]) {
 				if svc, ok := serviceMap[prometheus.MetricServiceName(r.Metric)]; ok {

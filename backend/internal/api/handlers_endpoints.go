@@ -2,6 +2,7 @@ package api
 
 import (
 	"github.com/gin-gonic/gin"
+	prometheus "github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/models"
 	"log/slog"
 	"net/http"
@@ -53,6 +54,18 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 		return ep
 	}
 
+	var knownServices map[string]string
+	if h.k8sClient != nil {
+		if svcProtocols, err := h.k8sClient.GetServicePortProtocols(c.Request.Context(), namespace); err == nil {
+			names := make([]string, 0, len(svcProtocols)+1)
+			for k := range svcProtocols {
+				names = append(names, k)
+			}
+			names = append(names, name)
+			knownServices = prometheus.BuildServiceLookup(names...)
+		}
+	}
+
 	// 1. HTTP request rate from Prometheus (server or client calling this service)
 	if rateData, err := h.promClient.GetEndpointMetrics(c.Request.Context(), namespace, name, window); err == nil {
 		for _, r := range parseMetricEntries(rateData) {
@@ -65,7 +78,7 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 	}
 
 	// 2. gRPC call rate from Prometheus (server or client calling this service)
-	if data, err := h.promClient.GetEndpointRPCMetrics(c.Request.Context(), namespace, name, window); err == nil {
+	if data, err := h.promClient.GetEndpointRPCMetrics(c.Request.Context(), namespace, name, window, knownServices); err == nil {
 		for _, r := range parseMetricEntries(data) {
 			ep := getEndpoint(r)
 			ep.Rate += entryValue(r)
@@ -83,7 +96,7 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 			ep.ErrorRateSource = models.SourceMetrics
 		}
 	}
-	if data, err := h.promClient.GetEndpointRPCErrors(c.Request.Context(), namespace, name, window); err == nil {
+	if data, err := h.promClient.GetEndpointRPCErrors(c.Request.Context(), namespace, name, window, knownServices); err == nil {
 		for _, r := range parseMetricEntries(data) {
 			ep := getEndpoint(r)
 			ep.ErrorRate += entryValue(r)
@@ -135,6 +148,9 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 		}
 		if data, err := h.promClient.GetEndpointRPCLatency(c.Request.Context(), namespace, name, window, q.q); err == nil {
 			for _, r := range parseMetricEntries(data) {
+				if resolved := prometheus.ResolveRPCTarget(name, r.Metric["rpc_method"], knownServices); !strings.EqualFold(resolved, name) {
+					continue
+				}
 				ep := getEndpoint(r)
 				if q.get(ep) == 0 {
 					if v := entryValue(r); v > 0 {

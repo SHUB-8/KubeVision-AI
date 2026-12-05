@@ -227,3 +227,23 @@ func TestNodeLatencyRejects10sArtifactWhenCallersAreFast(t *testing.T) {
 		t.Fatalf("expected caller latency 0.045s (45ms), got %f", node.LatencyP95)
 	}
 }
+
+func TestWeakerSourceProvenanceOrdering(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want string
+	}{
+		{"", models.SourceClientObserved, models.SourceClientObserved},
+		{models.SourceClientObserved, "", models.SourceClientObserved},
+		{models.SourceMetrics, models.SourceClientObserved, models.SourceClientObserved},
+		{models.SourceClientObserved, models.SourceMetrics, models.SourceClientObserved},
+		{models.SourceClientObserved, models.SourceTraces, models.SourceTraces},
+		{models.SourceTraces, models.SourceEstimated, models.SourceEstimated},
+	}
+
+	for _, tc := range cases {
+		if got := weakerSource(tc.a, tc.b); got != tc.want {
+			t.Errorf("weakerSource(%q, %q) = %q, want %q", tc.a, tc.b, got, tc.want)
+		}
+	}
+}

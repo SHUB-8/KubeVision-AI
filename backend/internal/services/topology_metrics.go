@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/models"
+	"math"
 )
 
 type edgeAccumulator struct {
@@ -41,10 +42,12 @@ func sourceRank(s string) int {
 	switch s {
 	case models.SourceMetrics:
 		return 0
-	case models.SourceTraces:
+	case models.SourceClientObserved:
 		return 1
-	case models.SourceEstimated:
+	case models.SourceTraces:
 		return 2
+	case models.SourceEstimated:
+		return 3
 	}
 	return -1 // unset
 }
@@ -128,6 +131,31 @@ func (s *TopologyService) buildEdges(
 	httpLatData, srvLatData, srvRatesRaw, rpcLatData := results[8], results[9], results[10], results[11]
 
 	serverLatencies := make(map[string]float64)
+	knownServices := prometheus.BuildServiceLookup()
+	for svcName := range svcProtocols {
+		prometheus.RegisterServiceLookupNames(knownServices, svcName)
+	}
+	for id, n := range nodeMap {
+		if n.Type == "service" {
+			prometheus.RegisterServiceLookupNames(knownServices, id)
+		}
+	}
+
+	resolveRPCClientTarget := func(r rawMetricEntry) (string, string) {
+		serverAddr := r.Metric["server_address"]
+		target := resolveTarget(serverAddr, ipToService)
+		targetNS := firstNonEmpty(r.Metric["server_service_namespace"], r.Metric["server_k8s_namespace_name"], namespaceFromAddress(serverAddr))
+		if targetNS == "" || targetNS == namespace {
+			target = prometheus.ResolveRPCTarget(target, r.Metric["rpc_method"], knownServices)
+		}
+		return target, targetNS
+	}
+	rpcSeriesKey := func(src, serverAddr, targetNS, rpcMethod string) string {
+		return src + "|" + serverAddr + "|" + targetNS + "|" + rpcMethod
+	}
+	rpcSeriesRates := make(map[string]float64)
+	edgeErrNum := make(map[string]float64)
+	edgeFallbackErr := make(map[string]float64)
 
 	// 1. Layer 1: L7 Outbound Client Metrics from Prometheus (HTTP)
 	if len(httpData) > 0 {
@@ -159,12 +187,12 @@ func (s *TopologyService) buildEdges(
 			if src == "" || serverAddr == "" {
 				continue
 			}
-			target := resolveTarget(serverAddr, ipToService)
-			targetNS := firstNonEmpty(r.Metric["server_service_namespace"], r.Metric["server_k8s_namespace_name"], namespaceFromAddress(serverAddr))
+			target, targetNS := resolveRPCClientTarget(r)
 			if target == "" || (src == target && (targetNS == "" || targetNS == namespace)) {
 				continue
 			}
 			rate := parseRateValue(r.Value)
+			rpcSeriesRates[rpcSeriesKey(src, serverAddr, targetNS, r.Metric["rpc_method"])] += rate
 			e := getOrCreate(src, target, namespace, targetNS)
 			setNamespaces(e, namespace, targetNS)
 			e.rate += rate
@@ -238,8 +266,7 @@ func (s *TopologyService) buildEdges(
 			if src == "" || serverAddr == "" {
 				continue
 			}
-			target := resolveTarget(serverAddr, ipToService)
-			targetNS := firstNonEmpty(r.Metric["server_service_namespace"], r.Metric["server_k8s_namespace_name"], namespaceFromAddress(serverAddr))
+			target, targetNS := resolveRPCClientTarget(r)
 			if target == "" || (src == target && (targetNS == "" || targetNS == namespace)) {
 				continue
 			}
@@ -261,14 +288,24 @@ func (s *TopologyService) buildEdges(
 			if src == "" || serverAddr == "" {
 				continue
 			}
-			target := resolveTarget(serverAddr, ipToService)
-			targetNS := firstNonEmpty(r.Metric["server_service_namespace"], r.Metric["server_k8s_namespace_name"], namespaceFromAddress(serverAddr))
+			target, targetNS := resolveRPCClientTarget(r)
 			if target == "" || (src == target && (targetNS == "" || targetNS == namespace)) {
 				continue
 			}
-			if e, ok := edgeMap[edgeKey(src, target, namespace, targetNS)]; ok {
-				setNamespaces(e, namespace, targetNS)
-				e.errorRate = parseRateValue(r.Value)
+			ratio := parseRateValue(r.Value)
+			if ratio <= 0 {
+				continue
+			}
+			k := edgeKey(src, target, namespace, targetNS)
+			e := getOrCreate(src, target, namespace, targetNS)
+			setNamespaces(e, namespace, targetNS)
+			if e.protocol == "" {
+				e.protocol = "gRPC"
+			}
+			if sRate := rpcSeriesRates[rpcSeriesKey(src, serverAddr, targetNS, r.Metric["rpc_method"])]; sRate > 0 {
+				edgeErrNum[k] += ratio * sRate
+			} else if ratio > edgeFallbackErr[k] {
+				edgeFallbackErr[k] = ratio
 			}
 		}
 	}
@@ -328,7 +365,7 @@ func (s *TopologyService) buildEdges(
 				for _, e := range edgeMap {
 					if e.target == target && (targetNS == "" || e.targetNamespace == targetNS) && e.latencyP95 == 0 {
 						e.latencyP95 = lat
-						e.latencySource = models.SourceMetrics
+						e.latencySource = models.SourceClientObserved
 					}
 				}
 			}
@@ -378,7 +415,12 @@ func (s *TopologyService) buildEdges(
 	var edges []models.Edge
 	edgeID := 0
 
-	for _, e := range edgeMap {
+	for k, e := range edgeMap {
+		if errNum := edgeErrNum[k]; errNum > 0 && e.rate > 0 {
+			e.errorRate = math.Min(1.0, errNum/e.rate)
+		} else if fb := edgeFallbackErr[k]; fb > 0 && e.errorRate == 0 {
+			e.errorRate = fb
+		}
 		// Estimate from a namespace-aware peer before replacing names with
 		// topology node IDs (remote nodes are namespace-qualified below).
 		if e.rate == 0 {
