@@ -25,6 +25,6 @@ export const TABS: TabItem[] = [
   { id: 'logs', label: 'Logs', description: 'Pod log stream from Loki', icon: Terminal },
   { id: 'events', label: 'K8s Events', description: 'Persisted Kubernetes Warning Events', icon: Activity },
   { id: 'cluster', label: 'Cluster', description: 'Nodes, pods and cluster health', icon: Boxes },
-  { id: 'incidents', label: 'Incidents', description: 'Anomaly pipeline and root-cause analysis', icon: Zap },
+  { id: 'incidents', label: 'Incidents', description: 'Deterministic statistical detections and incident triage', icon: Zap },
   { id: 'settings', label: 'Settings', description: 'Alert thresholds and display options', icon: SlidersHorizontal },
 ];

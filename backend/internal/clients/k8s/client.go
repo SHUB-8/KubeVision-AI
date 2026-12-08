@@ -137,18 +137,35 @@ func (c *Client) GetPods(ctx context.Context, namespace string) ([]models.PodInf
 		for i := range list.Items {
 			p := &list.Items[i]
 			var restarts int32
+			var waitingReason, terminatedReason string
+			ready := len(p.Status.ContainerStatuses) > 0
 			for _, cs := range p.Status.ContainerStatuses {
 				restarts += cs.RestartCount
+				if !cs.Ready {
+					ready = false
+				}
+				if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" && waitingReason == "" {
+					waitingReason = cs.State.Waiting.Reason
+				}
+				if cs.State.Terminated != nil && cs.State.Terminated.Reason != "" && terminatedReason == "" {
+					terminatedReason = cs.State.Terminated.Reason
+				}
+				if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason != "" && terminatedReason == "" {
+					terminatedReason = cs.LastTerminationState.Terminated.Reason
+				}
 			}
 			pods = append(pods, models.PodInfo{
-				Name:         p.Name,
-				Namespace:    p.Namespace,
-				Status:       string(p.Status.Phase),
-				Node:         p.Spec.NodeName,
-				IP:           p.Status.PodIP,
-				Restart:      restarts,
-				Age:          p.CreationTimestamp.Format(time.RFC3339),
-				WorkloadName: ExtractWorkloadName(p),
+				Name:             p.Name,
+				Namespace:        p.Namespace,
+				Status:           string(p.Status.Phase),
+				Ready:            ready,
+				Node:             p.Spec.NodeName,
+				IP:               p.Status.PodIP,
+				Restart:          restarts,
+				Age:              p.CreationTimestamp.Format(time.RFC3339),
+				WorkloadName:     ExtractWorkloadName(p),
+				WaitingReason:    waitingReason,
+				TerminatedReason: terminatedReason,
 			})
 		}
 		c.podsMu.Lock()

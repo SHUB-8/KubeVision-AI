@@ -184,11 +184,14 @@ type PodInfo struct {
 	Name             string  `json:"name"`
 	Namespace        string  `json:"namespace"`
 	Status           string  `json:"status"`
+	Ready            bool    `json:"ready,omitempty"`
 	Node             string  `json:"node"`
 	IP               string  `json:"ip"`
 	Restart          int32   `json:"restarts"`
 	Age              string  `json:"age"`
 	WorkloadName     string  `json:"workloadName,omitempty"`
+	WaitingReason    string  `json:"waitingReason,omitempty"`
+	TerminatedReason string  `json:"terminatedReason,omitempty"`
 	CPUUsageCores    float64 `json:"cpuUsageCores,omitempty"`
 	CPULimitCores    float64 `json:"cpuLimitCores,omitempty"`
 	MemoryUsageBytes float64 `json:"memoryUsageBytes,omitempty"`
@@ -223,4 +226,44 @@ type LogVolumeBucket struct {
 	Timestamp int64 `json:"timestamp"` // Unix seconds
 	Total     int64 `json:"total"`
 	Errors    int64 `json:"errors"`
+}
+
+// IncidentEvidence holds pointers back to the source-of-truth stores (Prometheus,
+// Loki, Tempo, K8s Events) so operators can pivot directly from an incident to
+// raw evidence without duplicating telemetry payloads in BadgerDB.
+type IncidentEvidence struct {
+	Pod           string  `json:"pod,omitempty"`
+	CallerService string  `json:"callerService,omitempty"`
+	Metric        string  `json:"metric,omitempty"`
+	Source        string  `json:"source,omitempty"` // metrics, client-observed, k8s-event, k8s-pod
+	EventReason   string  `json:"eventReason,omitempty"`
+	LogKeyword    string  `json:"logKeyword,omitempty"`
+	TraceStatus   string  `json:"traceStatus,omitempty"`
+	MinDurationMs int     `json:"minDurationMs,omitempty"`
+	PromQL        string  `json:"promql,omitempty"`
+	BaselineValue float64 `json:"baselineValue,omitempty"`
+}
+
+// Incident is a deduplicated failure signature or threshold breach detected
+// by the Go Hub's deterministic statistical detector.
+type Incident struct {
+	ID             string           `json:"id"`
+	Namespace      string           `json:"namespace"`
+	Service        string           `json:"service"`
+	Rule           string           `json:"rule"`     // error_rate, latency_p95, pod_crash, oom_killed, probe_unhealthy, cpu_saturation, memory_saturation, pvc_pending
+	Category       string           `json:"category"` // red, pod, resource, storage
+	Detector       string           `json:"detector"` // statistical
+	Severity       string           `json:"severity"` // warning, critical
+	Status         string           `json:"status"`   // active, acknowledged, resolved
+	Title          string           `json:"title"`
+	Summary        string           `json:"summary"`
+	Value          float64          `json:"value,omitempty"`
+	Threshold      float64          `json:"threshold,omitempty"`
+	Unit           string           `json:"unit,omitempty"` // ratio, s, cores, count
+	Occurrences    int              `json:"occurrences"`
+	FirstSeenAt    string           `json:"firstSeenAt"`
+	LastSeenAt     string           `json:"lastSeenAt"`
+	AcknowledgedAt string           `json:"acknowledgedAt,omitempty"`
+	ResolvedAt     string           `json:"resolvedAt,omitempty"`
+	Evidence       IncidentEvidence `json:"evidence,omitempty"`
 }

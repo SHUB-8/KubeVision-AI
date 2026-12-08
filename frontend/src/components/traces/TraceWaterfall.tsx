@@ -1,11 +1,13 @@
-import React, { useState, useMemo, useRef, useCallback } from 'react';
-import { Trace, Span } from '../../types/api';
+import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
+import { Baseline, Trace, Span } from '../../types/api';
 import { SpanDetail } from './SpanDetail';
 import { TraceLogsPanel } from './TraceLogsPanel';
 import { TraceFlameGraph } from './TraceFlameGraph';
+import { api } from '../../services/api';
+import { useApp } from '../../context/useApp';
 import { formatNs, formatAge } from '../../lib/format';
 import { serviceStep } from '../../lib/serviceColor';
-import { traceStartNs, isFailingSpan } from '../../lib/trace';
+import { traceStartNs, isFailingSpan, computeTimelineLayout, findSpanBaseline } from '../../lib/trace';
 import { analyzeCascade } from '../../lib/cascade';
 import {
   ArrowLeft,
@@ -69,12 +71,45 @@ const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 const axisLabel = (ms: number) => `${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms`;
 
 export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack }) => {
+  const { activeNamespace, timeWindow } = useApp();
   const [selectedSpan, setSelectedSpan] = useState<Span | null>(null);
   const [copied, setCopied] = useState(false);
   const [showRelatedLogs, setShowRelatedLogs] = useState(false);
   const [traceLayout, setTraceLayout] = useState<'waterfall' | 'flamegraph'>('waterfall');
   const [view, setView] = useState<ViewRange | null>(null);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
+  const [showBaselines, setShowBaselines] = useState(true);
+  const [compressGaps, setCompressGaps] = useState(true);
+  const [baselinesByService, setBaselinesByService] = useState<Record<string, Baseline[]>>({});
+
+  useEffect(() => {
+    let active = true;
+    const services = Array.from(
+      new Set(
+        (trace.spans ?? [])
+          .map((s) => s.serviceName)
+          .filter((name) => Boolean(name) && name !== 'unknown')
+      )
+    );
+    if (services.length === 0) return;
+
+    Promise.allSettled(
+      services.map(async (svc) => [svc, await api.getBaselines(svc, activeNamespace || undefined, timeWindow)] as const)
+    ).then((results) => {
+      if (!active) return;
+      const next: Record<string, Baseline[]> = {};
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          const [svc, items] = r.value;
+          if (items.length > 0) next[svc] = items;
+        }
+      }
+      setBaselinesByService(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [trace.traceId, trace.spans, activeNamespace, timeWindow]);
 
   const stripRef = useRef<HTMLDivElement>(null);
   const dragState = useRef<{
@@ -277,6 +312,18 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
   const eff = view ?? FULL_VIEW;
   const viewDenom = eff.end - eff.start;
   const windowMs = viewDenom * totalDurationNs / 1_000_000;
+  const hasAnyBaselines = Object.keys(baselinesByService).length > 0;
+
+  // Detect >=500ms empty gaps across visible spans for optional time-axis compression.
+  const rawTimeline = useMemo(
+    () => computeTimelineLayout(visibleRows, minStart, totalDurationNs, compressGaps),
+    [visibleRows, minStart, totalDurationNs, compressGaps]
+  );
+  const uncompTimeline = useMemo(
+    () => computeTimelineLayout(visibleRows, minStart, totalDurationNs, true),
+    [visibleRows, minStart, totalDurationNs]
+  );
+  const hasCollapsibleGaps = uncompTimeline.collapsedGaps.length > 0;
 
   const toggleCollapse = useCallback((spanId: string) => {
     setCollapsedIds((prev) => {
@@ -454,8 +501,10 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
           >
             {/* Full-trace density minimap */}
             {hierarchicalSpans.map(({ span, adjustedStartTime, adjustedDuration }, idx) => {
-              const f0 = (adjustedStartTime - minStart) / totalDurationNs;
-              const f1 = f0 + (adjustedDuration > 0 ? adjustedDuration : 250_000) / totalDurationNs;
+              const f0 = rawTimeline.mapNsToFrac(adjustedStartTime);
+              const f1 = rawTimeline.mapNsToFrac(
+                adjustedStartTime + (adjustedDuration > 0 ? adjustedDuration : 250_000)
+              );
               const sColor = getServiceColor(span.serviceName);
               const rows = hierarchicalSpans.length;
               const rowH = 36 / rows;
@@ -510,19 +559,72 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
           <div className="grid grid-cols-12 gap-2 p-3 text-[11px] font-mono text-slate-400 select-none">
             <div className="col-span-5 font-semibold">SPAN HIERARCHY &amp; OPERATION</div>
             <div className="col-span-7 flex justify-between pr-4">
-              {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-                <span key={f}>{axisLabel(eff.start * (totalDurationNs / 1_000_000) + f * windowMs)}</span>
-              ))}
+              {rawTimeline.collapsedGaps.length > 0 ? (
+                <>
+                  <span>0 ms</span>
+                  <span className="text-amber-300/90">
+                    timeline compressed ({formatNs(rawTimeline.totalSkippedNs)} idle collapsed)
+                  </span>
+                  <span>{axisLabel(totalDurationNs / 1_000_000)}</span>
+                </>
+              ) : (
+                [0, 0.25, 0.5, 0.75, 1].map((f) => (
+                  <span key={f}>{axisLabel(eff.start * (totalDurationNs / 1_000_000) + f * windowMs)}</span>
+                ))
+              )}
             </div>
           </div>
-          {/* Compact legend: one word plus a tooltip. The long-form explanation
-              belongs in the hover title, not in a sentence across the header. */}
-          <div
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-mono text-slate-400 border-t border-slate-800/60"
-            title="Amber marker = value recovered by KubeVision (parent link or RPC method), inferred from the paired span — not observed on the wire."
-          >
-            <span className="inline-block w-2 h-2 rounded-full bg-amber-400 shrink-0" />
-            <span>inferred</span>
+          {/* Compact legend & overlay toggles */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[10px] font-mono text-slate-400 border-t border-slate-800/60">
+            <div className="flex items-center gap-4">
+              <span
+                className="flex items-center gap-1.5"
+                title="Amber marker = value recovered by KubeVision (parent link or RPC method), inferred from the paired span — not observed on the wire."
+              >
+                <span className="inline-block w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+                <span>inferred</span>
+              </span>
+              {hasAnyBaselines && (
+                <span
+                  className="flex items-center gap-1.5"
+                  title="Dashed cyan marker inside a span bar shows that service/endpoint's historical P95 baseline from BadgerDB."
+                >
+                  <span className="inline-block w-0.5 h-3 border-l border-dashed border-cyan-300 shrink-0" />
+                  <span>baseline p95</span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {hasCollapsibleGaps && (
+                <button
+                  type="button"
+                  onClick={() => setCompressGaps((v) => !v)}
+                  className={`px-2 py-0.5 rounded-sm border transition-colors ${
+                    compressGaps
+                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                      : 'border-slate-700 bg-slate-800/80 text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Visually collapse empty idle gaps >= 500ms without hiding any spans"
+                >
+                  {compressGaps ? `Gaps compressed (${formatNs(uncompTimeline.totalSkippedNs)})` : `Compress ${uncompTimeline.collapsedGaps.length} idle gap(s)`}
+                </button>
+              )}
+              {hasAnyBaselines && (
+                <button
+                  type="button"
+                  onClick={() => setShowBaselines((v) => !v)}
+                  className={`px-2 py-0.5 rounded-sm border transition-colors ${
+                    showBaselines
+                      ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300'
+                      : 'border-slate-700 bg-slate-800/80 text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Overlay historical BadgerDB P95 latency baselines onto span bars"
+                >
+                  {showBaselines ? 'Baselines: On' : 'Baselines: Off'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -530,14 +632,24 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
         <div className="divide-y divide-slate-800/50">
           {visibleRows.length > 0 ? (
             visibleRows.map(({ span, depth, adjustedStartTime, adjustedDuration }, idx) => {
-              const startOffset = Math.max(0, adjustedStartTime - minStart);
               const spanDur = adjustedDuration > 0 ? adjustedDuration : 250_000;
-              // Fractions of the FULL trace, then mapped into the view window.
-              const f0 = startOffset / totalDurationNs;
-              const f1 = (startOffset + spanDur) / totalDurationNs;
+              // Fractions of the FULL trace (compressed if >=500ms gaps active), then mapped into the view window.
+              const f0 = rawTimeline.mapNsToFrac(adjustedStartTime);
+              const f1 = rawTimeline.mapNsToFrac(adjustedStartTime + spanDur);
               const leftPercent = clamp01((f0 - eff.start) / viewDenom) * 100;
               const rightPercent = clamp01((f1 - eff.start) / viewDenom) * 100;
               const widthPercent = rightPercent - leftPercent;
+              const baselineMatch = showBaselines ? findSpanBaseline(span, baselinesByService[span.serviceName]) : null;
+              const p95Ns = baselineMatch?.p95Ns;
+              const p95Ratio = p95Ns && p95Ns > 0 ? span.duration / p95Ns : undefined;
+              let baselineMarkerPercent: number | null = null;
+              if (p95Ns && p95Ns > 0) {
+                const bf = rawTimeline.mapNsToFrac(adjustedStartTime + p95Ns);
+                const bp = ((bf - eff.start) / viewDenom) * 100;
+                if (bp >= 0 && bp <= 100) {
+                  baselineMarkerPercent = bp;
+                }
+              }
               const sColor = getServiceColor(span.serviceName);
               const isError = isFailingSpan(span);
               // Only the span where the failure started gets full rose; the
@@ -636,6 +748,28 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                       <div className="border-r border-slate-600 h-full w-1/4" />
                     </div>
 
+                    {/* Collapsed >=500ms idle gap markers */}
+                    {rawTimeline.collapsedGaps.map((gap, gi) => {
+                      const gLeft = clamp01((gap.startFrac - eff.start) / viewDenom) * 100;
+                      const gRight = clamp01((gap.endFrac - eff.start) / viewDenom) * 100;
+                      const gWidth = gRight - gLeft;
+                      if (gWidth <= 0.2) return null;
+                      return (
+                        <div
+                          key={gi}
+                          style={{ left: `${gLeft}%`, width: `${gWidth}%` }}
+                          className="absolute inset-y-0 border-x border-dashed border-amber-500/40 bg-amber-500/5 pointer-events-none flex items-center justify-center"
+                          title={`Collapsed idle gap: ${formatNs(gap.durationNs)}`}
+                        >
+                          {idx === 0 && (
+                            <span className="text-[8px] text-amber-300/80 bg-slate-900/90 px-1 rounded">
+                              ⋯{formatNs(gap.durationNs)}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+
                     {/* Gantt Bar */}
                     {inView && (
                       <div
@@ -650,7 +784,16 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                       />
                     )}
 
-                    {/* Duration Label */}
+                    {/* Historical P95 baseline tick */}
+                    {inView && baselineMarkerPercent !== null && (
+                      <div
+                        style={{ left: `${baselineMarkerPercent}%` }}
+                        className="absolute top-1 bottom-1 w-0 border-l-2 border-dashed border-cyan-300/90 pointer-events-none"
+                        title={`Baseline P95 (${baselineMatch?.endpoint || '/'}): ${formatNs(p95Ns!)}`}
+                      />
+                    )}
+
+                    {/* Duration Label + Baseline Ratio Badge */}
                     {inView && (
                       <span
                         style={
@@ -660,11 +803,23 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                               ? { right: `${100 - endPercent}%`, paddingRight: 8 }
                               : { right: `${100 - leftPercent}%`, paddingRight: 8 }
                         }
-                        className={`absolute text-[10px] font-mono whitespace-nowrap ${
+                        className={`absolute flex items-center gap-1.5 text-[10px] font-mono whitespace-nowrap ${
                           labelInside ? 'text-white font-medium' : 'text-slate-400'
                         }`}
                       >
-                        {formatNs(span.duration)}
+                        <span>{formatNs(span.duration)}</span>
+                        {p95Ratio !== undefined && p95Ratio >= 1.5 && (
+                          <span
+                            className={`px-1 rounded-sm text-[9px] font-semibold ${
+                              p95Ratio >= 3
+                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                            }`}
+                            title={`Span duration (${formatNs(span.duration)}) vs baseline P95 (${formatNs(p95Ns!)}) for ${baselineMatch?.endpoint || '/'}`}
+                          >
+                            {p95Ratio.toFixed(1)}× p95
+                          </span>
+                        )}
                       </span>
                     )}
                   </div>

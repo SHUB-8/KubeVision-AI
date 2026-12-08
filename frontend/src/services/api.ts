@@ -11,6 +11,7 @@ import {
   Baseline,
   TraceLogs,
   LogVolumeBucket,
+  Incident,
 } from '../types/api';
 
 const BASE_URL = '/api/v1';
@@ -208,5 +209,46 @@ export const api = {
     if (namespace) params.set('namespace', namespace);
     const res = await fetch(`${BASE_URL}/events?${params.toString()}`);
     return handleResponse<KubernetesEvent[]>(res).then((d) => d ?? []);
+  },
+
+  async getIncidents(params: {
+    namespace?: string;
+    status?: string;
+    severity?: string;
+    limit?: number;
+  } = {}): Promise<Incident[]> {
+    const query = new URLSearchParams();
+    if (params.namespace) query.set('namespace', params.namespace);
+    if (params.status) query.set('status', params.status);
+    if (params.severity) query.set('severity', params.severity);
+    if (params.limit) query.set('limit', params.limit.toString());
+    const qs = query.toString();
+    const res = await fetch(`${BASE_URL}/incidents${qs ? `?${qs}` : ''}`);
+    return handleResponse<Incident[]>(res).then((d) => d ?? []);
+  },
+
+  async scanIncidents(namespace?: string, window?: string): Promise<{ status: string; incidents: Incident[] }> {
+    const query = new URLSearchParams();
+    if (namespace) query.set('namespace', namespace);
+    if (window) query.set('window', window);
+    const qs = query.toString();
+    const res = await fetchMutation(`${BASE_URL}/incidents/scan${qs ? `?${qs}` : ''}`, {
+      method: 'POST',
+    });
+    return handleResponse<{ status: string; incidents: Incident[] }>(res);
+  },
+
+  async acknowledgeIncident(id: string): Promise<Incident> {
+    const res = await fetchMutation(`${BASE_URL}/incidents/${encodeURIComponent(id)}/acknowledge`, {
+      method: 'POST',
+    });
+    return handleResponse<Incident>(res);
+  },
+
+  async resolveIncident(id: string): Promise<Incident> {
+    const res = await fetchMutation(`${BASE_URL}/incidents/${encodeURIComponent(id)}/resolve`, {
+      method: 'POST',
+    });
+    return handleResponse<Incident>(res);
   },
 };

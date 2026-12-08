@@ -4,7 +4,7 @@ import { api } from '../../services/api';
 import { Baseline } from '../../types/api';
 import { X, RefreshCw, Database, TrendingUp } from 'lucide-react';
 import { LoadingSpinner } from '../common/LoadingSpinner';
-import { formatAge, formatMs, formatRate } from '../../lib/format';
+import { formatAge, formatErrorRate, formatMs, formatRate } from '../../lib/format';
 
 interface BaselinesModalProps {
   serviceName: string;
@@ -117,7 +117,7 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
         <div className="p-6 overflow-y-auto flex-1 space-y-4">
           <div className="flex items-center justify-between gap-4">
             <span className="text-xs text-slate-400">
-              Snapshots of request rate and P50/P95/P99 latency for the {timeWindow} window.
+              Snapshots of request rate, error rate, and P50/P95/P99 latency (service &amp; per-endpoint) for the {timeWindow} window.
             </span>
             <button
               onClick={handleRecalculate}
@@ -148,6 +148,7 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
               <table className="w-full text-left text-xs font-mono">
                 <thead className="bg-slate-800/60 text-slate-400 border-b border-slate-800 text-[11px] uppercase">
                   <tr>
+                    <th className="p-3">Endpoint</th>
                     <th className="p-3">Metric</th>
                     <th className="p-3 text-right">Snapshot Value</th>
                     <th className="p-3 text-right">Window</th>
@@ -157,9 +158,20 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
                 <tbody className="divide-y divide-slate-800/60 text-slate-200">
                   {baselines.map((b, idx) => (
                     <tr key={idx} className="hover:bg-slate-800/30 transition">
+                      <td className="p-3 text-slate-300 max-w-[200px] truncate" title={b.endpoint || '/'}>
+                        {b.endpoint === '/' ? (
+                          <span className="text-slate-400">/ (service)</span>
+                        ) : (
+                          b.endpoint
+                        )}
+                      </td>
                       <td className="p-3 font-semibold text-cyan-300">{b.metric}</td>
                       <td className="p-3 text-right text-emerald-400 font-bold">
-                        {b.metric.includes('latency') ? formatMs(b.value * 1000) : formatRate(b.value)}
+                        {b.metric.includes('latency')
+                          ? formatMs(b.value * 1000)
+                          : b.metric === 'error_rate'
+                            ? formatErrorRate(b.value)
+                            : formatRate(b.value)}
                       </td>
                       <td className="p-3 text-right text-slate-400">{b.window}</td>
                       <td

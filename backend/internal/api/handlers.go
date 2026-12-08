@@ -28,6 +28,7 @@ type Handlers struct {
 	tempoClient        *tempo.Client
 	topologySvc        *services.TopologyService
 	baseliner          *services.Baseliner
+	detector           *services.Detector
 }
 
 func NewHandlers(store *storage.Store, k8sClient *k8s.Client, promClient *prometheus.Client,
@@ -43,6 +44,7 @@ func NewHandlers(store *storage.Store, k8sClient *k8s.Client, promClient *promet
 		tempoClient:        tempoClient,
 		topologySvc:        services.NewTopologyService(k8sClient, promClient),
 		baseliner:          services.NewBaseliner(store, promClient),
+		detector:           services.NewDetector(store, k8sClient, promClient),
 	}
 }
 
@@ -73,6 +75,37 @@ func (h *Handlers) StartBaselineAutoRecalc(ctx context.Context, interval time.Du
 				return
 			case <-ticker.C:
 				recalc()
+			}
+		}
+	}()
+}
+
+// StartDetector runs the Go Hub statistical detector periodically across all
+// observed namespaces using the latest persisted threshold settings.
+func (h *Handlers) StartDetector(ctx context.Context, interval time.Duration) {
+	if h.detector == nil || h.store == nil {
+		return
+	}
+	scan := func() {
+		thresholds := h.currentThresholds()
+		for _, ns := range h.activeNamespaces(ctx) {
+			scanCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			if _, err := h.detector.ScanNamespace(scanCtx, ns, models.DefaultWindow, thresholds); err != nil {
+				slog.Warn("statistical detector scan failed", "namespace", ns, "error", err)
+			}
+			cancel()
+		}
+	}
+	go func() {
+		scan()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				scan()
 			}
 		}
 	}()

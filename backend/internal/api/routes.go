@@ -45,6 +45,7 @@ func SetupRoutes(ctx context.Context, store *storage.Store, k8sClient *k8s.Clien
 		recalcCtx = context.Background()
 	}
 	handlers.StartBaselineAutoRecalc(recalcCtx, 5*time.Minute)
+	handlers.StartDetector(recalcCtx, 30*time.Second)
 
 	api := router.Group("/api/v1")
 	api.Use(mutationAuth(config.APIToken))
@@ -65,6 +66,10 @@ func SetupRoutes(ctx context.Context, store *storage.Store, k8sClient *k8s.Clien
 		api.GET("/cluster", handlers.GetClusterInfo)
 		api.GET("/namespaces", handlers.GetNamespaces)
 		api.GET("/events", handlers.GetK8sEvents)
+		api.GET("/incidents", handlers.GetIncidents)
+		api.POST("/incidents/scan", handlers.ScanIncidents)
+		api.POST("/incidents/:id/acknowledge", handlers.AcknowledgeIncident)
+		api.POST("/incidents/:id/resolve", handlers.ResolveIncident)
 	}
 
 	return router

@@ -30,6 +30,7 @@ interface NodeDetailPanelProps {
   /** For an inherited service: the downstream service(s) that failed first. */
   causeName?: string;
   causeNames?: string[];
+  failingCallers?: string[];
   onSelectService?: (serviceId: string) => void;
   onFocusCause?: () => void;
 }
@@ -45,6 +46,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   errorRole,
   causeName,
   causeNames,
+  failingCallers,
   onSelectService,
   onFocusCause,
 }) => {
@@ -120,8 +122,13 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
     setActiveTab('traces');
   };
   const goWithErrorLogs = () => {
-    setLogSeed({ keyword: 'error' });
+    setLogSeed({ keyword: 'error|deadline|timeout|refused' });
     setSelectedService(serviceName);
+    setActiveTab('logs');
+  };
+  const goWithCallerLogs = (caller: string) => {
+    setLogSeed({ pod: caller, keyword: 'error|deadline|timeout|refused' });
+    setSelectedService(caller);
     setActiveTab('logs');
   };
   const goWithSlowTraces = () => {
@@ -292,11 +299,21 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                 <button
                   onClick={goWithErrorLogs}
                   className="flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 transition"
-                  title="Open Loki logs filtered to error lines"
+                  title="Open Loki logs filtered to error/timeout lines"
                 >
                   <Terminal className="w-3 h-3 shrink-0" />
                   <span>Error logs</span>
                 </button>
+                {failingCallers && failingCallers.length > 0 && (
+                  <button
+                    onClick={() => goWithCallerLogs(failingCallers[0])}
+                    className="flex-1 min-w-[125px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 transition"
+                    title={`Open ${failingCallers[0]} caller logs (client-side timeouts and connection errors are often logged by the caller)`}
+                  >
+                    <Terminal className="w-3 h-3 shrink-0" />
+                    <span className="truncate">Caller: {failingCallers[0]}</span>
+                  </button>
+                )}
               </>
             )}
             {isSlow && (

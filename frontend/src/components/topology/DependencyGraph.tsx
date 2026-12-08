@@ -287,6 +287,7 @@ export const DependencyGraph: React.FC = () => {
               label: node.label || node.id,
               type: node.type,
               directionRole,
+              layoutDirection: layoutDirectionRef.current,
               namespace: node.namespace || activeNamespace,
               language: node.language || svc?.language,
               rate,
@@ -325,10 +326,10 @@ export const DependencyGraph: React.FC = () => {
           // that merely carry someone else's error outward are drawn subordinate.
           const isCauseEdge = hasErrors && cascadeInfo.roles.get(edge.target) === 'origin';
           const strokeColor = isCauseEdge
-            ? '#f43f5e'
+            ? 'var(--color-rose-500)'
             : hasErrors
-              ? '#fb7185'
-              : '#06b6d4';
+              ? 'var(--color-rose-400)'
+              : 'var(--color-cyan-500)';
 
           const compactParts: string[] = [];
           if (edge.rate && edge.rate > 0) {
@@ -356,9 +357,6 @@ export const DependencyGraph: React.FC = () => {
             target: edge.target,
             sourceHandle: layoutDirectionRef.current === 'LR' ? 'source-right' : 'source-bottom',
             targetHandle: layoutDirectionRef.current === 'LR' ? 'target-left' : 'target-top',
-            // Edges with a measured request rate animate by default (traffic-as-data);
-            // the Traffic toggle switches the motion off.
-            animated: showTrafficAnim && (edge.rate || 0) > 0,
             style: {
               stroke: strokeColor,
               strokeWidth: isCauseEdge ? 2.5 : hasErrors ? 2 : 1.8,
@@ -366,15 +364,15 @@ export const DependencyGraph: React.FC = () => {
             // Idle edges show a compact rate/latency summary; hover/focus reveals full protocol/throughput details.
             label: compactLabel,
             labelStyle: {
-              fill: hasErrors ? '#f8a199' : '#38bdf8',
+              fill: hasErrors ? 'var(--color-rose-300)' : 'var(--color-cyan-400)',
               fontSize: 10,
-              fontFamily: '"IBM Plex Mono", "JetBrains Mono", monospace',
+              fontFamily: 'var(--font-mono)',
               fontWeight: 500,
             },
             labelBgStyle: {
-              fill: '#090d16',
+              fill: 'var(--color-slate-950)',
               fillOpacity: 0.92,
-              stroke: hasErrors ? '#f43f5e' : '#1e293b',
+              stroke: hasErrors ? 'var(--color-rose-500)' : 'var(--color-slate-800)',
               strokeWidth: 1,
             },
             labelBgPadding: [5, 2],
@@ -386,10 +384,12 @@ export const DependencyGraph: React.FC = () => {
               color: strokeColor,
             },
             // Kept off React Flow's schema — display-layer metadata for the
-            // hover/selection label logic in displayedEdges.
+            // hover/selection/animation logic in displayedEdges.
             _label: fullLabel || compactLabel,
             _compactLabel: compactLabel,
             _hasErrors: hasErrors,
+            _errorRate: edge.errorRate || 0,
+            _hasRate: (edge.rate || 0) > 0,
           } as any;
         });
 
@@ -423,7 +423,6 @@ export const DependencyGraph: React.FC = () => {
     setNodes,
     setEdges,
     getContainerSize,
-    showTrafficAnim,
     latencyWarningThreshold,
     showProtocolStats,
     showAnnotations,
@@ -446,14 +445,57 @@ export const DependencyGraph: React.FC = () => {
     setSelectedNodeId(node.id);
   };
 
-  const filteredNodes = useMemo(() => {
-    if (!filterQuery.trim()) return nodes;
-    const query = filterQuery.toLowerCase();
-    return nodes.map((node) => ({
-      ...node,
-      hidden: !node.id.toLowerCase().includes(query) && !((node.data as any)?.label || '').toLowerCase().includes(query),
-    }));
-  }, [nodes, filterQuery]);
+  const hadSearchRef = useRef(false);
+  const searchFocus = useMemo(() => {
+    const query = filterQuery.trim().toLowerCase();
+    if (!query) return null;
+    const matched = nodes.filter((node) => {
+      const label = ((node.data as any)?.label || '').toLowerCase();
+      return node.id.toLowerCase().includes(query) || label.includes(query);
+    });
+    // Prefer exact match, then prefix match, then shorter/alphabetical name.
+    const sorted = [...matched].sort((a, b) => {
+      const al = ((a.data as any)?.label || a.id).toLowerCase();
+      const bl = ((b.data as any)?.label || b.id).toLowerCase();
+      const aExact = al === query ? 0 : al.startsWith(query) ? 1 : 2;
+      const bExact = bl === query ? 0 : bl.startsWith(query) ? 1 : 2;
+      return aExact - bExact || al.length - bl.length || al.localeCompare(bl);
+    });
+    const matchedIds = new Set(matched.map((n) => n.id));
+    const focusIds = new Set(matchedIds);
+    edges.forEach((e: any) => {
+      if (matchedIds.has(e.source)) focusIds.add(e.target);
+      if (matchedIds.has(e.target)) focusIds.add(e.source);
+    });
+    return { matchedIds, focusIds, bestMatchId: sorted[0]?.id ?? null };
+  }, [nodes, edges, filterQuery]);
+
+  // Center the matched service and its 1-hop neighborhood while searching;
+  // restore the overview only after a non-empty search is cleared.
+  useEffect(() => {
+    const instance = flowInstanceRef.current;
+    if (!instance) return;
+    if (searchFocus) {
+      hadSearchRef.current = true;
+      if (searchFocus.focusIds.size === 0) return;
+      const timer = setTimeout(() => {
+        instance.fitView({
+          nodes: Array.from(searchFocus.focusIds).map((id) => ({ id })),
+          padding: 0.28,
+          maxZoom: 1.05,
+          duration: 250,
+        });
+      }, 150);
+      return () => clearTimeout(timer);
+    }
+    if (hadSearchRef.current) {
+      hadSearchRef.current = false;
+      const timer = setTimeout(() => {
+        instance.fitView({ padding: 0.15, maxZoom: 1, duration: 250 });
+      }, 50);
+      return () => clearTimeout(timer);
+    }
+  }, [searchFocus]);
 
   useEffect(() => {
     if (!isolatedFlowOrigin || selectedNodeId) return;
@@ -482,10 +524,8 @@ export const DependencyGraph: React.FC = () => {
     return { nodeIds, hopKeys };
   }, [isolatedFlowOrigin, activeFlow]);
 
-  // Focus mode: hovering (or selecting) a node dims everything that is not
-  // part of its immediate in/out edges; isolating an error flow highlights the
-  // full multi-hop path for that origin instead.
-  const activeId = hoveredId ?? (isolatedHighlight ? null : selectedNodeId);
+  // Focus precedence: hover > isolated error flow > search match neighborhood > selected node.
+  const activeId = hoveredId ?? (isolatedHighlight || searchFocus ? null : selectedNodeId);
   const neighborIds = useMemo(() => {
     if (!activeId) return null;
     const s = new Set<string>([activeId]);
@@ -498,19 +538,25 @@ export const DependencyGraph: React.FC = () => {
 
   const displayedNodes = useMemo(() => {
     if (neighborIds) {
-      return filteredNodes.map((n: any) => ({
+      return nodes.map((n: any) => ({
         ...n,
         style: { ...(n.style || {}), opacity: neighborIds.has(n.id) ? 1 : 0.3 },
       }));
     }
     if (isolatedHighlight) {
-      return filteredNodes.map((n: any) => ({
+      return nodes.map((n: any) => ({
         ...n,
         style: { ...(n.style || {}), opacity: isolatedHighlight.nodeIds.has(n.id) ? 1 : 0.22 },
       }));
     }
-    return filteredNodes;
-  }, [filteredNodes, neighborIds, isolatedHighlight]);
+    if (searchFocus) {
+      return nodes.map((n: any) => ({
+        ...n,
+        style: { ...(n.style || {}), opacity: searchFocus.focusIds.has(n.id) ? 1 : 0.2 },
+      }));
+    }
+    return nodes;
+  }, [nodes, neighborIds, isolatedHighlight, searchFocus]);
 
   const displayedEdges = useMemo(() => {
     const stripLabel = (e: any) => ({
@@ -519,27 +565,39 @@ export const DependencyGraph: React.FC = () => {
       labelStyle: undefined,
       labelBgStyle: undefined,
     });
-    if (activeId) {
-      return edges.map((e: any) => {
+    return edges.map((e: any) => {
+      const animated = showTrafficAnim && Boolean(e._hasRate);
+      if (activeId) {
         const keep = e.source === activeId || e.target === activeId;
         if (!keep) {
-          return { ...stripLabel(e), style: { ...(e.style || {}), opacity: 0.06 } };
+          return { ...stripLabel(e), animated, style: { ...(e.style || {}), opacity: 0.06 } };
         }
-        return { ...e, label: e._label ?? e.label };
-      });
-    }
-    if (isolatedHighlight) {
-      return edges.map((e: any) => {
+        return { ...e, animated, label: e._label ?? e.label };
+      }
+      if (isolatedHighlight) {
         const keep = isolatedHighlight.hopKeys.has(`${e.source}->${e.target}`);
         if (!keep) {
-          return { ...stripLabel(e), style: { ...(e.style || {}), opacity: 0.06 } };
+          return { ...stripLabel(e), animated, style: { ...(e.style || {}), opacity: 0.06 } };
         }
-        return { ...e, label: e._label ?? e.label };
-      });
-    }
-    // Idle: every edge shows its compact rate/latency summary.
-    return edges;
-  }, [edges, activeId, isolatedHighlight]);
+        return { ...e, animated, label: e._label ?? e.label };
+      }
+      if (searchFocus) {
+        const keep = searchFocus.matchedIds.has(e.source) || searchFocus.matchedIds.has(e.target);
+        if (!keep) {
+          return { ...stripLabel(e), animated, style: { ...(e.style || {}), opacity: 0.06 } };
+        }
+        return { ...e, animated, label: e._label ?? e.label };
+      }
+      // Idle: every edge shows its compact rate/latency summary.
+      return { ...e, animated };
+    });
+  }, [edges, activeId, isolatedHighlight, searchFocus, showTrafficAnim]);
+
+  const selectedNode = useMemo(
+    () => (selectedNodeId ? nodes.find((node) => node.id === selectedNodeId) ?? null : null),
+    [nodes, selectedNodeId]
+  );
+  const handleCloseDetail = useCallback(() => setSelectedNodeId(null), []);
 
   const orphanCount = useMemo(
     () => nodes.filter((n: any) => !edges.some((e: any) => e.source === n.id || e.target === n.id)).length,
@@ -569,134 +627,164 @@ export const DependencyGraph: React.FC = () => {
 
   return (
     <div className="relative w-full flex-1 min-h-0 bg-slate-950 overflow-hidden flex flex-col">
-      {/* Top Overlay Controls Bar */}
-      <div className="absolute top-3 left-4 z-20 flex items-center gap-3">
-        {/* Search filter */}
-        <div className="relative">
-          <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            id="topology-service-search"
-            name="topologySearch"
-            type="text"
-            placeholder="Search service..."
-            aria-label="Search service in topology"
-            value={filterQuery}
-            onChange={(e) => setFilterQuery(e.target.value)}
-            className="w-56 pl-8 pr-7 py-1.5 rounded-md bg-slate-900/90 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
-          />
-          {filterQuery && (
-            <button
-              type="button"
-              onClick={() => setFilterQuery('')}
-              aria-label="Clear topology search"
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          )}
-        </div>
-
-        {/* Legend — every visual encoding explained (Kiali practice) */}
-        <div className="hidden md:flex items-center gap-3 px-3 py-1.5 rounded-md bg-slate-900/80 border border-slate-700/70 text-[11px] font-mono">
-          <div className="flex items-center gap-1.5">
-            <span className="w-4 h-0 border-t-2 border-cyan-400" />
-            <span className="text-slate-300">Live traffic</span>
+      {/* Stacked Top-Left Overlays: constrain width away from the right-4 w-96
+          NodeDetailPanel when open so neither toolbar nor cascade strip slides under it. */}
+      <div
+        className={`absolute top-3 left-4 z-20 flex flex-col items-start gap-2 pointer-events-none ${
+          selectedNode
+            ? 'max-w-[calc(100%-2rem)] sm:max-w-[min(60rem,calc(100%-27rem))]'
+            : 'max-w-[min(60rem,calc(100%-2rem))]'
+        }`}
+      >
+        {/* Top Overlay Controls Bar */}
+        <div className="pointer-events-auto flex flex-wrap items-center gap-2.5 max-w-full">
+          {/* Focus search: highlights matched service + connected callers/callees/edges */}
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              id="topology-service-search"
+              name="topologySearch"
+              type="text"
+              placeholder="Focus service..."
+              aria-label="Focus service and its dependencies in topology"
+              title="Highlight matching service and its connected edges (Enter opens details)"
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && searchFocus?.bestMatchId) {
+                  setIsolatedFlowOrigin(null);
+                  setSelectedNodeId(searchFocus.bestMatchId);
+                } else if (e.key === 'Escape' && filterQuery) {
+                  e.stopPropagation();
+                  setFilterQuery('');
+                }
+              }}
+              className={`w-56 pl-8 ${filterQuery ? 'pr-14' : 'pr-3'} py-1.5 rounded-md bg-slate-900/90 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono`}
+            />
+            {searchFocus && (
+              <>
+                <span
+                  className={`absolute right-7 top-1/2 -translate-y-1/2 text-[10px] tabular-nums font-mono ${
+                    searchFocus.matchedIds.size === 0 ? 'text-rose-400' : 'text-cyan-300'
+                  }`}
+                  title={`${searchFocus.matchedIds.size} matching service${searchFocus.matchedIds.size === 1 ? '' : 's'}`}
+                >
+                  {searchFocus.matchedIds.size}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFilterQuery('')}
+                  aria-label="Clear topology search"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </>
+            )}
           </div>
-          <div className="flex items-center gap-1.5">
-            <span className="w-4 h-0 border-t-2 border-rose-500" />
-            <span className="text-slate-300">Errors</span>
+
+          {/* Legend — every visual encoding explained (Kiali practice) */}
+          <div className="hidden md:flex items-center gap-3 px-3 py-1.5 rounded-md bg-slate-900/80 border border-slate-700/70 text-[11px] font-mono">
+            <div className="flex items-center gap-1.5">
+              <span className="w-4 h-0 border-t-2 border-cyan-400" />
+              <span className="text-slate-300">Live traffic</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-4 h-0 border-t-2 border-rose-500" />
+              <span className="text-slate-300">Errors</span>
+            </div>
           </div>
-        </div>
 
-        {/* Traffic animation: edges with measured rate animate; toggle switches motion off */}
-        <button
-          onClick={() => setShowTrafficAnim((v) => !v)}
-          className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-mono transition ${
-            showTrafficAnim
-              ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
-              : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700/80 text-slate-300 hover:text-cyan-400'
-          }`}
-          title="Animate edges that carry a measured request rate"
-        >
-          <Zap className="w-3.5 h-3.5" />
-          <span>{showTrafficAnim ? 'Traffic: On' : 'Traffic: Off'}</span>
-        </button>
-      </div>
-
-      {/* Cascade strip: summarizes active error flows and lets the user isolate
-          and focus any distinct failing origin when multiple chains overlap. */}
-      {cascade && cascade.failing.size > 0 && activeFlow && (
-        <div className="absolute top-16 left-4 z-20 flex max-w-[min(60rem,calc(100%-2rem))] flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-md border border-rose-500/30 bg-slate-950/95 px-3 py-1.5 text-[11px] font-mono text-rose-200">
-          <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-          <span
-            className="truncate"
-            title={`Error flow: ${activeFlow.path.join(' → ')} (downstream cause last)`}
+          {/* Traffic animation: edges with measured rate animate; toggle switches motion off */}
+          <button
+            onClick={() => setShowTrafficAnim((v) => !v)}
+            className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-mono transition ${
+              showTrafficAnim
+                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700/80 text-slate-300 hover:text-cyan-400'
+            }`}
+            title="Animate edges that carry a measured request rate"
           >
-            {activeFlow.path.join(' → ')}
-          </span>
-          <span className="text-rose-300/60 shrink-0">
-            {cascade.failing.size} failing
-          </span>
-          {cascade.flows.length > 1 ? (
-            <div className="flex flex-wrap items-center gap-1 ml-auto">
+            <Zap className="w-3.5 h-3.5" />
+            <span>{showTrafficAnim ? 'Traffic: On' : 'Traffic: Off'}</span>
+          </button>
+        </div>
+
+        {/* Cascade strip: summarizes active error flows and lets the user isolate
+            and focus any distinct failing origin when multiple chains overlap. */}
+        {cascade && cascade.failing.size > 0 && activeFlow && (
+          <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-md border border-rose-500/30 bg-slate-950/95 px-3 py-1.5 text-[11px] font-mono text-rose-200">
+            <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span
+              className="truncate"
+              title={`Error flow: ${activeFlow.path.join(' → ')} (downstream cause last)`}
+            >
+              {activeFlow.path.join(' → ')}
+            </span>
+            <span className="text-rose-300/60 shrink-0">
+              {cascade.failing.size} failing
+            </span>
+            {cascade.flows.length > 1 ? (
+              <div className="flex flex-wrap items-center gap-1 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsolatedFlowOrigin(null);
+                    setSelectedNodeId(null);
+                  }}
+                  className={`rounded-sm border px-2 py-0.5 text-[10px] transition-colors ${
+                    isolatedFlowOrigin === null
+                      ? 'border-rose-400/60 bg-rose-500/20 text-rose-100 font-semibold'
+                      : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+                  }`}
+                  title="Show all error flows"
+                >
+                  All ({cascade.flows.length})
+                </button>
+                {cascade.flows.map((flow, idx) => {
+                  const isActive = isolatedFlowOrigin === flow.origin;
+                  return (
+                    <button
+                      key={flow.origin}
+                      type="button"
+                      onClick={() => {
+                        if (isActive) {
+                          setIsolatedFlowOrigin(null);
+                          setSelectedNodeId(null);
+                        } else {
+                          setIsolatedFlowOrigin(flow.origin);
+                          setSelectedNodeId(flow.origin);
+                        }
+                      }}
+                      aria-pressed={isActive}
+                      className={`rounded-sm border px-2 py-0.5 text-[10px] transition-colors ${
+                        isActive
+                          ? 'border-rose-400 bg-rose-500/25 text-white font-semibold'
+                          : 'border-rose-500/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                      }`}
+                      title={`Isolate and inspect ${flow.path.join(' → ')} (${formatErrorRate(flow.severity)})`}
+                    >
+                      {idx + 1}. {flow.origin} · {formatErrorRate(flow.severity)}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
               <button
                 type="button"
                 onClick={() => {
-                  setIsolatedFlowOrigin(null);
-                  setSelectedNodeId(null);
+                  setIsolatedFlowOrigin(activeFlow.origin);
+                  setSelectedNodeId(activeFlow.origin);
                 }}
-                className={`rounded-sm border px-2 py-0.5 text-[10px] transition-colors ${
-                  isolatedFlowOrigin === null
-                    ? 'border-rose-400/60 bg-rose-500/20 text-rose-100 font-semibold'
-                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
-                }`}
-                title="Show all error flows"
+                className="ml-auto shrink-0 rounded-sm border border-rose-500/30 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 transition-colors"
+                title={`Open and isolate ${activeFlow.origin}`}
               >
-                All ({cascade.flows.length})
+                Focus cause
               </button>
-              {cascade.flows.map((flow, idx) => {
-                const isActive = isolatedFlowOrigin === flow.origin;
-                return (
-                  <button
-                    key={flow.origin}
-                    type="button"
-                    onClick={() => {
-                      if (isActive) {
-                        setIsolatedFlowOrigin(null);
-                        setSelectedNodeId(null);
-                      } else {
-                        setIsolatedFlowOrigin(flow.origin);
-                        setSelectedNodeId(flow.origin);
-                      }
-                    }}
-                    aria-pressed={isActive}
-                    className={`rounded-sm border px-2 py-0.5 text-[10px] transition-colors ${
-                      isActive
-                        ? 'border-rose-400 bg-rose-500/25 text-white font-semibold'
-                        : 'border-rose-500/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
-                    }`}
-                    title={`Isolate and inspect ${flow.path.join(' → ')} (${formatErrorRate(flow.severity)})`}
-                  >
-                    {idx + 1}. {flow.origin} · {formatErrorRate(flow.severity)}
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setIsolatedFlowOrigin(activeFlow.origin);
-                setSelectedNodeId(activeFlow.origin);
-              }}
-              className="ml-auto shrink-0 rounded-sm border border-rose-500/30 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 transition-colors"
-              title={`Open and isolate ${activeFlow.origin}`}
-            >
-              Focus cause
-            </button>
-          )}
-        </div>
-      )}
+            )}
+          </div>
+        )}
+      </div>
 
       {/* React Flow Viewport */}
       <div ref={containerRef} className="flex-1 w-full h-full relative">
@@ -729,9 +817,9 @@ export const DependencyGraph: React.FC = () => {
             fitViewOptions={{ padding: 0.15, maxZoom: 1 }}
             minZoom={0.35}
             maxZoom={1.8}
-            className="bg-[#090d16]"
+            className="bg-slate-950"
           >
-            <Background color="#1e293b" gap={24} size={1} />
+            <Background color="var(--color-slate-800)" gap={24} size={1} />
             {orphanCount > 0 && (
               <Panel position="bottom-center" className="!text-[10px] font-mono text-slate-400">
                 isolated · no eBPF peer telemetry
@@ -755,42 +843,46 @@ export const DependencyGraph: React.FC = () => {
               pannable
               className="!bg-slate-900/90 !border !border-slate-800 !rounded-md overflow-hidden"
               nodeColor={(node: any) => {
-                if ((node.data?.errorRate || 0) > errorWarningThreshold) return '#f43f5e';
-                if (showAnnotations && (node.data?.latencyP95 || 0) > latencyWarningThreshold) return '#f59e0b';
-                return '#06b6d4';
+                if ((node.data?.errorRate || 0) > errorWarningThreshold) return 'var(--color-rose-500)';
+                if (showAnnotations && (node.data?.latencyP95 || 0) > latencyWarningThreshold) return 'var(--color-amber-500)';
+                return 'var(--color-cyan-500)';
               }}
-              maskColor="rgba(9, 13, 22, 0.75)"
+              maskColor="color-mix(in oklch, var(--color-slate-950) 75%, transparent)"
             />
           </ReactFlow>
         )}
       </div>
 
       {/* Side Detail Panel */}
-      {(() => {
-        const selected = nodes.find((node) => node.id === selectedNodeId);
-        if (!selected) return null;
-        return (
-          <NodeDetailPanel
-            serviceName={selected.data?.label || selected.id}
-            nodeType={selected.data?.type}
-            nodeNamespace={selected.data?.namespace}
-            directionRole={selected.data?.directionRole}
-            onClose={() => setSelectedNodeId(null)}
-            language={selected.data?.language}
-            stats={{
-              errorRate: selected.data?.errorRate,
-              latencyP95: selected.data?.latencyP95,
-              rate: selected.data?.rate,
-              bytesRate: selected.data?.bytesRate,
-            }}
-            errorRole={selected.data?.errorRole}
-            causeName={selected.data?.errorCause}
-            causeNames={selected.data?.errorCauses}
-            onSelectService={(id) => setSelectedNodeId(id)}
-            onFocusCause={selected.data?.onFocusCause}
-          />
-        );
-      })()}
+      {selectedNode && (
+        <NodeDetailPanel
+          serviceName={selectedNode.data?.label || selectedNode.id}
+          nodeType={selectedNode.data?.type}
+          nodeNamespace={selectedNode.data?.namespace}
+          directionRole={selectedNode.data?.directionRole}
+          onClose={handleCloseDetail}
+          language={selectedNode.data?.language}
+          stats={{
+            errorRate: selectedNode.data?.errorRate,
+            latencyP95: selectedNode.data?.latencyP95,
+            rate: selectedNode.data?.rate,
+            bytesRate: selectedNode.data?.bytesRate,
+          }}
+          errorRole={selectedNode.data?.errorRole}
+          causeName={selectedNode.data?.errorCause}
+          causeNames={selectedNode.data?.errorCauses}
+          failingCallers={Array.from(
+            new Set(
+              edges
+                .filter((e: any) => e.target === selectedNode.id && (e._errorRate || 0) > 0)
+                .sort((a: any, b: any) => (b._errorRate || 0) - (a._errorRate || 0))
+                .map((e: any) => e.source)
+            )
+          )}
+          onSelectService={(id) => setSelectedNodeId(id)}
+          onFocusCause={selectedNode.data?.onFocusCause}
+        />
+      )}
     </div>
   );
 };

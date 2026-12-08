@@ -81,7 +81,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
     const pad = 5_000_000_000; // 5s either side, in nanoseconds
     setSelectedService(culpritService);
     setLogSeed({
-      keyword: 'error',
+      keyword: 'error|deadline|timeout|refused',
       fromNs: Math.max(0, anchor.startTime - pad),
       toNs: anchor.startTime + (anchor.duration || 0) + pad,
       label: 'around failure',

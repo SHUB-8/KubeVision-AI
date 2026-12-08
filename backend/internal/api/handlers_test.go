@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/kubevision/backend/internal/storage"
 	"github.com/kubevision/backend/models"
 )
 
@@ -98,5 +100,73 @@ func TestTTLResponseCacheBoundedAndExpires(t *testing.T) {
 	}
 	if len(cache.entries) > maxResponseCacheEntries {
 		t.Fatalf("cache size = %d, want <= %d", len(cache.entries), maxResponseCacheEntries)
+	}
+}
+
+func TestIncidentsEndpointsLifecycle(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	// Build a standalone router backed by our temp store for deterministic lifecycle testing.
+	h := NewHandlers(store, nil, nil, nil, nil, "boutique", []string{"boutique"}, true)
+	r := gin.New()
+	r.GET("/api/v1/incidents", h.GetIncidents)
+	r.POST("/api/v1/incidents/:id/acknowledge", h.AcknowledgeIncident)
+	r.POST("/api/v1/incidents/:id/resolve", h.ResolveIncident)
+
+	// Empty store must return [] (not null)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/incidents?namespace=boutique", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "[]" {
+		t.Fatalf("empty GetIncidents = (%d, %q), want (200, [])", rec.Code, rec.Body.String())
+	}
+
+	// Seed an incident and acknowledge + resolve it via HTTP handlers
+	seed := models.Incident{
+		ID:          "boutique:adservice:error_rate",
+		Namespace:   "boutique",
+		Service:     "adservice",
+		Rule:        "error_rate",
+		Category:    "red",
+		Detector:    "statistical",
+		Severity:    "warning",
+		Status:      "active",
+		Title:       "adservice error rate 3.0%",
+		Occurrences: 1,
+		FirstSeenAt: time.Now().UTC().Format(time.RFC3339),
+		LastSeenAt:  time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := store.SetWithTTL("incident:stat:boutique:adservice:error_rate", seed, storage.DefaultRetentionTTL); err != nil {
+		t.Fatal(err)
+	}
+
+	recAck := httptest.NewRecorder()
+	r.ServeHTTP(recAck, httptest.NewRequest(http.MethodPost, "/api/v1/incidents/boutique:adservice:error_rate/acknowledge", nil))
+	if recAck.Code != http.StatusOK {
+		t.Fatalf("acknowledge status = %d, body=%s", recAck.Code, recAck.Body.String())
+	}
+	var acked models.Incident
+	if err := json.Unmarshal(recAck.Body.Bytes(), &acked); err != nil || acked.Status != "acknowledged" {
+		t.Fatalf("expected acknowledged incident, got %+v err=%v", acked, err)
+	}
+
+	recRes := httptest.NewRecorder()
+	r.ServeHTTP(recRes, httptest.NewRequest(http.MethodPost, "/api/v1/incidents/boutique:adservice:error_rate/resolve", nil))
+	if recRes.Code != http.StatusOK {
+		t.Fatalf("resolve status = %d, body=%s", recRes.Code, recRes.Body.String())
+	}
+	var resolved models.Incident
+	if err := json.Unmarshal(recRes.Body.Bytes(), &resolved); err != nil || resolved.Status != "resolved" {
+		t.Fatalf("expected resolved incident, got %+v err=%v", resolved, err)
+	}
+
+	recMissing := httptest.NewRecorder()
+	r.ServeHTTP(recMissing, httptest.NewRequest(http.MethodPost, "/api/v1/incidents/boutique:missing:error_rate/acknowledge", nil))
+	if recMissing.Code != http.StatusNotFound {
+		t.Fatalf("missing incident status = %d, want 404", recMissing.Code)
 	}
 }

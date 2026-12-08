@@ -177,6 +177,8 @@ export interface PodInfo {
   restarts: number;
   age: string;
   workloadName?: string;
+  waitingReason?: string;
+  terminatedReason?: string;
   cpuUsageCores?: number;
   cpuLimitCores?: number;
   memoryUsageBytes?: number;
@@ -247,4 +249,39 @@ export interface Baseline {
   value: number;
   window: string;
   updatedAt: string;
+}
+
+export interface IncidentEvidence {
+  pod?: string;
+  callerService?: string;
+  metric?: string;
+  source?: string;
+  eventReason?: string;
+  logKeyword?: string;
+  traceStatus?: 'error' | 'ok' | 'unset';
+  minDurationMs?: number;
+  promql?: string;
+  baselineValue?: number;
+}
+
+export interface Incident {
+  id: string;
+  namespace: string;
+  service: string;
+  rule: string;
+  category: 'red' | 'pod' | 'resource' | 'storage' | string;
+  detector: string;
+  severity: 'warning' | 'critical';
+  status: 'active' | 'acknowledged' | 'resolved';
+  title: string;
+  summary: string;
+  value?: number;
+  threshold?: number;
+  unit?: string;
+  occurrences: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  acknowledgedAt?: string;
+  resolvedAt?: string;
+  evidence?: IncidentEvidence;
 }

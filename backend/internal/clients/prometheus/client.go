@@ -206,6 +206,44 @@ func (c *Client) GetServiceRPCLatency(ctx context.Context, namespace, window, qu
 	return c.Query(ctx, query)
 }
 
+// GetNamespaceHTTPEndpointRates returns HTTP server request rates per (service, route, method).
+func (c *Client) GetNamespaceHTTPEndpointRates(ctx context.Context, namespace, window string) (json.RawMessage, error) {
+	query := fmt.Sprintf(`sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name, http_route, http_request_method) or sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, http_route, http_request_method)`, namespace, window, namespace, window)
+	return c.Query(ctx, query)
+}
+
+// GetNamespaceHTTPEndpointErrors returns 5xx error fractions per (service, route, method).
+func (c *Client) GetNamespaceHTTPEndpointErrors(ctx context.Context, namespace, window string) (json.RawMessage, error) {
+	total := fmt.Sprintf(`(sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name, http_route, http_request_method) or sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, http_route, http_request_method))`, namespace, window, namespace, window)
+	errs := fmt.Sprintf(`(sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q,http_response_status_code=~"5.."}[%s])) by (k8s_owner_name, http_route, http_request_method) or sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q,http_response_status_code=~"5.."}[%s])) by (service_name, http_route, http_request_method))`, namespace, window, namespace, window)
+	return c.Query(ctx, fmt.Sprintf(`(%s) / (%s)`, errs, total))
+}
+
+// GetNamespaceHTTPEndpointLatency returns an HTTP latency quantile per (service, route, method).
+func (c *Client) GetNamespaceHTTPEndpointLatency(ctx context.Context, namespace, window, quantile string) (json.RawMessage, error) {
+	query := fmt.Sprintf(`histogram_quantile(%s, sum(rate(http_server_request_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, k8s_owner_name, http_route, http_request_method)) or histogram_quantile(%s, sum(rate(http_server_request_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name, http_route, http_request_method))`, quantile, namespace, window, quantile, namespace, window)
+	return c.Query(ctx, query)
+}
+
+// GetNamespaceRPCEndpointRates returns gRPC server call rates per (service, rpc_method).
+func (c *Client) GetNamespaceRPCEndpointRates(ctx context.Context, namespace, window string) (json.RawMessage, error) {
+	query := fmt.Sprintf(`sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name, rpc_method) or sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, rpc_method)`, namespace, window, namespace, window)
+	return c.Query(ctx, query)
+}
+
+// GetNamespaceRPCEndpointErrors returns non-OK gRPC error fractions per (service, rpc_method).
+func (c *Client) GetNamespaceRPCEndpointErrors(ctx context.Context, namespace, window string) (json.RawMessage, error) {
+	total := fmt.Sprintf(`(sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name, rpc_method) or sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, rpc_method))`, namespace, window, namespace, window)
+	errs := fmt.Sprintf(`(sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])) by (k8s_owner_name, rpc_method) or sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])) by (service_name, rpc_method))`, namespace, window, namespace, window)
+	return c.Query(ctx, fmt.Sprintf(`(%s) / (%s)`, errs, total))
+}
+
+// GetNamespaceRPCEndpointLatency returns a gRPC latency quantile per (service, rpc_method).
+func (c *Client) GetNamespaceRPCEndpointLatency(ctx context.Context, namespace, window, quantile string) (json.RawMessage, error) {
+	query := fmt.Sprintf(`histogram_quantile(%s, sum(rate(rpc_server_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, k8s_owner_name, rpc_method)) or histogram_quantile(%s, sum(rate(rpc_server_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name, rpc_method))`, quantile, namespace, window, quantile, namespace, window)
+	return c.Query(ctx, query)
+}
+
 // normalizeServiceLookupKey strips punctuation differences (-/_) so protobuf
 // gRPC service names like "PaymentService" or "RecommendationService" match
 // Kubernetes service names ("paymentservice" or "payment-service").

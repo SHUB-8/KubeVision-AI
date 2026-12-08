@@ -101,6 +101,96 @@ func TestBaselinerNamespacesAreIsolated(t *testing.T) {
 	}
 }
 
+func TestBaselinerRecordsEndpointAndErrorRateBaselines(t *testing.T) {
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		var results []map[string]any
+		switch {
+		case containsSubstr(q, "http_route") && containsSubstr(q, `5..`):
+			results = []map[string]any{{
+				"metric": map[string]string{
+					"k8s_owner_name":      "frontend",
+					"http_route":          "/product/*",
+					"http_request_method": "GET",
+				},
+				"value": []any{1700000000, "0.02"},
+			}}
+		case containsSubstr(q, "http_route") && containsSubstr(q, "histogram_quantile"):
+			results = []map[string]any{{
+				"metric": map[string]string{
+					"k8s_owner_name":      "frontend",
+					"http_route":          "/product/*",
+					"http_request_method": "GET",
+				},
+				"value": []any{1700000000, "0.045"},
+			}}
+		case containsSubstr(q, "http_route"):
+			results = []map[string]any{{
+				"metric": map[string]string{
+					"k8s_owner_name":      "frontend",
+					"http_route":          "/product/*",
+					"http_request_method": "GET",
+				},
+				"value": []any{1700000000, "3.2"},
+			}}
+		case containsSubstr(q, "rpc_method") && containsSubstr(q, "histogram_quantile"):
+			results = []map[string]any{{
+				"metric": map[string]string{
+					"k8s_owner_name": "adservice",
+					"rpc_method":     "hipstershop.AdService/GetAds",
+				},
+				"value": []any{1700000000, "0.012"},
+			}}
+		default:
+			results = []map[string]any{{
+				"metric": map[string]string{
+					"k8s_owner_name": "frontend",
+				},
+				"value": []any{1700000000, "3.2"},
+			}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data":   map[string]any{"resultType": "vector", "result": results},
+		})
+	}))
+	defer promSrv.Close()
+
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	b := NewBaseliner(store, prometheus.NewClient(promSrv.URL))
+	if err := b.CalculateBaselines(context.Background(), "boutique", "5m"); err != nil {
+		t.Fatalf("CalculateBaselines: %v", err)
+	}
+
+	gotFrontend, err := b.GetBaselines("boutique", "frontend", "5m")
+	if err != nil {
+		t.Fatalf("GetBaselines frontend: %v", err)
+	}
+	foundSvcErr := false
+	foundEpLat := false
+	foundEpErr := false
+	for _, bl := range gotFrontend {
+		if bl.Endpoint == "/" && bl.Metric == "error_rate" {
+			foundSvcErr = true
+		}
+		if bl.Endpoint == "GET /product/*" && bl.Metric == "latency_p95" && bl.Value == 0.045 {
+			foundEpLat = true
+		}
+		if bl.Endpoint == "GET /product/*" && bl.Metric == "error_rate" && bl.Value == 0.02 {
+			foundEpErr = true
+		}
+	}
+	if !foundSvcErr || !foundEpLat || !foundEpErr {
+		t.Fatalf("missing expected baselines: svcErr=%v epLat=%v epErr=%v (got=%+v)", foundSvcErr, foundEpLat, foundEpErr, gotFrontend)
+	}
+}
+
 func containsSubstr(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexSubstr(s, sub) >= 0)
 }
