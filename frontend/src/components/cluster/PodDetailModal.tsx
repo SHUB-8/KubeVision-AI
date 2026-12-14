@@ -1,6 +1,7 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import { PodInfo } from '../../types/api';
 import { useApp } from '../../context/useApp';
+import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { X, Cpu, Terminal } from 'lucide-react';
 import { StatusBadge } from '../common/StatusBadge';
 import { formatAge, formatCores, formatBytes } from '../../lib/format';
@@ -11,37 +12,30 @@ interface PodDetailModalProps {
 }
 
 export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) => {
-  const { config, setActiveTab, setSelectedService, setLogSeed } = useApp();
+  const { config, openLogs } = useApp();
   const cpuWarn = config?.thresholds.cpuWarning ?? 0.7;
   const cpuCrit = config?.thresholds.cpuCritical ?? 0.9;
   const memWarn = config?.thresholds.memoryWarning ?? 0.7;
   const memCrit = config?.thresholds.memoryCritical ?? 0.9;
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  const dialogRef = useDialogFocus(onClose);
 
   const handleOpenLogs = () => {
-    setSelectedService(null);
-    setLogSeed({ pod: pod.name });
-    setActiveTab('logs');
+    openLogs({ service: null, pod: pod.name });
     onClose();
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80"
+      className="kv-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="pod-modal-title"
     >
       <div
-        className="bg-slate-900 border border-slate-700/80 rounded-md w-full max-w-lg overflow-hidden flex flex-col"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="kv-modal bg-slate-900 border border-slate-700/80 rounded-md w-full max-w-lg overflow-hidden flex flex-col focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -62,7 +56,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
           <button
             onClick={onClose}
             aria-label="Close pod modal"
-            className="p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 transition-colors"
+            className="btn-press p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800"
           >
             <X className="w-5 h-5" />
           </button>
@@ -117,7 +111,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
               {pod.cpuLimitCores && pod.cpuUsageCores ? (
                 <div className="w-full bg-slate-700/50 h-1.5 rounded-full overflow-hidden">
                   <div
-                    className={`h-full rounded-full transition-all ${
+                    className={`h-full rounded-full transition-[width,background-color] duration-200 ease-[var(--ease-out)] ${
                       pod.cpuUsageCores / pod.cpuLimitCores > cpuCrit
                         ? 'bg-rose-400'
                         : pod.cpuUsageCores / pod.cpuLimitCores > cpuWarn
@@ -141,7 +135,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
               {pod.memoryLimitBytes && pod.memoryUsageBytes ? (
                 <div className="w-full bg-slate-700/50 h-1.5 rounded-full overflow-hidden">
                   <div
-                    className={`h-full rounded-full transition-all ${
+                    className={`h-full rounded-full transition-[width,background-color] duration-200 ease-[var(--ease-out)] ${
                       pod.memoryUsageBytes / pod.memoryLimitBytes > memCrit
                         ? 'bg-rose-400'
                         : pod.memoryUsageBytes / pod.memoryLimitBytes > memWarn
@@ -160,7 +154,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
         <div className="p-4 bg-slate-800/40 border-t border-slate-800 flex justify-between items-center">
           <button
             onClick={handleOpenLogs}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold transition-colors"
+            className="btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold"
           >
             <Terminal className="w-3.5 h-3.5" />
             <span>Stream Pod Logs</span>
@@ -168,7 +162,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
 
           <button
             onClick={onClose}
-            className="px-4 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 transition-colors"
+            className="btn-press px-4 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300"
           >
             Close
           </button>

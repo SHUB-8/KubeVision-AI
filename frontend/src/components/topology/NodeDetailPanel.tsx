@@ -54,11 +54,9 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
     activeNamespace,
     timeWindow,
     config,
-    setActiveTab,
-    setSelectedService,
-    setSelectedTraceId,
-    setLogSeed,
-    setTraceSeed,
+    openLogs,
+    openTraces,
+    openServiceView,
   } = useApp();
   const [endpoints, setEndpoints] = useState<Endpoint[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -100,12 +98,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
     };
   }, [serviceName, targetNamespace, timeWindow, skipEndpoints]);
 
-  const goToTraces = () => {
-    setSelectedTraceId(null);
-    setTraceSeed(null);
-    setSelectedService(serviceName);
-    setActiveTab('traces');
-  };
+  const goToTraces = () => openTraces({ service: serviceName });
 
   // Degraded-state actions: jump straight to the evidence instead of making
   // the user re-type filters. Thresholds match the row coloring used across
@@ -115,44 +108,25 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   const hasErrors = (stats?.errorRate ?? 0) > 0;
   const isSlow = (stats?.latencyP95 ?? 0) > latencyWarningThreshold;
   const isDegraded = hasErrors || isSlow;
-  const goToFailingTraces = () => {
-    setSelectedTraceId(null);
-    setTraceSeed({ status: 'error' });
-    setSelectedService(serviceName);
-    setActiveTab('traces');
-  };
-  const goWithErrorLogs = () => {
-    setLogSeed({ keyword: 'error|deadline|timeout|refused' });
-    setSelectedService(serviceName);
-    setActiveTab('logs');
-  };
-  const goWithCallerLogs = (caller: string) => {
-    setLogSeed({ pod: caller, keyword: 'error|deadline|timeout|refused' });
-    setSelectedService(caller);
-    setActiveTab('logs');
-  };
+  const goToFailingTraces = () => openTraces({ service: serviceName, status: 'error' });
+  const goWithErrorLogs = () =>
+    openLogs({ service: serviceName, keyword: 'error|deadline|timeout|refused' });
+  const goWithCallerLogs = (caller: string) =>
+    openLogs({ service: caller, pod: caller, keyword: 'error|deadline|timeout|refused' });
   const goWithSlowTraces = () => {
     const p95Ms = (stats?.latencyP95 ?? 0) * 1000;
     const threshold = p95Ms > 100 ? Math.round(p95Ms * 0.5) : 100;
-    setSelectedTraceId(null);
-    setTraceSeed({ minDurationMs: threshold });
-    setSelectedService(serviceName);
-    setActiveTab('traces');
+    openTraces({ service: serviceName, minDurationMs: threshold });
   };
 
-  const goToLogs = () => {
-    setLogSeed(null);
-    setSelectedService(serviceName);
-    setActiveTab('logs');
-  };
-
-  const goToServices = () => {
-    setSelectedService(serviceName);
-    setActiveTab('services');
-  };
+  const goToLogs = () => openLogs({ service: serviceName });
+  const goToServices = () => openServiceView(serviceName);
 
   return (
-    <div className="absolute top-4 right-4 bottom-4 w-96 max-w-[calc(100vw-2rem)] bg-slate-900/95 border border-slate-700/80 rounded-md flex flex-col z-30 overflow-hidden">
+    <aside
+      aria-label={`Service details for ${serviceName}`}
+      className="kv-drawer-right absolute top-4 right-4 bottom-4 w-96 max-w-[calc(100vw-2rem)] bg-slate-900/95 border border-slate-700/80 rounded-md flex flex-col z-30 overflow-hidden"
+    >
       {/* Header */}
       <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-800/40">
         <div className="flex items-center gap-2.5 overflow-hidden">
@@ -179,7 +153,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
         <button
           onClick={onClose}
           aria-label="Close service panel"
-          className="p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 transition"
+          className="btn-press p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800"
         >
           <X className="w-4 h-4" />
         </button>
@@ -190,21 +164,21 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
         <div className="grid grid-cols-3 gap-1 p-2 bg-slate-950/40 border-b border-slate-800/80 text-[11px] font-medium">
           <button
             onClick={goToServices}
-            className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50 transition"
+            className="btn-press flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50"
           >
             <Activity className="w-3 h-3 text-cyan-400" />
             <span>Metrics</span>
           </button>
           <button
             onClick={goToTraces}
-            className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50 transition"
+            className="btn-press flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50"
           >
             <GitBranch className="w-3 h-3 text-cyan-400" />
             <span>Traces</span>
           </button>
           <button
             onClick={goToLogs}
-            className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50 transition"
+            className="btn-press flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50"
           >
             <Terminal className="w-3 h-3 text-cyan-400" />
             <span>Logs</span>
@@ -213,7 +187,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
       )}
 
       {/* Live Telemetry Summary */}
-      <div className="grid grid-cols-3 gap-2 px-3 py-2 bg-slate-950/40 border-b border-slate-800 text-[10px] font-mono">
+      <div className="grid grid-cols-3 gap-2 px-3 py-2 bg-slate-950/40 border-b border-slate-800 text-[10px] font-mono tabular-nums">
         <div>
           <span className="text-slate-400 uppercase block tracking-wider text-[9px]">
             {directionRole === 'egress'
@@ -278,7 +252,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
               <>
                 <button
                   onClick={goToFailingTraces}
-                  className="flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 transition"
+                  className="btn-press flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200"
                   title="Open Tempo traces filtered to failing spans (server-side)"
                 >
                   <GitBranch className="w-3 h-3 shrink-0" />
@@ -289,7 +263,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                     <button
                       key={target}
                       onClick={() => (onSelectService ? onSelectService(target) : onFocusCause?.())}
-                      className="flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-slate-700 border border-slate-700 text-slate-200 transition"
+                      className="btn-press flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-slate-700 border border-slate-700 text-slate-200"
                       title={`Inspect ${target}, the failing downstream dependency`}
                     >
                       <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0" />
@@ -298,7 +272,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                   ))}
                 <button
                   onClick={goWithErrorLogs}
-                  className="flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 transition"
+                  className="btn-press flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200"
                   title="Open Loki logs filtered to error/timeout lines"
                 >
                   <Terminal className="w-3 h-3 shrink-0" />
@@ -307,7 +281,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                 {failingCallers && failingCallers.length > 0 && (
                   <button
                     onClick={() => goWithCallerLogs(failingCallers[0])}
-                    className="flex-1 min-w-[125px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 transition"
+                    className="btn-press flex-1 min-w-[125px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200"
                     title={`Open ${failingCallers[0]} caller logs (client-side timeouts and connection errors are often logged by the caller)`}
                   >
                     <Terminal className="w-3 h-3 shrink-0" />
@@ -319,7 +293,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
             {isSlow && (
               <button
                 onClick={goWithSlowTraces}
-                className="flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 transition"
+                className="btn-press flex-1 min-w-[105px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200"
                 title="Open Tempo traces filtered to slow requests (≥ 100 ms)"
               >
                 <Clock className="w-3 h-3 shrink-0" />
@@ -421,6 +395,6 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
           </div>
         )}
       </div>
-    </div>
+    </aside>
   );
 };

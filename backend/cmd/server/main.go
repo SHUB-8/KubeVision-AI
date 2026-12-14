@@ -137,18 +137,19 @@ func main() {
 	lokiClient := loki.NewClient(lokiURL)
 	tempoClient := tempo.NewClient(tempoURL)
 
+	var k8sInventory k8s.Inventory
 	k8sClient, err := k8s.NewClient(clusterName)
 	if err != nil {
 		log.Printf("Warning: K8s client failed: %v", err)
 		log.Println("Running in limited mode - K8s endpoints will be unavailable")
 	} else {
+		k8sInventory = k8sClient
 		background.Add(1)
 		go func() {
 			defer background.Done()
 			persistWarning := func(event *corev1.Event) {
 				record := k8s.EventRecord(event)
-				key := fmt.Sprintf("event:k8s:%s:%s", record.Namespace, record.UID)
-				if err := store.SetWithTTL(key, record, storage.DefaultRetentionTTL); err != nil {
+				if err := store.UpsertK8sEvent(record); err != nil {
 					log.Printf("WARN failed to persist Kubernetes Warning Event %s/%s: %v", record.Namespace, record.Name, err)
 				}
 			}
@@ -164,7 +165,7 @@ func main() {
 		}()
 	}
 
-	router := api.SetupRoutes(runCtx, store, k8sClient, promClient, lokiClient, tempoClient, api.RouteConfig{
+	router := api.SetupRoutes(runCtx, store, k8sInventory, promClient, lokiClient, tempoClient, api.RouteConfig{
 		DefaultNamespace:   defaultNamespace,
 		ObservedNamespaces: observedNamespaces,
 		DynamicNamespaces:  dynamicNamespaces,

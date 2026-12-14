@@ -63,30 +63,22 @@ func TestMergeEndpointRPCErrorRatiosAndSeries(t *testing.T) {
 	]`)
 
 	// currencyservice must NOT inherit PaymentService/Charge errors.
-	curRaw, err := mergeEndpointRPCErrorRatios(json.RawMessage(`[]`), json.RawMessage(`[]`), cliTot, cliErr, "currencyservice", known)
-	if err != nil {
-		t.Fatalf("mergeEndpointRPCErrorRatios currencyservice error: %v", err)
-	}
-	for _, entry := range ParseMetricEntries(curRaw) {
-		if entry.Metric["rpc_method"] == "hipstershop.PaymentService/Charge" {
-			t.Fatalf("currencyservice leaked PaymentService/Charge: %v", entry)
-		}
+	curRatios := mergeEndpointRPCErrorRatios(json.RawMessage(`[]`), json.RawMessage(`[]`), cliTot, cliErr, "currencyservice", known)
+	if _, leaked := curRatios["hipstershop.PaymentService/Charge"]; leaked {
+		t.Fatalf("currencyservice leaked PaymentService/Charge: %v", curRatios)
 	}
 
 	// paymentservice MUST recover the 0.05/0.15 client error ratio even when server pod has restarted cleanly.
-	payRaw, err := mergeEndpointRPCErrorRatios(srvTot, srvErr, cliTot, cliErr, "paymentservice", known)
-	if err != nil {
-		t.Fatalf("mergeEndpointRPCErrorRatios paymentservice error: %v", err)
+	payRatios := mergeEndpointRPCErrorRatios(srvTot, srvErr, cliTot, cliErr, "paymentservice", known)
+	if len(payRatios) != 1 {
+		t.Fatalf("expected 1 paymentservice error entry, got %d: %v", len(payRatios), payRatios)
 	}
-	entries := ParseMetricEntries(payRaw)
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 paymentservice error entry, got %d", len(entries))
-	}
-	if entries[0].Metric["rpc_method"] != "hipstershop.PaymentService/Charge" {
-		t.Fatalf("unexpected method: %v", entries[0].Metric)
+	gotRatio, ok := payRatios["hipstershop.PaymentService/Charge"]
+	if !ok {
+		t.Fatalf("missing PaymentService/Charge ratio: %v", payRatios)
 	}
 	wantRatio := 0.05 / 0.15
-	if math.Abs(entries[0].FloatValue()-wantRatio) > 1e-6 {
-		t.Fatalf("paymentservice error ratio = %f, want %f", entries[0].FloatValue(), wantRatio)
+	if math.Abs(gotRatio-wantRatio) > 1e-6 {
+		t.Fatalf("paymentservice error ratio = %f, want %f", gotRatio, wantRatio)
 	}
 }

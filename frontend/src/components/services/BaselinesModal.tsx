@@ -1,10 +1,12 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useApp } from '../../context/useApp';
+import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { api } from '../../services/api';
 import { Baseline } from '../../types/api';
 import { X, RefreshCw, Database, TrendingUp } from 'lucide-react';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { formatAge, formatErrorRate, formatMs, formatRate } from '../../lib/format';
+import { isMinBucketQuantileFloor } from '../../lib/trace';
 
 interface BaselinesModalProps {
   serviceName: string;
@@ -22,6 +24,22 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const currentKey = `${activeNamespace}:${serviceName}:${timeWindow}`;
   const loading = loadedKey !== currentKey;
+  const dialogRef = useDialogFocus(onClose);
+
+  const quantilePeers = useMemo(() => {
+    const map = new Map<string, { p50?: number; p95?: number }>();
+    for (const item of baselines) {
+      const ep = item.endpoint || '/';
+      let pair = map.get(ep);
+      if (!pair) {
+        pair = {};
+        map.set(ep, pair);
+      }
+      if (item.metric === 'latency_p50') pair.p50 = item.value;
+      else if (item.metric === 'latency_p95') pair.p95 = item.value;
+    }
+    return map;
+  }, [baselines]);
 
   const fetchBaselines = useCallback(async () => {
     setError(null);
@@ -55,14 +73,6 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
     };
   }, [activeNamespace, serviceName, timeWindow]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
-
   const handleRecalculate = async () => {
     setRecalculating(true);
     try {
@@ -78,14 +88,16 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80"
+      className="kv-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="baselines-modal-title"
     >
       <div
-        className="bg-slate-900 border border-slate-700/80 rounded-md w-full max-w-2xl overflow-hidden flex flex-col max-h-[85vh]"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="kv-modal bg-slate-900 border border-slate-700/80 rounded-md w-full max-w-2xl overflow-hidden flex flex-col max-h-[85vh] focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
@@ -107,7 +119,7 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
           <button
             onClick={onClose}
             aria-label="Close baselines modal"
-            className="p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 transition-colors"
+            className="btn-press p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800"
           >
             <X className="w-5 h-5" />
           </button>
@@ -122,15 +134,15 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
             <button
               onClick={handleRecalculate}
               disabled={recalculating}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 text-xs font-semibold transition-colors shrink-0"
+              className="btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 text-xs font-semibold shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${recalculating ? 'animate-spin' : ''}`} />
-              <span>{recalculating ? 'Calculating...' : 'Recalculate Now'}</span>
+              <span>{recalculating ? 'Calculating…' : 'Recalculate Now'}</span>
             </button>
           </div>
 
           {loading ? (
-            <LoadingSpinner message="Querying BadgerDB baselines..." />
+            <LoadingSpinner message="Loading stored baselines…" />
           ) : error ? (
             <div className="p-4 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs">
               {error}
@@ -145,7 +157,7 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
             </div>
           ) : (
             <div className="border border-slate-800 rounded-md overflow-hidden">
-              <table className="w-full text-left text-xs font-mono">
+              <table className="w-full text-left text-xs font-mono tabular-nums">
                 <thead className="bg-slate-800/60 text-slate-400 border-b border-slate-800 text-[11px] uppercase">
                   <tr>
                     <th className="p-3">Endpoint</th>
@@ -156,32 +168,48 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60 text-slate-200">
-                  {baselines.map((b, idx) => (
-                    <tr key={idx} className="hover:bg-slate-800/30 transition">
-                      <td className="p-3 text-slate-300 max-w-[200px] truncate" title={b.endpoint || '/'}>
-                        {b.endpoint === '/' ? (
-                          <span className="text-slate-400">/ (service)</span>
-                        ) : (
-                          b.endpoint
-                        )}
-                      </td>
-                      <td className="p-3 font-semibold text-cyan-300">{b.metric}</td>
-                      <td className="p-3 text-right text-emerald-400 font-bold">
-                        {b.metric.includes('latency')
-                          ? formatMs(b.value * 1000)
-                          : b.metric === 'error_rate'
-                            ? formatErrorRate(b.value)
-                            : formatRate(b.value)}
-                      </td>
-                      <td className="p-3 text-right text-slate-400">{b.window}</td>
-                      <td
-                        className="p-3 text-right text-slate-400 text-[10px]"
-                        title={b.updatedAt ? new Date(b.updatedAt).toLocaleString() : undefined}
-                      >
-                        {b.updatedAt ? `${formatAge(b.updatedAt)} ago` : 'Recent'}
-                      </td>
-                    </tr>
-                  ))}
+                  {baselines.map((b, idx) => {
+                    const peers = quantilePeers.get(b.endpoint || '/');
+                    const isBucketFloor =
+                      (b.metric === 'latency_p95' || b.metric === 'latency_p50' || b.metric === 'latency_p99') &&
+                      isMinBucketQuantileFloor(peers?.p95, peers?.p50);
+                    return (
+                      <tr key={idx} className="hover:bg-slate-800/30 transition">
+                        <td className="p-3 text-slate-300 max-w-[200px] truncate" title={b.endpoint || '/'}>
+                          {b.endpoint === '/' ? (
+                            <span className="text-slate-400">/ (service)</span>
+                          ) : (
+                            b.endpoint
+                          )}
+                        </td>
+                        <td className="p-3 font-semibold text-cyan-300">{b.metric}</td>
+                        <td
+                          className="p-3 text-right text-emerald-400 font-bold"
+                          title={
+                            isBucketFloor
+                              ? 'Interpolated inside Prometheus’s 5 ms lowest histogram bucket (true percentile is ≤ 5 ms)'
+                              : undefined
+                          }
+                        >
+                          {b.metric.includes('latency')
+                            ? formatMs(b.value * 1000)
+                            : b.metric === 'error_rate'
+                              ? formatErrorRate(b.value)
+                              : formatRate(b.value)}
+                          {isBucketFloor && (
+                            <span className="ml-1.5 text-[10px] font-normal text-slate-400">≤5ms bucket</span>
+                          )}
+                        </td>
+                        <td className="p-3 text-right text-slate-400">{b.window}</td>
+                        <td
+                          className="p-3 text-right text-slate-400 text-[10px]"
+                          title={b.updatedAt ? new Date(b.updatedAt).toLocaleString() : undefined}
+                        >
+                          {b.updatedAt ? `${formatAge(b.updatedAt)} ago` : 'Recent'}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -192,7 +220,7 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
         <div className="p-3 bg-slate-800/40 border-t border-slate-800 flex justify-end">
           <button
             onClick={onClose}
-            className="px-4 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 transition-colors"
+            className="btn-press px-4 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300"
           >
             Close
           </button>

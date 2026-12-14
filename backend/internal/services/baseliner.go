@@ -2,11 +2,10 @@ package services
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
-	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kubevision/backend/internal/clients/prometheus"
@@ -16,18 +15,14 @@ import (
 
 type Baseliner struct {
 	store      *storage.Store
-	promClient *prometheus.Client
+	promClient prometheus.MetricsReader
 }
 
-func NewBaseliner(store *storage.Store, promClient *prometheus.Client) *Baseliner {
-	return &Baseliner{store: store, promClient: promClient}
-}
-
-func baselineKey(namespace, service, endpoint, metric, window string) string {
-	if endpoint == "" || endpoint == "/" {
-		return fmt.Sprintf("baseline:%s:%s:%s:%s", namespace, service, metric, window)
+func NewBaseliner(store *storage.Store, promClient prometheus.MetricsReader) *Baseliner {
+	if isNilValue(promClient) {
+		promClient = nil
 	}
-	return fmt.Sprintf("baseline:%s:%s:ep:%s:%s:%s", namespace, service, endpoint, metric, window)
+	return &Baseliner{store: store, promClient: promClient}
 }
 
 func formatHTTPEndpointName(metric map[string]string) string {
@@ -53,6 +48,19 @@ func formatRPCEndpointName(metric map[string]string) string {
 	return method
 }
 
+func quantileMetricName(q string) string {
+	switch q {
+	case "0.5":
+		return "latency_p50"
+	case "0.95":
+		return "latency_p95"
+	case "0.99":
+		return "latency_p99"
+	default:
+		return "latency_" + q
+	}
+}
+
 func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window string) error {
 	if window == "" {
 		window = models.DefaultWindow
@@ -61,9 +69,27 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 		ctx = context.Background()
 	}
 
-	rateData, err := b.promClient.GetServiceRates(ctx, namespace, window)
-	if err != nil {
-		return fmt.Errorf("failed to get rates: %w", err)
+	var (
+		redSnap prometheus.WorkloadREDSnapshot
+		redErr  error
+		epTel   prometheus.NamespaceEndpointTelemetry
+		wg      sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		redSnap, redErr = b.promClient.FetchWorkloadRED(ctx, namespace, window, prometheus.WorkloadREDOptions{
+			Quantiles: []string{"0.5", "0.95", "0.99"},
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		epTel, _ = b.promClient.FetchNamespaceEndpointMetrics(ctx, namespace, window)
+	}()
+	wg.Wait()
+
+	if redErr != nil {
+		return fmt.Errorf("failed to get rates: %w", redErr)
 	}
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
@@ -75,7 +101,7 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 		if endpoint == "" {
 			endpoint = "/"
 		}
-		bl := models.Baseline{
+		return b.store.SaveBaseline(models.Baseline{
 			Namespace: namespace,
 			Service:   service,
 			Endpoint:  endpoint,
@@ -83,215 +109,98 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 			Value:     v,
 			Window:    window,
 			UpdatedAt: nowStr,
-		}
-		return b.store.SetWithTTL(baselineKey(namespace, service, endpoint, metric, window), bl, storage.DefaultRetentionTTL)
+		})
 	}
 
-	quantiles := []struct {
-		name, value string
-	}{
-		{"p50", "0.5"},
-		{"p95", "0.95"},
-		{"p99", "0.99"},
-	}
-
-	// Fetch service-level error rates + 3 latency quantiles + per-endpoint rates/errors/latencies in parallel.
-	results := prometheus.FetchParallel(
-		func() (json.RawMessage, error) { return b.promClient.GetServiceErrors(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return b.promClient.GetServiceRPCErrors(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return b.promClient.GetClientErrorsByServer(ctx, namespace, window, nil) },
-		func() (json.RawMessage, error) { return b.promClient.GetNamespaceHTTPEndpointRates(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return b.promClient.GetNamespaceHTTPEndpointErrors(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return b.promClient.GetNamespaceRPCEndpointRates(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return b.promClient.GetNamespaceRPCEndpointErrors(ctx, namespace, window) },
-		// 7..15: 3 quantiles x (HTTP svc, RPC svc, Client svc)
-		func() (json.RawMessage, error) { return b.promClient.GetServiceLatency(ctx, namespace, window, "0.5") },
-		func() (json.RawMessage, error) { return b.promClient.GetServiceRPCLatency(ctx, namespace, window, "0.5") },
-		func() (json.RawMessage, error) { return b.promClient.GetClientLatencyByServer(ctx, namespace, window, "0.5") },
-		func() (json.RawMessage, error) { return b.promClient.GetServiceLatency(ctx, namespace, window, "0.95") },
-		func() (json.RawMessage, error) { return b.promClient.GetServiceRPCLatency(ctx, namespace, window, "0.95") },
-		func() (json.RawMessage, error) { return b.promClient.GetClientLatencyByServer(ctx, namespace, window, "0.95") },
-		func() (json.RawMessage, error) { return b.promClient.GetServiceLatency(ctx, namespace, window, "0.99") },
-		func() (json.RawMessage, error) { return b.promClient.GetServiceRPCLatency(ctx, namespace, window, "0.99") },
-		func() (json.RawMessage, error) { return b.promClient.GetClientLatencyByServer(ctx, namespace, window, "0.99") },
-		// 16..21: 3 quantiles x (HTTP ep, RPC ep)
-		func() (json.RawMessage, error) {
-			return b.promClient.GetNamespaceHTTPEndpointLatency(ctx, namespace, window, "0.5")
-		},
-		func() (json.RawMessage, error) {
-			return b.promClient.GetNamespaceRPCEndpointLatency(ctx, namespace, window, "0.5")
-		},
-		func() (json.RawMessage, error) {
-			return b.promClient.GetNamespaceHTTPEndpointLatency(ctx, namespace, window, "0.95")
-		},
-		func() (json.RawMessage, error) {
-			return b.promClient.GetNamespaceRPCEndpointLatency(ctx, namespace, window, "0.95")
-		},
-		func() (json.RawMessage, error) {
-			return b.promClient.GetNamespaceHTTPEndpointLatency(ctx, namespace, window, "0.99")
-		},
-		func() (json.RawMessage, error) {
-			return b.promClient.GetNamespaceRPCEndpointLatency(ctx, namespace, window, "0.99")
-		},
-	)
-
-	// 1. Service-level rate & error_rate norms ("/")
-	serviceRates := make(map[string]float64)
-	for _, r := range prometheus.ParseMetricEntries(rateData) {
-		svc := prometheus.MetricServiceName(r.Metric)
-		if svc == "" {
-			continue
-		}
-		if v, ok := finiteMetric(r.FloatValue()); ok {
-			serviceRates[svc] = v
-			if err := save(svc, "/", "rate", v); err != nil {
+	// 1. Workload-level norms ("/") via shared WorkloadRED aggregator
+	workloads := AggregateWorkloadRED(redSnap)
+	for svc, w := range workloads {
+		if w.Rate > 0 || w.RateSource != "" {
+			if err := save(svc, "/", "rate", w.Rate); err != nil {
 				return fmt.Errorf("failed to store baseline: %w", err)
 			}
 		}
-	}
-
-	serviceErrRates := make(map[string]float64)
-	for svc := range serviceRates {
-		serviceErrRates[svc] = 0
-	}
-	for _, r := range prometheus.ParseMetricEntries(results[0]) {
-		if svc := prometheus.MetricServiceName(r.Metric); svc != "" {
-			if v, ok := finiteMetric(r.FloatValue()); ok {
-				serviceErrRates[svc] = v
-			}
-		}
-	}
-	for _, r := range prometheus.ParseMetricEntries(results[1]) {
-		if svc := prometheus.MetricServiceName(r.Metric); svc != "" {
-			if v, ok := finiteMetric(r.FloatValue()); ok {
-				serviceErrRates[svc] += v
-			}
-		}
-	}
-	for _, r := range prometheus.ParseMetricEntries(results[2]) {
-		if svc := r.Metric["server_address"]; svc != "" && serviceErrRates[svc] == 0 {
-			if v, ok := finiteMetric(r.FloatValue()); ok && v > 0 {
-				serviceErrRates[svc] = v
-			}
-		}
-	}
-	for svc, v := range serviceErrRates {
-		if err := save(svc, "/", "error_rate", v); err != nil {
+		if err := save(svc, "/", "error_rate", w.ErrorRate); err != nil {
 			return fmt.Errorf("failed to store error baseline: %w", err)
 		}
-	}
-
-	// 2. Service-level latency quantiles ("/")
-	for i, q := range quantiles {
-		base := 7 + i*3
-		svcLatencies := make(map[string]float64)
-		for _, r := range prometheus.ParseMetricEntries(results[base]) {
-			if svc := prometheus.MetricServiceName(r.Metric); svc != "" {
-				if v, ok := finiteMetric(r.FloatValue()); ok && v > 0 {
-					svcLatencies[svc] = v
+		for q, lat := range w.Latencies {
+			if lat.Value > 0 {
+				if err := save(svc, "/", quantileMetricName(q), lat.Value); err != nil {
+					return fmt.Errorf("failed to store baseline: %w", err)
 				}
-			}
-		}
-		for _, r := range prometheus.ParseMetricEntries(results[base+1]) {
-			if svc := prometheus.MetricServiceName(r.Metric); svc != "" && svcLatencies[svc] == 0 {
-				if v, ok := finiteMetric(r.FloatValue()); ok && v > 0 {
-					svcLatencies[svc] = v
-				}
-			}
-		}
-		for _, r := range prometheus.ParseMetricEntries(results[base+2]) {
-			if serverAddr := r.Metric["server_address"]; serverAddr != "" && svcLatencies[serverAddr] == 0 {
-				if v, ok := finiteMetric(r.FloatValue()); ok && v > 0 {
-					svcLatencies[serverAddr] = v
-				}
-			}
-		}
-		for svc, value := range svcLatencies {
-			if err := save(svc, "/", fmt.Sprintf("latency_%s", q.name), value); err != nil {
-				return fmt.Errorf("failed to store baseline: %w", err)
 			}
 		}
 	}
 
-	// 3. Per-endpoint rates & error rates (HTTP + gRPC)
+	// 2. Per-endpoint rates, error rates, and latency quantiles (HTTP + gRPC)
 	type epKey struct{ svc, ep string }
 	epErrRates := make(map[epKey]float64)
 
-	for _, r := range prometheus.ParseMetricEntries(results[3]) {
-		svc := prometheus.MetricServiceName(r.Metric)
-		ep := formatHTTPEndpointName(r.Metric)
-		if svc == "" || ep == "" || isHealthEndpoint(ep) {
-			continue
+	saveEndpointRates := func(entries []prometheus.VectorResult, format func(map[string]string) string) error {
+		for _, r := range entries {
+			svc := prometheus.MetricServiceName(r.Metric)
+			ep := format(r.Metric)
+			if svc == "" || ep == "" || isHealthEndpoint(ep) {
+				continue
+			}
+			epErrRates[epKey{svc, ep}] = 0
+			if err := save(svc, ep, "rate", r.FloatValue()); err != nil {
+				return err
+			}
 		}
-		epErrRates[epKey{svc, ep}] = 0
-		if err := save(svc, ep, "rate", r.FloatValue()); err != nil {
-			return fmt.Errorf("failed to store endpoint rate baseline: %w", err)
+		return nil
+	}
+	collectEndpointErrors := func(entries []prometheus.VectorResult, format func(map[string]string) string) {
+		for _, r := range entries {
+			svc := prometheus.MetricServiceName(r.Metric)
+			ep := format(r.Metric)
+			if svc == "" || ep == "" || isHealthEndpoint(ep) {
+				continue
+			}
+			if v, ok := finiteMetric(r.FloatValue()); ok {
+				epErrRates[epKey{svc, ep}] = v
+			}
 		}
 	}
-	for _, r := range prometheus.ParseMetricEntries(results[4]) {
-		svc := prometheus.MetricServiceName(r.Metric)
-		ep := formatHTTPEndpointName(r.Metric)
-		if svc == "" || ep == "" || isHealthEndpoint(ep) {
-			continue
-		}
-		if v, ok := finiteMetric(r.FloatValue()); ok {
-			epErrRates[epKey{svc, ep}] = v
-		}
+
+	if err := saveEndpointRates(epTel.HTTPRates, formatHTTPEndpointName); err != nil {
+		return fmt.Errorf("failed to store endpoint rate baseline: %w", err)
 	}
-	for _, r := range prometheus.ParseMetricEntries(results[5]) {
-		svc := prometheus.MetricServiceName(r.Metric)
-		ep := formatRPCEndpointName(r.Metric)
-		if svc == "" || ep == "" || isHealthEndpoint(ep) {
-			continue
-		}
-		epErrRates[epKey{svc, ep}] = 0
-		if err := save(svc, ep, "rate", r.FloatValue()); err != nil {
-			return fmt.Errorf("failed to store RPC endpoint rate baseline: %w", err)
-		}
+	collectEndpointErrors(epTel.HTTPErrors, formatHTTPEndpointName)
+
+	if err := saveEndpointRates(epTel.RPCRates, formatRPCEndpointName); err != nil {
+		return fmt.Errorf("failed to store RPC endpoint rate baseline: %w", err)
 	}
-	for _, r := range prometheus.ParseMetricEntries(results[6]) {
-		svc := prometheus.MetricServiceName(r.Metric)
-		ep := formatRPCEndpointName(r.Metric)
-		if svc == "" || ep == "" || isHealthEndpoint(ep) {
-			continue
-		}
-		if v, ok := finiteMetric(r.FloatValue()); ok {
-			epErrRates[epKey{svc, ep}] = v
-		}
-	}
+	collectEndpointErrors(epTel.RPCErrors, formatRPCEndpointName)
+
 	for k, v := range epErrRates {
 		if err := save(k.svc, k.ep, "error_rate", v); err != nil {
 			return fmt.Errorf("failed to store endpoint error baseline: %w", err)
 		}
 	}
 
-	// 4. Per-endpoint latency quantiles (HTTP + gRPC)
-	for i, q := range quantiles {
-		base := 16 + i*2
-		metricName := fmt.Sprintf("latency_%s", q.name)
-		for _, r := range prometheus.ParseMetricEntries(results[base]) {
+	saveEndpointLatencies := func(entries []prometheus.VectorResult, format func(map[string]string) string, metricName string) error {
+		for _, r := range entries {
 			svc := prometheus.MetricServiceName(r.Metric)
-			ep := formatHTTPEndpointName(r.Metric)
+			ep := format(r.Metric)
 			if svc == "" || ep == "" || isHealthEndpoint(ep) {
 				continue
 			}
 			if v := r.FloatValue(); v > 0 {
 				if err := save(svc, ep, metricName, v); err != nil {
-					return fmt.Errorf("failed to store HTTP endpoint latency baseline: %w", err)
+					return err
 				}
 			}
 		}
-		for _, r := range prometheus.ParseMetricEntries(results[base+1]) {
-			svc := prometheus.MetricServiceName(r.Metric)
-			ep := formatRPCEndpointName(r.Metric)
-			if svc == "" || ep == "" || isHealthEndpoint(ep) {
-				continue
-			}
-			if v := r.FloatValue(); v > 0 {
-				if err := save(svc, ep, metricName, v); err != nil {
-					return fmt.Errorf("failed to store RPC endpoint latency baseline: %w", err)
-				}
-			}
+		return nil
+	}
+	for _, qs := range epTel.Quantiles {
+		metricName := quantileMetricName(qs.Quantile)
+		if err := saveEndpointLatencies(qs.HTTP, formatHTTPEndpointName, metricName); err != nil {
+			return fmt.Errorf("failed to store HTTP endpoint latency baseline: %w", err)
+		}
+		if err := saveEndpointLatencies(qs.RPC, formatRPCEndpointName, metricName); err != nil {
+			return fmt.Errorf("failed to store RPC endpoint latency baseline: %w", err)
 		}
 	}
 
@@ -304,46 +213,9 @@ func isHealthEndpoint(ep string) bool {
 }
 
 func (b *Baseliner) GetBaselines(namespace, service, window string) ([]models.Baseline, error) {
-	prefix := fmt.Sprintf("baseline:%s:%s:", namespace, service)
-	if namespace == "" {
-		prefix = "baseline:"
-	}
-	data, err := b.store.List(prefix)
-	if err != nil {
-		return nil, err
-	}
-	baselines := []models.Baseline{}
-	for _, raw := range data {
-		var bl models.Baseline
-		if err := json.Unmarshal(raw, &bl); err != nil {
-			continue
-		}
-		if bl.Service != service {
-			continue
-		}
-		if window != "" && bl.Window != window {
-			continue
-		}
-		baselines = append(baselines, bl)
-	}
-	sort.SliceStable(baselines, func(i, j int) bool {
-		if baselines[i].Endpoint != baselines[j].Endpoint {
-			if baselines[i].Endpoint == "/" {
-				return true
-			}
-			if baselines[j].Endpoint == "/" {
-				return false
-			}
-			return baselines[i].Endpoint < baselines[j].Endpoint
-		}
-		return baselines[i].Metric < baselines[j].Metric
-	})
-	return baselines, nil
+	return b.store.ListBaselines(namespace, service, window)
 }
 
-// finiteMetric guards baseline values: Prometheus can report NaN or +Inf for
-// empty histograms and division blowups, and neither survives a JSON round
-// trip through the UI. Anything non-finite is treated as no data.
 func finiteMetric(v float64) (float64, bool) {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0, false

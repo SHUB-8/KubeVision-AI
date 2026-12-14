@@ -1,7 +1,16 @@
 import React, { useState, useEffect, useCallback, useMemo, ReactNode } from 'react';
 import { HealthResponse, UISettings } from '../types/api';
 import { api } from '../services/api';
-import { AppContext, AppContextType, TabType, ToastMessage } from './useApp';
+import {
+  AppContext,
+  AppContextType,
+  LogSeed,
+  OpenLogsOptions,
+  OpenTracesOptions,
+  TabType,
+  ToastMessage,
+  TraceSeed,
+} from './useApp';
 
 const TAB_IDS: TabType[] = [
   'topology', 'services', 'traces', 'logs', 'events', 'cluster', 'incidents', 'settings',
@@ -23,8 +32,6 @@ function parseHash(): { tab: TabType | null; traceId: string | null } {
 
 export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [activeTab, setActiveTab] = useState<TabType>(() => parseHash().tab ?? 'topology');
-  // Empty until the saved config arrives; API calls with an empty namespace
-  // fall back to the backend's OBSERVED_NAMESPACE default.
   const [activeNamespace, setActiveNamespace] = useState<string>('');
   const [timeWindow, setTimeWindow] = useState<string>('5m');
   const [refreshInterval, setRefreshInterval] = useState<number>(15);
@@ -35,19 +42,47 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [selectedService, setSelectedService] = useState<string | null>(null);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(() => parseHash().traceId);
-  const [logSeed, setLogSeed] = useState<{
-    keyword?: string;
-    pod?: string;
-    fromNs?: number;
-    toNs?: number;
-    label?: string;
-  } | null>(null);
-  const [traceSeed, setTraceSeed] = useState<{ minDurationMs?: number; status?: 'error' } | null>(null);
+  const [logSeed, setLogSeed] = useState<LogSeed | null>(null);
+  const [traceSeed, setTraceSeed] = useState<TraceSeed | null>(null);
   const [navResetCount, setNavResetCount] = useState<number>(0);
   const [configReady, setConfigReady] = useState(false);
 
   const triggerNavReset = useCallback(() => {
     setNavResetCount((c) => c + 1);
+  }, []);
+
+  const navigateTab = useCallback((tab: TabType) => {
+    setSelectedService(null);
+    setSelectedTraceId(null);
+    setLogSeed(null);
+    setTraceSeed(null);
+    setNavResetCount((c) => c + 1);
+    setActiveTab(tab);
+  }, []);
+
+  const openLogs = useCallback(({ service, pod, keyword, fromNs, toNs, label }: OpenLogsOptions) => {
+    setSelectedService(service ?? null);
+    const hasSeed =
+      pod !== undefined ||
+      keyword !== undefined ||
+      fromNs !== undefined ||
+      toNs !== undefined ||
+      label !== undefined;
+    setLogSeed(hasSeed ? { pod, keyword, fromNs, toNs, label } : null);
+    setActiveTab('logs');
+  }, []);
+
+  const openTraces = useCallback(({ service, status, minDurationMs }: OpenTracesOptions) => {
+    setSelectedTraceId(null);
+    setSelectedService(service ?? null);
+    const hasSeed = status !== undefined || minDurationMs !== undefined;
+    setTraceSeed(hasSeed ? { status, minDurationMs } : null);
+    setActiveTab('traces');
+  }, []);
+
+  const openServiceView = useCallback((service: string) => {
+    setSelectedService(service);
+    setActiveTab('services');
   }, []);
 
   const addToast = useCallback((type: ToastMessage['type'], message: string) => {
@@ -76,8 +111,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, []);
 
-  // Initial load — runs once on mount. The saved namespace/timeWindow/refreshInterval
-  // are applied here only so later ticks never snap user selections back.
   useEffect(() => {
     let active = true;
     api.getHealth()
@@ -91,15 +124,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       .then((cfg) => {
         if (!active) return;
         setConfig(cfg);
-        if (cfg.namespace) {
-          setActiveNamespace(cfg.namespace);
-        }
-        if (cfg.timeWindow) {
-          setTimeWindow(cfg.timeWindow);
-        }
-        if (cfg.refreshInterval) {
-          setRefreshInterval(cfg.refreshInterval);
-        }
+        if (cfg.namespace) setActiveNamespace(cfg.namespace);
+        if (cfg.timeWindow) setTimeWindow(cfg.timeWindow);
+        if (cfg.refreshInterval) setRefreshInterval(cfg.refreshInterval);
       })
       .catch((err: any) => {
         console.warn('Failed to fetch config:', err.message);
@@ -112,7 +139,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, []);
 
-  // Periodic health check & auto-refresh trigger
   useEffect(() => {
     if (refreshInterval <= 0) return;
     const interval = setInterval(() => {
@@ -122,8 +148,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => clearInterval(interval);
   }, [refreshInterval, triggerRefresh, fetchHealth]);
 
-  // Deep links: keep the URL in step with the visible view (and the open
-  // trace), so any screen can be shared or refreshed in place.
   useEffect(() => {
     const hash =
       selectedTraceId && activeTab === 'traces'
@@ -141,9 +165,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSelectedTraceId(traceId);
     };
     window.addEventListener('popstate', onPop);
-    // Pasting `#/traces` into an already-open tab replaces only the fragment,
-    // which fires hashchange but not popstate — without this the URL changes
-    // and the view does not. pushState (below) fires neither, so no loop.
     window.addEventListener('hashchange', onPop);
     return () => {
       window.removeEventListener('popstate', onPop);
@@ -185,6 +206,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setLogSeed,
       traceSeed,
       setTraceSeed,
+      navigateTab,
+      openLogs,
+      openTraces,
+      openServiceView,
       navResetCount,
       triggerNavReset,
       configReady,
@@ -207,15 +232,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       selectedTraceId,
       logSeed,
       traceSeed,
+      navigateTab,
+      openLogs,
+      openTraces,
+      openServiceView,
       navResetCount,
       triggerNavReset,
       configReady,
     ]
   );
 
-  return (
-    <AppContext.Provider value={contextValue}>
-      {children}
-    </AppContext.Provider>
-  );
+  return <AppContext.Provider value={contextValue}>{children}</AppContext.Provider>;
 };

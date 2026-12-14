@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { LogEntry } from '../../types/api';
+import { unwrapLogLine } from '../../lib/logs';
 import { Copy, Check } from 'lucide-react';
 
 interface LogEntryRowProps {
@@ -56,36 +57,7 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({
     levelBadgeColor = 'text-slate-400 bg-slate-800 border-slate-700';
   }
 
-  // Parse JSON if possible. When Fluent Bit emits an empty `log: ""` record
-  // (e.g. a blank stdout newline), render an explicit quiet marker rather than
-  // dumping the entire Fluent Bit container-metadata envelope in parsed mode.
-  let displayMessage = entry.line;
-  let isEmptyLine = false;
-  let parsedJson: any = null;
-  if (!rawMode) {
-    try {
-      parsedJson = JSON.parse(entry.line);
-      if (typeof parsedJson.log === 'string') {
-        const trimmed = parsedJson.log.trim();
-        if (trimmed === '') {
-          isEmptyLine = true;
-          displayMessage = '(empty stdout line)';
-        } else {
-          displayMessage = trimmed;
-        }
-      } else if (typeof parsedJson.message === 'string') {
-        const trimmed = parsedJson.message.trim();
-        if (trimmed === '') {
-          isEmptyLine = true;
-          displayMessage = '(empty log line)';
-        } else {
-          displayMessage = trimmed;
-        }
-      }
-    } catch {
-      // not json
-    }
-  }
+  const { message: displayMessage, isEmpty: isEmptyLine } = unwrapLogLine(entry.line, Boolean(rawMode));
 
   // Format timestamp (nanoseconds to date)
   let formattedTime = 'Recent';

@@ -6,7 +6,7 @@ interface LoadingSpinnerProps {
 }
 
 export const LoadingSpinner: React.FC<LoadingSpinnerProps> = ({
-  message = 'Loading live telemetry...',
+  message = 'Loading live telemetry…',
   size = 'md',
 }) => {
   const sizeClasses = {

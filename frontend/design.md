@@ -56,10 +56,11 @@ a card inside a card is a smell.
 - Nothing larger. No pill radii on rectangles.
 
 ## Motion
-- Stance: motion-cut. No entrance animations, no pulses except the single
-  live-status dot. Data updates crossfade opacity 150ms.
-- `--ease-out: cubic-bezier(0.16, 1, 0.3, 1)`; durations 120–150ms.
-- `prefers-reduced-motion: reduce` → opacity-only, ≤150ms.
+- Stance: motion-cut with physical overlays. High-frequency navigation, tab switches, and functional tables/charts stay instant (0ms entrance); only overlays (toasts, centered modals, edge-anchored inspector drawers, trigger-origin popovers) transition to bridge state changes.
+- `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)` (entering/exiting & press); `--ease-in-out: cubic-bezier(0.77, 0, 0.175, 1)`; `--ease-drawer: cubic-bezier(0.32, 0.72, 0, 1)`.
+- Durations: press 160ms; popovers/menus 180ms; centered modals 220ms; edge drawers 240ms; toasts 400ms (`ease`).
+- Never animate `width`/`height` for status transitions or start from `scale(0)` (use `scale(0.96)` + `opacity: 0`). Hover scale/lift effects stay gated behind `@media (hover: hover) and (pointer: fine)`.
+- `prefers-reduced-motion: reduce` → suppress transform/movement and decorative pulses while keeping 120ms opacity/color transitions (no `0.01ms` kill).
 
 ## Microinteractions stance
 - Silent success (no celebratory toasts). Copy feedback = transient icon swap.
@@ -111,8 +112,15 @@ a card inside a card is a smell.
   --font-body:    "IBM Plex Sans", system-ui, sans-serif;
   --font-mono:    "IBM Plex Mono", ui-monospace, monospace;
 
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-short: 150ms;
+  --ease-out:     cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out:  cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer:  cubic-bezier(0.32, 0.72, 0, 1);
+  --dur-short:    150ms;
+  --dur-press:    160ms;
+  --dur-popover:  180ms;
+  --dur-modal:    220ms;
+  --dur-drawer:   240ms;
+  --dur-toast:    400ms;
 
   --radius-card: 6px;
   --radius-chip: 4px;

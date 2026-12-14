@@ -7,9 +7,8 @@ import (
 )
 
 func (h *Handlers) GetConfig(c *gin.Context) {
-	var settings models.UISettings
-	err := h.store.Get("config:ui_settings", &settings)
-	if err != nil {
+	settings, ok, err := h.store.GetUISettings()
+	if err != nil || !ok {
 		settings = defaultSettings(h.defaultNamespace)
 	}
 	if !validNamespace(settings.Namespace) || !h.namespaceAllowed(settings.Namespace) {
@@ -35,7 +34,7 @@ func (h *Handlers) UpdateConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "timeWindow must be a valid Prometheus duration"})
 		return
 	}
-	if err := h.store.Set("config:ui_settings", settings); err != nil {
+	if err := h.store.SaveUISettings(settings); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

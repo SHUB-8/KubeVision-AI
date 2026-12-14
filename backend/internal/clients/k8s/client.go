@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/kubevision/backend/models"
@@ -22,57 +21,14 @@ import (
 // in-cluster (ServiceAccount token) and locally (default kubeconfig rules:
 // KUBECONFIG env var, ~/.kube/config).
 type Client struct {
-	clientset   *kubernetes.Clientset
+	clientset   kubernetes.Interface
 	clusterName string
 
-	// Short-TTL cache for pod inventories. /services and /topology both list
-	// pods on every request (and every 15s auto-refresh); the List call costs
-	// 100-400ms against the API server. A few seconds of staleness is fine for
-	// dashboards — the /events informer remains the source for event streams.
-	podsMu     sync.Mutex
-	podsCache  map[string]podCacheEntry
-	podsFlight podSingleflight
-}
-
-type podCacheEntry struct {
-	pods    []models.PodInfo
-	expires time.Time
-}
-
-type podFlightCall struct {
-	wg  sync.WaitGroup
-	val []models.PodInfo
-	err error
-}
-
-type podSingleflight struct {
-	mu sync.Mutex
-	m  map[string]*podFlightCall
-}
-
-func (g *podSingleflight) Do(key string, fn func() ([]models.PodInfo, error)) ([]models.PodInfo, error) {
-	g.mu.Lock()
-	if g.m == nil {
-		g.m = make(map[string]*podFlightCall)
-	}
-	if c, ok := g.m[key]; ok {
-		g.mu.Unlock()
-		c.wg.Wait()
-		return c.val, c.err
-	}
-	c := new(podFlightCall)
-	c.wg.Add(1)
-	g.m[key] = c
-	g.mu.Unlock()
-
-	c.val, c.err = fn()
-	c.wg.Done()
-
-	g.mu.Lock()
-	delete(g.m, key)
-	g.mu.Unlock()
-
-	return c.val, c.err
+	// Short-TTL caches for pod and service inventories. /services and /topology
+	// list pods/services on every request (and every 15s auto-refresh); caching
+	// for 12s eliminates duplicate API server list calls across concurrent views.
+	podsCache *ttlSingleflightCache[[]models.PodInfo]
+	svcCache  *ttlSingleflightCache[serviceInventory]
 }
 
 // Just under the 15s auto-refresh so a scheduled refresh mostly reads cache;
@@ -97,7 +53,18 @@ func NewClient(clusterName string) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
 	}
-	return &Client{clientset: clientset, clusterName: clusterName, podsCache: make(map[string]podCacheEntry)}, nil
+	return NewClientWithClientset(clientset, clusterName), nil
+}
+
+// NewClientWithClientset constructs a Client over any kubernetes.Interface
+// (e.g. client-go/kubernetes/fake in tests).
+func NewClientWithClientset(clientset kubernetes.Interface, clusterName string) *Client {
+	return &Client{
+		clientset:   clientset,
+		clusterName: clusterName,
+		podsCache:   newTTLSingleflightCache[[]models.PodInfo](podsCacheTTL),
+		svcCache:    newTTLSingleflightCache[serviceInventory](podsCacheTTL),
+	}
 }
 
 func (c *Client) ctx(parent context.Context) (context.Context, context.CancelFunc) {
@@ -108,23 +75,10 @@ func (c *Client) ctx(parent context.Context) (context.Context, context.CancelFun
 }
 
 func (c *Client) GetPods(ctx context.Context, namespace string) ([]models.PodInfo, error) {
-	c.podsMu.Lock()
-	if entry, ok := c.podsCache[namespace]; ok && time.Now().Before(entry.expires) {
-		pods := append([]models.PodInfo(nil), entry.pods...)
-		c.podsMu.Unlock()
-		return pods, nil
+	if c.podsCache == nil {
+		c.podsCache = newTTLSingleflightCache[[]models.PodInfo](podsCacheTTL)
 	}
-	c.podsMu.Unlock()
-
-	return c.podsFlight.Do(namespace, func() ([]models.PodInfo, error) {
-		c.podsMu.Lock()
-		if entry, ok := c.podsCache[namespace]; ok && time.Now().Before(entry.expires) {
-			pods := append([]models.PodInfo(nil), entry.pods...)
-			c.podsMu.Unlock()
-			return pods, nil
-		}
-		c.podsMu.Unlock()
-
+	pods, err := c.podsCache.getOrLoad(namespace, func() ([]models.PodInfo, error) {
 		listCtx, cancel := c.ctx(ctx)
 		defer cancel()
 
@@ -168,12 +122,12 @@ func (c *Client) GetPods(ctx context.Context, namespace string) ([]models.PodInf
 				TerminatedReason: terminatedReason,
 			})
 		}
-		c.podsMu.Lock()
-		c.podsCache[namespace] = podCacheEntry{pods: pods, expires: time.Now().Add(podsCacheTTL)}
-		c.podsMu.Unlock()
-
-		return append([]models.PodInfo(nil), pods...), nil
+		return pods, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return append([]models.PodInfo(nil), pods...), nil
 }
 
 func (c *Client) GetClusterInfo(ctx context.Context) (*models.ClusterInfo, error) {
@@ -391,37 +345,22 @@ func EventRecord(event *corev1.Event) models.KubernetesEvent {
 }
 
 func (c *Client) GetServiceClusterIPs(ctx context.Context, namespace string) (map[string]string, error) {
-	reqCtx, cancel := c.ctx(ctx)
-	defer cancel()
-
-	list, err := c.clientset.CoreV1().Services(namespace).List(reqCtx, metav1.ListOptions{})
+	inv, err := c.getServiceInventory(ctx, namespace)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list services: %w", err)
+		return nil, err
 	}
-
-	ipToService := make(map[string]string)
-	for _, svc := range list.Items {
-		if svc.Spec.ClusterIP != "" && svc.Spec.ClusterIP != "None" {
-			ipToService[svc.Spec.ClusterIP] = svc.Name
-		}
-	}
-	return ipToService, nil
+	return cloneStringMap(inv.clusterIPs), nil
 }
 
 func (c *Client) GetPodIPs(ctx context.Context, namespace string) (map[string]string, error) {
-	reqCtx, cancel := c.ctx(ctx)
-	defer cancel()
-
-	list, err := c.clientset.CoreV1().Pods(namespace).List(reqCtx, metav1.ListOptions{})
+	pods, err := c.GetPods(ctx, namespace)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list pods for ip mapping: %w", err)
 	}
-
-	ipMap := make(map[string]string)
-	for i := range list.Items {
-		pod := &list.Items[i]
-		if pod.Status.PodIP != "" {
-			ipMap[pod.Status.PodIP] = ExtractWorkloadName(pod)
+	ipMap := make(map[string]string, len(pods))
+	for _, pod := range pods {
+		if pod.IP != "" {
+			ipMap[pod.IP] = PodWorkloadName(pod)
 		}
 	}
 	return ipMap, nil
@@ -455,33 +394,11 @@ func (c *Client) GetDeclaredServiceEndpoints(ctx context.Context, namespace, ser
 }
 
 func (c *Client) GetServicePortProtocols(ctx context.Context, namespace string) (map[string]string, error) {
-	reqCtx, cancel := c.ctx(ctx)
-	defer cancel()
-
-	list, err := c.clientset.CoreV1().Services(namespace).List(reqCtx, metav1.ListOptions{})
+	inv, err := c.getServiceInventory(ctx, namespace)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list services: %w", err)
+		return nil, err
 	}
-
-	protocols := make(map[string]string)
-	for _, svc := range list.Items {
-		var proto string
-		for _, port := range svc.Spec.Ports {
-			detected := DetectProtocolFromPort(port.Name, port.AppProtocol, port.Port)
-			if detected != "" && detected != "TCP" {
-				proto = detected
-				break
-			}
-			if proto == "" {
-				proto = detected
-			}
-		}
-		if proto == "" {
-			proto = "TCP"
-		}
-		protocols[svc.Name] = proto
-	}
-	return protocols, nil
+	return cloneStringMap(inv.protocols), nil
 }
 
 func (c *Client) GetPersistentVolumeClaims(ctx context.Context, namespace string) ([]models.PVCInfo, error) {

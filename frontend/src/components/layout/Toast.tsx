@@ -27,13 +27,14 @@ export const ToastContainer: React.FC = () => {
         return (
           <div
             key={toast.id}
-            className={`pointer-events-auto flex items-start gap-3 p-3.5 rounded-md border shadow-lg transition-opacity duration-150 ${bg}`}
+            role={toast.type === 'error' ? 'alert' : 'status'}
+            className={`kv-toast pointer-events-auto flex items-start gap-3 p-3.5 rounded-md border shadow-lg ${bg}`}
           >
             {icon}
             <div className="flex-1 text-sm font-medium leading-relaxed">{toast.message}</div>
             <button
               onClick={() => removeToast(toast.id)}
-              className="text-slate-400 hover:text-slate-200 p-1 rounded-sm hover:bg-white/5 transition"
+              className="btn-press text-slate-400 hover:text-slate-200 p-1 rounded-sm hover:bg-white/5"
               aria-label="Dismiss notification"
             >
               <X className="w-4 h-4" />

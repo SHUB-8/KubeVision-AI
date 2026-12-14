@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Trace, Span } from '../../types/api';
 import { formatNs } from '../../lib/format';
 import { serviceStep } from '../../lib/serviceColor';
-import { isFailingSpan } from '../../lib/trace';
+import { isFailingSpan, buildFlameRows, type FlameNode } from '../../lib/trace';
 import type { CascadeInfo } from '../../lib/cascade';
 import { Search, RotateCcw, ChevronRight, X, AlertTriangle } from 'lucide-react';
 
@@ -12,24 +12,6 @@ interface TraceFlameGraphProps {
   cascade?: CascadeInfo;
   selectedSpanId?: string;
   onSelectSpan: (span: Span) => void;
-}
-
-interface FlameNode {
-  span: Span;
-  depth: number;
-  leftPct: number;
-  widthPct: number;
-  selfTimeNs: number;
-  /** Sub-row inside its depth, assigned by lane packing (see below). */
-  lane: number;
-  children: FlameNode[];
-  parent?: FlameNode;
-}
-
-/** One depth level, packed into as many lanes as overlaps demand. */
-interface FlameRow {
-  nodes: FlameNode[];
-  lanes: number;
 }
 
 const ROW_H = 24;
@@ -85,125 +67,10 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
   const [pinnedId, setPinnedId] = useState<string | null>(null);
   const [zoomRootId, setZoomRootId] = useState<string | null>(null);
 
-  const { flameRows, windowNs, traceNs, nodeMap, errorCount, inferredCount } = useMemo(() => {
-    const spans = trace.spans ?? [];
-    if (spans.length === 0) {
-      return {
-        flameRows: [] as FlameRow[],
-        windowNs: 1,
-        traceNs: 1,
-        nodeMap: new Map<string, FlameNode>(),
-        errorCount: 0,
-        inferredCount: 0,
-      };
-    }
-
-    let minStart = Infinity;
-    let maxEnd = -Infinity;
-    const spanMap = new Map<string, Span>();
-    const childrenMap = new Map<string, Span[]>();
-
-    for (const span of spans) {
-      spanMap.set(span.spanId, span);
-      const end = span.startTime + (span.duration || 250_000);
-      if (span.startTime < minStart) minStart = span.startTime;
-      if (end > maxEnd) maxEnd = end;
-      const key = span.parentSpanId || '__root__';
-      const list = childrenMap.get(key) ?? [];
-      list.push(span);
-      childrenMap.set(key, list);
-    }
-
-    const traceNs = Math.max(1, maxEnd - minStart);
-    const roots = spans.filter((s) => !s.parentSpanId || !spanMap.has(s.parentSpanId));
-    if (roots.length === 0) roots.push(spans[0]);
-    roots.sort((a, b) => a.startTime - b.startTime);
-
-    const zoomSpan = zoomRootId ? spanMap.get(zoomRootId) : undefined;
-    const windowStart = zoomSpan ? zoomSpan.startTime : minStart;
-    const windowNs = zoomSpan ? Math.max(1, zoomSpan.duration) : traceNs;
-
-    const rows: FlameNode[][] = [];
-    const nodeMap = new Map<string, FlameNode>();
-    const visited = new Set<string>();
-    let errorCount = 0;
-    let inferredCount = 0;
-
-    const build = (
-      span: Span,
-      depth: number,
-      parent?: FlameNode,
-      parentStart?: number
-    ): FlameNode | null => {
-      if (visited.has(span.spanId) || depth > 40) return null;
-      visited.add(span.spanId);
-
-      const dur = span.duration > 0 ? span.duration : 250_000;
-      // Clock-skew guard, same rule as the waterfall: a child cannot begin
-      // before its caller, so both layouts agree on where a span starts.
-      const start =
-        parentStart !== undefined && span.startTime < parentStart ? parentStart : span.startTime;
-      const leftPct = clamp(((start - windowStart) / windowNs) * 100, 0, 100);
-      const widthPct = clamp((dur / windowNs) * 100, 0.2, 100 - leftPct);
-
-      const node: FlameNode = {
-        span,
-        depth,
-        leftPct,
-        widthPct,
-        selfTimeNs: dur,
-        lane: 0, // assigned when the row is packed
-        children: [],
-        parent,
-      };
-      nodeMap.set(span.spanId, node);
-
-      const children = [...(childrenMap.get(span.spanId) ?? [])].sort(
-        (a, b) => a.startTime - b.startTime
-      );
-      let childTotal = 0;
-      for (const child of children) {
-        const childNode = build(child, depth + 1, node, start);
-        if (childNode) {
-          childTotal += child.duration;
-          node.children.push(childNode);
-        }
-      }
-      node.selfTimeNs = Math.max(0, dur - childTotal);
-      if (isFailingSpan(span)) errorCount += 1;
-      if (span.parentInferred || span.rpcNameInferred) inferredCount += 1;
-
-      (rows[depth] ??= []).push(node);
-      return node;
-    };
-
-    if (zoomSpan) build(zoomSpan, 0);
-    else for (const root of roots) build(root, 0);
-
-    // Sibling spans can overlap in time — the collector reports both ends of
-    // the same RPC, and inferred parent links re-attach a server span to its
-    // caller's hosting span. Painting one row per depth made the later bar
-    // cover the earlier one's label, which is why labels appeared to start
-    // mid-word. Pack each row into lanes so no bar can ever occlude another.
-    const packedRows: FlameRow[] = rows.map((row) => {
-      const ordered = [...row].sort((a, b) => a.leftPct - b.leftPct || b.widthPct - a.widthPct);
-      const laneEnds: number[] = [];
-      for (const node of ordered) {
-        const end = node.leftPct + node.widthPct;
-        let lane = laneEnds.findIndex((laneEnd) => laneEnd <= node.leftPct + 0.001);
-        if (lane === -1) {
-          lane = laneEnds.length;
-          laneEnds.push(end);
-        } else {
-          laneEnds[lane] = end;
-        }
-        node.lane = lane;
-      }
-      return { nodes: ordered, lanes: Math.max(1, laneEnds.length) };
-    });
-
-    return { flameRows: packedRows, windowNs, traceNs, nodeMap, errorCount, inferredCount };
-  }, [trace, zoomRootId]);
+  const { flameRows, windowNs, traceNs, nodeMap, errorCount, inferredCount } = useMemo(
+    () => buildFlameRows(trace, zoomRootId),
+    [trace, zoomRootId]
+  );
 
   useEffect(() => {
     if (!pinnedId && !zoomRootId) return;
@@ -274,7 +141,7 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             aria-label="Search spans by service or operation"
-            className="w-full pl-8 pr-14 py-1.5 rounded-md bg-slate-800/80 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500"
+            className="w-full pl-8 pr-14 py-1.5 rounded-md bg-slate-800/80 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500"
           />
           {searchActive && (
             <>
@@ -298,7 +165,7 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
         {zoomRootId && (
           <button
             onClick={() => setZoomRootId(null)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-300 hover:text-white transition-colors"
+            className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-300 hover:text-white"
             title="Reset zoom to the whole trace"
           >
             <RotateCcw className="w-3.5 h-3.5" />

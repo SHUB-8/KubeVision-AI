@@ -22,7 +22,7 @@ export const EndpointList: React.FC<EndpointListProps> = ({
   if (loading) {
     return (
       <div className="py-6 text-center text-xs text-slate-400 font-mono">
-        Querying endpoint metrics...
+        Querying endpoint metrics…
       </div>
     );
   }
@@ -37,7 +37,7 @@ export const EndpointList: React.FC<EndpointListProps> = ({
 
   return (
     <div className="overflow-x-auto rounded-md border border-slate-800 bg-slate-950/40 shadow-inner">
-      <table className="w-full text-left text-xs font-mono">
+      <table className="w-full text-left text-xs font-mono tabular-nums">
         <thead className="bg-slate-900/80 text-slate-400 border-b border-slate-800 text-[10px] uppercase tracking-wider">
           <tr>
             <th className="p-3">Endpoint Route</th>

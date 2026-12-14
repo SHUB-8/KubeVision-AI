@@ -147,17 +147,17 @@ export const Header: React.FC = () => {
             onClick={() => setShowNsDropdown(!showNsDropdown)}
             aria-expanded={showNsDropdown}
             aria-haspopup="menu"
-            className="flex items-center gap-1.5 h-7 px-2 rounded-md border border-slate-800 bg-slate-900 text-xs text-slate-300 hover:border-slate-600 transition-colors"
+            className="btn-press flex items-center gap-1.5 h-7 px-2 rounded-md border border-slate-800 bg-slate-900 text-xs text-slate-300 hover:border-slate-600"
           >
-            <Layers className="w-3.5 h-3.5 text-slate-500" />
+            <Layers className="w-3.5 h-3.5 text-slate-400" />
             <span className="font-mono text-slate-100">{activeNamespace || 'default'}</span>
-            <ChevronDown className="w-3 h-3 text-slate-500" />
+            <ChevronDown className={`w-3 h-3 text-slate-400 transition-transform duration-150 ${showNsDropdown ? 'rotate-180' : ''}`} />
           </button>
 
           {showNsDropdown && (
             <div
               role="menu"
-              className="absolute right-0 mt-1.5 w-52 rounded-md border border-slate-800 bg-slate-900 py-1 shadow-xl z-50"
+              className="kv-popover-tr absolute right-0 mt-1.5 w-52 rounded-md border border-slate-800 bg-slate-900 py-1 shadow-xl z-50"
             >
               <div className="px-3 pb-1.5 pt-1 text-[10px] font-medium uppercase tracking-wider text-slate-400">
                 Namespace
@@ -201,7 +201,7 @@ export const Header: React.FC = () => {
                     }
                   }}
                   aria-label="Custom namespace"
-                  className="w-full rounded-sm border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 font-mono placeholder:text-slate-400 focus:outline-none focus:border-cyan-500"
+                  className="w-full rounded-sm border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 font-mono placeholder:text-slate-400 focus:border-cyan-500"
                 />
               </div>
             </div>
@@ -235,7 +235,7 @@ export const Header: React.FC = () => {
                 windowApplies ? 'cursor-pointer' : 'cursor-not-allowed'
               } ${
                 timeWindow === w
-                  ? 'bg-slate-800 text-slate-100 font-medium'
+                  ? 'bg-slate-800 text-slate-100 font-medium ring-1 ring-inset ring-slate-700'
                   : windowApplies
                     ? 'text-slate-400 hover:text-slate-200'
                     : 'text-slate-400'
@@ -260,7 +260,7 @@ export const Header: React.FC = () => {
             value={refreshInterval}
             onChange={(e) => setRefreshInterval(Number(e.target.value))}
             aria-label="Auto-refresh interval"
-            className="bg-transparent text-slate-300 text-[11px] font-mono px-1 cursor-pointer focus:outline-none"
+            className="bg-transparent text-slate-300 text-[11px] font-mono px-1 cursor-pointer rounded-sm"
           >
             {REFRESH_INTERVALS.map((int) => (
               <option key={int.value} value={int.value} className="bg-slate-900">
@@ -270,7 +270,7 @@ export const Header: React.FC = () => {
           </select>
           <button
             onClick={handleManualRefresh}
-            className="p-1 text-slate-400 hover:text-cyan-300 rounded-sm transition-colors"
+            className="btn-press p-1 text-slate-400 hover:text-cyan-300 rounded-sm"
             title="Refresh now"
             aria-label="Refresh now"
           >

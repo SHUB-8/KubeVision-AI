@@ -1,18 +1,18 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/kubevision/backend/internal/storage"
 	"github.com/kubevision/backend/models"
 )
 
 func (h *Handlers) currentThresholds() models.ThresholdSettings {
 	if h.store != nil {
-		var settings models.UISettings
-		if err := h.store.Get("config:ui_settings", &settings); err == nil {
+		if settings, ok, err := h.store.GetUISettings(); err == nil && ok {
 			return settings.Thresholds
 		}
 	}
@@ -93,18 +93,18 @@ func (h *Handlers) ResolveIncident(c *gin.Context) {
 
 func (h *Handlers) transitionIncident(c *gin.Context, targetStatus string) {
 	id := c.Param("id")
-	parts := strings.SplitN(id, ":", 3)
-	if len(parts) != 3 || !validNamespace(parts[0]) || !validServiceName(parts[1]) || parts[2] == "" {
+	ns, svc, _, ok := storage.ParseIncidentID(id)
+	if !ok || !validNamespace(ns) || !validServiceName(svc) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid incident id"})
 		return
 	}
-	if !h.namespaceAllowed(parts[0]) {
+	if !h.namespaceAllowed(ns) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "incident namespace is not in the configured observed namespace list"})
 		return
 	}
 	updated, err := h.detector.UpdateIncidentStatus(id, targetStatus)
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, storage.ErrNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "incident not found"})
 			return
 		}

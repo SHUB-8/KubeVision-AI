@@ -2,12 +2,19 @@ package services
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
 	"fmt"
+	"math"
+	"sort"
+
 	"github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/models"
-	"math"
 )
+
+func deterministicEdgeID(source, target string) string {
+	sum := sha256.Sum256([]byte(source + "->" + target))
+	return fmt.Sprintf("e-%x", sum[:6])
+}
 
 type edgeAccumulator struct {
 	source          string
@@ -24,18 +31,6 @@ type edgeAccumulator struct {
 }
 
 type rawMetricEntry = prometheus.VectorResult
-
-func parseMetricEntries(raw json.RawMessage) []rawMetricEntry {
-	return prometheus.ParseMetricEntries(raw)
-}
-
-func parseRateValue(val []interface{}) float64 {
-	return (prometheus.VectorResult{Value: val}).FloatValue()
-}
-
-func finiteMetricValue(value float64) float64 {
-	return prometheus.FiniteMetricValue(value)
-}
 
 // sourceRank orders provenance by strength of evidence. A larger rank is weaker.
 func sourceRank(s string) int {
@@ -68,69 +63,24 @@ func weakerSource(a, b string) string {
 	return a
 }
 
-func (s *TopologyService) buildEdges(
-	ctx context.Context,
-	namespace, window string,
-	ipToService map[string]string,
-	svcProtocols map[string]string,
+type edgeBuilder struct {
+	namespace       string
+	ipToService     map[string]string
+	svcProtocols    map[string]string
+	nodeMap         map[string]models.Node
+	knownServices   map[string]string
+	edgeMap         map[string]*edgeAccumulator
+	serverLatencies map[string]float64
+	rpcSeriesRates  map[string]float64
+	edgeErrNum      map[string]float64
+	edgeFallbackErr map[string]float64
+}
+
+func newEdgeBuilder(
+	namespace string,
+	ipToService, svcProtocols map[string]string,
 	nodeMap map[string]models.Node,
-) ([]models.Edge, map[string]float64, error) {
-	edgeMap := make(map[string]*edgeAccumulator)
-
-	nodeKey := func(name, endpointNamespace string) string {
-		if endpointNamespace != "" && endpointNamespace != namespace {
-			return endpointNamespace + "/" + name
-		}
-		return name
-	}
-	edgeKey := func(src, dst, sourceNamespace, targetNamespace string) string {
-		return nodeKey(src, sourceNamespace) + "->" + nodeKey(dst, targetNamespace)
-	}
-	setNamespaces := func(e *edgeAccumulator, sourceNS, targetNS string) {
-		if sourceNS != "" {
-			e.sourceNamespace = sourceNS
-		}
-		if targetNS != "" {
-			e.targetNamespace = targetNS
-		}
-	}
-	getOrCreate := func(src, dst, sourceNamespace, targetNamespace string) *edgeAccumulator {
-		key := edgeKey(src, dst, sourceNamespace, targetNamespace)
-		if e, exists := edgeMap[key]; exists {
-			setNamespaces(e, sourceNamespace, targetNamespace)
-			return e
-		}
-		e := &edgeAccumulator{
-			source: src, target: dst,
-			sourceNamespace: sourceNamespace, targetNamespace: targetNamespace,
-		}
-		edgeMap[key] = e
-		return e
-	}
-
-	// All Prometheus queries run CONCURRENTLY (independent) — sequential they
-	// summed to seconds per /topology request.
-	results := prometheus.FetchParallel(
-		func() (json.RawMessage, error) { return s.promClient.GetClientMetrics(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return s.promClient.GetRPCClientMetrics(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return s.promClient.GetNetworkFlows(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return s.promClient.GetOutboundNetworkFlows(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return s.promClient.GetDBClientRates(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return s.promClient.GetDBClientLatency(ctx, namespace, window, "0.95") },
-		func() (json.RawMessage, error) { return s.promClient.GetClientLatencyByEdge(ctx, namespace, window, "0.95") },
-		func() (json.RawMessage, error) { return s.promClient.GetClientErrorsByEdge(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return s.promClient.GetServiceLatency(ctx, namespace, window, "0.95") },
-		func() (json.RawMessage, error) {
-			return s.promClient.GetClientLatencyByServer(ctx, namespace, window, "0.95")
-		},
-		func() (json.RawMessage, error) { return s.promClient.GetServiceRates(ctx, namespace, window) },
-		func() (json.RawMessage, error) { return s.promClient.GetServiceRPCLatency(ctx, namespace, window, "0.95") },
-	)
-	httpData, rpcData, flowData, outFlowData := results[0], results[1], results[2], results[3]
-	dbRateData, dbLatData, latData, errData := results[4], results[5], results[6], results[7]
-	httpLatData, srvLatData, srvRatesRaw, rpcLatData := results[8], results[9], results[10], results[11]
-
-	serverLatencies := make(map[string]float64)
+) *edgeBuilder {
 	knownServices := prometheus.BuildServiceLookup()
 	for svcName := range svcProtocols {
 		prometheus.RegisterServiceLookupNames(knownServices, svcName)
@@ -141,319 +91,226 @@ func (s *TopologyService) buildEdges(
 		}
 	}
 
-	resolveRPCClientTarget := func(r rawMetricEntry) (string, string) {
-		serverAddr := r.Metric["server_address"]
-		target := resolveTarget(serverAddr, ipToService)
-		targetNS := firstNonEmpty(r.Metric["server_service_namespace"], r.Metric["server_k8s_namespace_name"], namespaceFromAddress(serverAddr))
-		if targetNS == "" || targetNS == namespace {
-			target = prometheus.ResolveRPCTarget(target, r.Metric["rpc_method"], knownServices)
-		}
-		return target, targetNS
+	return &edgeBuilder{
+		namespace:       namespace,
+		ipToService:     ipToService,
+		svcProtocols:    svcProtocols,
+		nodeMap:         nodeMap,
+		knownServices:   knownServices,
+		edgeMap:         make(map[string]*edgeAccumulator),
+		serverLatencies: make(map[string]float64),
+		rpcSeriesRates:  make(map[string]float64),
+		edgeErrNum:      make(map[string]float64),
+		edgeFallbackErr: make(map[string]float64),
 	}
-	rpcSeriesKey := func(src, serverAddr, targetNS, rpcMethod string) string {
-		return src + "|" + serverAddr + "|" + targetNS + "|" + rpcMethod
-	}
-	rpcSeriesRates := make(map[string]float64)
-	edgeErrNum := make(map[string]float64)
-	edgeFallbackErr := make(map[string]float64)
+}
 
-	// 1. Layer 1: L7 Outbound Client Metrics from Prometheus (HTTP)
-	if len(httpData) > 0 {
-		for _, r := range parseMetricEntries(httpData) {
-			src := prometheus.MetricServiceName(r.Metric)
-			serverAddr := r.Metric["server_address"]
-			if src == "" || serverAddr == "" {
-				continue
-			}
-			target := resolveTarget(serverAddr, ipToService)
-			targetNS := firstNonEmpty(r.Metric["server_service_namespace"], r.Metric["server_k8s_namespace_name"], namespaceFromAddress(serverAddr))
-			if target == "" || (src == target && (targetNS == "" || targetNS == namespace)) {
-				continue
-			}
-			rate := parseRateValue(r.Value)
-			e := getOrCreate(src, target, namespace, targetNS)
-			setNamespaces(e, namespace, targetNS)
-			e.rate += rate
-			e.rateSource = models.SourceMetrics
-			e.protocol = "HTTP/1.1"
+func (b *edgeBuilder) nodeKey(name, endpointNamespace string) string {
+	if endpointNamespace != "" && endpointNamespace != b.namespace {
+		return endpointNamespace + "/" + name
+	}
+	return name
+}
+
+func (b *edgeBuilder) edgeKey(src, dst, sourceNamespace, targetNamespace string) string {
+	return b.nodeKey(src, sourceNamespace) + "->" + b.nodeKey(dst, targetNamespace)
+}
+
+func (b *edgeBuilder) lookupEdge(src, dst, sourceNamespace, targetNamespace string) (*edgeAccumulator, bool) {
+	e, ok := b.edgeMap[b.edgeKey(src, dst, sourceNamespace, targetNamespace)]
+	if ok {
+		setEdgeNamespaces(e, sourceNamespace, targetNamespace)
+	}
+	return e, ok
+}
+
+func (b *edgeBuilder) getOrCreate(src, dst, sourceNamespace, targetNamespace string) *edgeAccumulator {
+	key := b.edgeKey(src, dst, sourceNamespace, targetNamespace)
+	if e, exists := b.edgeMap[key]; exists {
+		setEdgeNamespaces(e, sourceNamespace, targetNamespace)
+		return e
+	}
+	e := &edgeAccumulator{
+		source:          src,
+		target:          dst,
+		sourceNamespace: sourceNamespace,
+		targetNamespace: targetNamespace,
+	}
+	b.edgeMap[key] = e
+	return e
+}
+
+func targetNamespaceFromMetric(metric map[string]string, serverAddr string) string {
+	return firstNonEmpty(
+		metric["server_service_namespace"],
+		metric["server_k8s_namespace_name"],
+		namespaceFromAddress(serverAddr),
+	)
+}
+
+func rpcSeriesKey(src, serverAddr, targetNS, rpcMethod string) string {
+	return src + "|" + serverAddr + "|" + targetNS + "|" + rpcMethod
+}
+
+func (b *edgeBuilder) resolveClientEdge(r rawMetricEntry, resolveRPC bool) (src, target, targetNS string, ok bool) {
+	src = prometheus.MetricServiceName(r.Metric)
+	serverAddr := r.Metric["server_address"]
+	if src == "" || serverAddr == "" {
+		return "", "", "", false
+	}
+	target = resolveTarget(serverAddr, b.ipToService)
+	targetNS = targetNamespaceFromMetric(r.Metric, serverAddr)
+	if resolveRPC && (targetNS == "" || targetNS == b.namespace) {
+		target = prometheus.ResolveRPCTarget(target, r.Metric["rpc_method"], b.knownServices)
+	}
+	if target == "" || (src == target && (targetNS == "" || targetNS == b.namespace)) {
+		return "", "", "", false
+	}
+	return src, target, targetNS, true
+}
+
+func (b *edgeBuilder) addClientRates(entries []rawMetricEntry, protocol string, resolveRPC, trackRPCSeries bool) {
+	for _, r := range entries {
+		src, target, targetNS, ok := b.resolveClientEdge(r, resolveRPC)
+		if !ok {
+			continue
+		}
+		rate := r.FloatValue()
+		if trackRPCSeries {
+			b.rpcSeriesRates[rpcSeriesKey(src, r.Metric["server_address"], targetNS, r.Metric["rpc_method"])] += rate
+		}
+		e := b.getOrCreate(src, target, b.namespace, targetNS)
+		e.rate += rate
+		e.rateSource = models.SourceMetrics
+		if protocol != "" {
+			e.protocol = protocol
 		}
 	}
+}
 
-	// 2. Layer 1: L7 Outbound Client Metrics from Prometheus (gRPC)
-	if len(rpcData) > 0 {
-		for _, r := range parseMetricEntries(rpcData) {
-			src := prometheus.MetricServiceName(r.Metric)
-			serverAddr := r.Metric["server_address"]
-			if src == "" || serverAddr == "" {
-				continue
+func (b *edgeBuilder) addClientLatencies(entries []rawMetricEntry, source string, resolveRPC bool) {
+	for _, r := range entries {
+		src, target, targetNS, ok := b.resolveClientEdge(r, resolveRPC)
+		if !ok {
+			continue
+		}
+		if e, exists := b.lookupEdge(src, target, b.namespace, targetNS); exists {
+			if lat := r.FloatValue(); lat > 0 {
+				e.latencyP95 = lat
+				e.latencySource = source
 			}
-			target, targetNS := resolveRPCClientTarget(r)
-			if target == "" || (src == target && (targetNS == "" || targetNS == namespace)) {
-				continue
-			}
-			rate := parseRateValue(r.Value)
-			rpcSeriesRates[rpcSeriesKey(src, serverAddr, targetNS, r.Metric["rpc_method"])] += rate
-			e := getOrCreate(src, target, namespace, targetNS)
-			setNamespaces(e, namespace, targetNS)
-			e.rate += rate
-			e.rateSource = models.SourceMetrics
+		}
+	}
+}
+
+func (b *edgeBuilder) applyClientErrors(entries []rawMetricEntry) {
+	for _, r := range entries {
+		src, target, targetNS, ok := b.resolveClientEdge(r, true)
+		if !ok {
+			continue
+		}
+		ratio := r.FloatValue()
+		if ratio <= 0 {
+			continue
+		}
+		k := b.edgeKey(src, target, b.namespace, targetNS)
+		e := b.getOrCreate(src, target, b.namespace, targetNS)
+		if e.protocol == "" {
 			e.protocol = "gRPC"
 		}
-	}
-
-	// 3. Layer 2: eBPF Network Flow Metrics from OBI (Prometheus)
-	// Captures ALL protocol network flows (TCP, RESP, DBs, uninstrumented clients)
-	if len(flowData) > 0 {
-		s.processFlows(flowData, namespace, ipToService, svcProtocols, nodeMap, getOrCreate, edgeKey, edgeMap)
-	}
-	if len(outFlowData) > 0 {
-		s.processFlows(outFlowData, namespace, ipToService, svcProtocols, nodeMap, getOrCreate, edgeKey, edgeMap)
-	}
-
-	// 3b. Layer 1: DB / cache client metrics (Redis RESP, SQL, MongoDB, ...).
-	// A datastore speaks neither HTTP nor gRPC, so no http_*/rpc_* family covers
-	// it. These two queries are the only MEASURED source of rate and latency for
-	// such a dependency - without them the edge falls back to borrowing a peer's
-	// rate (marked "estimated") and reports no latency at all.
-	if len(dbRateData) > 0 {
-		for _, r := range parseMetricEntries(dbRateData) {
-			src := prometheus.MetricServiceName(r.Metric)
-			serverAddr := r.Metric["server_address"]
-			if src == "" || serverAddr == "" {
-				continue
-			}
-			target := resolveTarget(serverAddr, ipToService)
-			targetNS := firstNonEmpty(r.Metric["server_service_namespace"], r.Metric["server_k8s_namespace_name"], namespaceFromAddress(serverAddr))
-			if target == "" || (src == target && (targetNS == "" || targetNS == namespace)) {
-				continue
-			}
-			e := getOrCreate(src, target, namespace, targetNS)
-			setNamespaces(e, namespace, targetNS)
-			e.rate += parseRateValue(r.Value)
-			e.rateSource = models.SourceMetrics
+		if sRate := b.rpcSeriesRates[rpcSeriesKey(src, r.Metric["server_address"], targetNS, r.Metric["rpc_method"])]; sRate > 0 {
+			b.edgeErrNum[k] += ratio * sRate
+		} else if ratio > b.edgeFallbackErr[k] {
+			b.edgeFallbackErr[k] = ratio
 		}
 	}
-	if len(dbLatData) > 0 {
-		for _, r := range parseMetricEntries(dbLatData) {
-			src := prometheus.MetricServiceName(r.Metric)
-			serverAddr := r.Metric["server_address"]
-			if src == "" || serverAddr == "" {
-				continue
-			}
-			target := resolveTarget(serverAddr, ipToService)
-			targetNS := firstNonEmpty(r.Metric["server_service_namespace"], r.Metric["server_k8s_namespace_name"], namespaceFromAddress(serverAddr))
-			if target == "" || (src == target && (targetNS == "" || targetNS == namespace)) {
-				continue
-			}
-			if e, ok := edgeMap[edgeKey(src, target, namespace, targetNS)]; ok {
-				setNamespaces(e, namespace, targetNS)
-				if lat := parseRateValue(r.Value); lat > 0 {
-					e.latencyP95 = lat
-					// Caller-observed, not server-side: the db_server
-					// histogram mis-pairs operations on persistent
-					// connections (see GetDBServerLatency).
-					e.latencySource = models.SourceClientObserved
-				}
+}
+
+func (b *edgeBuilder) applyServerLatencies(entries []rawMetricEntry) {
+	for _, r := range entries {
+		svc := prometheus.MetricServiceName(r.Metric)
+		lat := r.FloatValue()
+		if svc == "" || lat <= 0 {
+			continue
+		}
+		if existing, exists := b.serverLatencies[svc]; exists && existing > 0 && lat >= histogramPegBoundary && existing < histogramPegBoundary {
+			continue
+		}
+		b.serverLatencies[svc] = lat
+		for _, e := range b.edgeMap {
+			if e.target == svc && (e.targetNamespace == "" || e.targetNamespace == b.namespace) && (e.latencyP95 == 0 || (e.latencyP95 >= histogramPegBoundary && lat < histogramPegBoundary)) {
+				e.latencyP95 = lat
+				e.latencySource = models.SourceMetrics
 			}
 		}
 	}
+}
 
-	// 5. Query Client Latency per Edge from Prometheus
-	if len(latData) > 0 {
-		for _, r := range parseMetricEntries(latData) {
-			src := prometheus.MetricServiceName(r.Metric)
-			serverAddr := r.Metric["server_address"]
-			if src == "" || serverAddr == "" {
-				continue
-			}
-			target, targetNS := resolveRPCClientTarget(r)
-			if target == "" || (src == target && (targetNS == "" || targetNS == namespace)) {
-				continue
-			}
-			if e, ok := edgeMap[edgeKey(src, target, namespace, targetNS)]; ok {
-				setNamespaces(e, namespace, targetNS)
-				if lat := parseRateValue(r.Value); lat > 0 {
-					e.latencyP95 = lat
-					e.latencySource = models.SourceMetrics
-				}
+func (b *edgeBuilder) applyServerLatencyFallback(entries []rawMetricEntry) {
+	for _, r := range entries {
+		serverAddr := r.Metric["server_address"]
+		target := resolveTarget(serverAddr, b.ipToService)
+		targetNS := targetNamespaceFromMetric(r.Metric, serverAddr)
+		lat := r.FloatValue()
+		if target == "" || lat <= 0 {
+			continue
+		}
+		for _, e := range b.edgeMap {
+			if e.target == target && (targetNS == "" || e.targetNamespace == targetNS) && e.latencyP95 == 0 {
+				e.latencyP95 = lat
+				e.latencySource = models.SourceClientObserved
 			}
 		}
 	}
+}
 
-	// 6. Query Client Error Rate per Edge from Prometheus
-	if len(errData) > 0 {
-		for _, r := range parseMetricEntries(errData) {
-			src := prometheus.MetricServiceName(r.Metric)
-			serverAddr := r.Metric["server_address"]
-			if src == "" || serverAddr == "" {
-				continue
-			}
-			target, targetNS := resolveRPCClientTarget(r)
-			if target == "" || (src == target && (targetNS == "" || targetNS == namespace)) {
-				continue
-			}
-			ratio := parseRateValue(r.Value)
-			if ratio <= 0 {
-				continue
-			}
-			k := edgeKey(src, target, namespace, targetNS)
-			e := getOrCreate(src, target, namespace, targetNS)
-			setNamespaces(e, namespace, targetNS)
-			if e.protocol == "" {
-				e.protocol = "gRPC"
-			}
-			if sRate := rpcSeriesRates[rpcSeriesKey(src, serverAddr, targetNS, r.Metric["rpc_method"])]; sRate > 0 {
-				edgeErrNum[k] += ratio * sRate
-			} else if ratio > edgeFallbackErr[k] {
-				edgeFallbackErr[k] = ratio
-			}
-		}
-	}
-
-	// 7. Query Server Latency for inbound HTTP callers (e.g. loadgenerator -> frontend)
-	if len(httpLatData) > 0 {
-		for _, r := range parseMetricEntries(httpLatData) {
-			svc := prometheus.MetricServiceName(r.Metric)
-			lat := parseRateValue(r.Value)
-			if svc != "" && lat > 0 {
-				if existing, exists := serverLatencies[svc]; exists && existing > 0 {
-					if lat >= 10.0 && existing < 10.0 {
-						continue
-					}
-				}
-				serverLatencies[svc] = lat
-				for _, e := range edgeMap {
-					if e.target == svc && (e.targetNamespace == "" || e.targetNamespace == namespace) && (e.latencyP95 == 0 || (e.latencyP95 >= 10.0 && lat < 10.0)) {
-						e.latencyP95 = lat
-						e.latencySource = models.SourceMetrics
-					}
-				}
-			}
-		}
-	}
-
-	// 7b. Query Server Latency for inbound gRPC callers
-	if len(rpcLatData) > 0 {
-		for _, r := range parseMetricEntries(rpcLatData) {
-			svc := prometheus.MetricServiceName(r.Metric)
-			lat := parseRateValue(r.Value)
-			if svc != "" && lat > 0 {
-				if existing, exists := serverLatencies[svc]; exists && existing > 0 {
-					if lat >= 10.0 && existing < 10.0 {
-						continue
-					}
-				}
-				serverLatencies[svc] = lat
-				for _, e := range edgeMap {
-					if e.target == svc && (e.targetNamespace == "" || e.targetNamespace == namespace) && (e.latencyP95 == 0 || (e.latencyP95 >= 10.0 && lat < 10.0)) {
-						e.latencyP95 = lat
-						e.latencySource = models.SourceMetrics
-					}
-				}
-			}
-		}
-	}
-
-	// 8. Fall back to target server client latency if edge latency was not specifically partitioned
-	if len(srvLatData) > 0 {
-		for _, r := range parseMetricEntries(srvLatData) {
-			serverAddr := r.Metric["server_address"]
-			target := resolveTarget(serverAddr, ipToService)
-			targetNS := firstNonEmpty(r.Metric["server_service_namespace"], r.Metric["server_k8s_namespace_name"], namespaceFromAddress(serverAddr))
-			lat := parseRateValue(r.Value)
-			if target != "" && lat > 0 {
-				for _, e := range edgeMap {
-					if e.target == target && (targetNS == "" || e.targetNamespace == targetNS) && e.latencyP95 == 0 {
-						e.latencyP95 = lat
-						e.latencySource = models.SourceClientObserved
-					}
-				}
-			}
-		}
-	}
-
-	// 8b. DELIBERATELY NOT DONE: db_server_operation_duration_seconds.
-	//
-	// It looks like the natural way to give a datastore its own latency, but on
-	// this stack the value is unusable. Measured for redis-cart over the same
-	// 3.09 calls/s that cartservice sees as 0.16 ms:
-	//
-	//   client (cartservice, db_client_*): sum/count = 0.16 ms, p95 = 4.75 ms
-	//   server (redis-cart,  db_server_*): sum/count = 320 ms,  p95 = 1717 ms
-	//
-	// The tell is that sum(rate(db_server_..._sum)) = 0.99 SECONDS PER SECOND -
-	// the timer is effectively running continuously - and the implied "duration"
-	// equals 1/request-rate (1/3.0877 = 0.324 s vs 0.320 s measured). That is the
-	// signature of a request paired with the NEXT response, so the histogram
-	// reports the inter-arrival gap rather than the operation duration.
-	//
-	// A number we have positive evidence to distrust is worse than no number:
-	// the client-side metric above already covers this edge with a credible
-	// value, so the server-side one is dropped rather than shown. Re-check the
-	// arithmetic above before wiring it back in.
-
-	// 8. Query Inbound Server Rates to enrich uninstrumented caller edges (e.g. loadgenerator -> frontend)
+func (b *edgeBuilder) buildServerRateMap(entries []rawMetricEntry) map[string]float64 {
 	srvRateMap := make(map[string]float64)
-	if len(srvRatesRaw) > 0 {
-		for _, r := range parseMetricEntries(srvRatesRaw) {
-			svc := prometheus.MetricServiceName(r.Metric)
-			if svc != "" {
-				srvRateMap[nodeKey(svc, namespace)] = parseRateValue(r.Value)
-			}
+	for _, r := range entries {
+		if svc := prometheus.MetricServiceName(r.Metric); svc != "" {
+			srvRateMap[b.nodeKey(svc, b.namespace)] = r.FloatValue()
 		}
 	}
-
-	// For polyglot services without native Go server metrics,
-	// accumulate inbound call rates from their client callers
-	for _, e := range edgeMap {
+	// For polyglot services without native Go server metrics, accumulate inbound call rates from callers.
+	for _, e := range b.edgeMap {
 		if e.rate > 0 {
-			srvRateMap[nodeKey(e.target, e.targetNamespace)] += e.rate
+			srvRateMap[b.nodeKey(e.target, e.targetNamespace)] += e.rate
 		}
 	}
+	return srvRateMap
+}
 
-	// 9. Finalize Edge Protocols, Rates, Latencies, and Errors
-	var edges []models.Edge
-	edgeID := 0
-
-	for k, e := range edgeMap {
-		if errNum := edgeErrNum[k]; errNum > 0 && e.rate > 0 {
+func (b *edgeBuilder) finalizeEdges(srvRateMap map[string]float64) []models.Edge {
+	edges := make([]models.Edge, 0, len(b.edgeMap))
+	for k, e := range b.edgeMap {
+		if errNum := b.edgeErrNum[k]; errNum > 0 && e.rate > 0 {
 			e.errorRate = math.Min(1.0, errNum/e.rate)
-		} else if fb := edgeFallbackErr[k]; fb > 0 && e.errorRate == 0 {
+		} else if fb := b.edgeFallbackErr[k]; fb > 0 && e.errorRate == 0 {
 			e.errorRate = fb
 		}
-		// Estimate from a namespace-aware peer before replacing names with
-		// topology node IDs (remote nodes are namespace-qualified below).
+		// Estimate from a namespace-aware peer before replacing names with topology node IDs.
 		if e.rate == 0 {
-			if targetRate, ok := srvRateMap[nodeKey(e.target, e.targetNamespace)]; ok && targetRate > 0 {
+			if targetRate := srvRateMap[b.nodeKey(e.target, e.targetNamespace)]; targetRate > 0 {
 				e.rate = targetRate
 				e.rateSource = models.SourceEstimated
-			} else if srcRate, ok := srvRateMap[nodeKey(e.source, e.sourceNamespace)]; ok && srcRate > 0 {
+			} else if srcRate := srvRateMap[b.nodeKey(e.source, e.sourceNamespace)]; srcRate > 0 {
 				e.rate = srcRate
 				e.rateSource = models.SourceEstimated
 			}
 		}
 
-		// Only retain edges whose source and target exist in our inventory
-		if _, srcExists := nodeMap[e.source]; !srcExists {
-			e.source = ensureTopologyNode(nodeMap, e.source, e.sourceNamespace, namespace, svcProtocols)
+		if _, exists := b.nodeMap[e.source]; !exists {
+			e.source = ensureTopologyNode(b.nodeMap, e.source, e.sourceNamespace, b.namespace, b.svcProtocols)
 		}
-		if _, dstExists := nodeMap[e.target]; !dstExists {
-			e.target = ensureTopologyNode(nodeMap, e.target, e.targetNamespace, namespace, svcProtocols)
+		if _, exists := b.nodeMap[e.target]; !exists {
+			e.target = ensureTopologyNode(b.nodeMap, e.target, e.targetNamespace, b.namespace, b.svcProtocols)
 		}
 
-		// Dynamically resolve protocol from Kubernetes declared service ports if still unset
 		if e.protocol == "" {
-			if p, ok := svcProtocols[e.target]; ok && p != "" {
-				e.protocol = p
-			} else if p, ok := svcProtocols[e.source]; ok && p != "" {
-				e.protocol = p
-			} else {
-				e.protocol = "TCP"
-			}
+			e.protocol = firstNonEmpty(b.svcProtocols[e.target], b.svcProtocols[e.source], "TCP")
 		}
 
 		edges = append(edges, models.Edge{
-			ID:            fmt.Sprintf("e%d", edgeID),
 			Source:        e.source,
 			Target:        e.target,
 			Protocol:      e.protocol,
@@ -464,8 +321,77 @@ func (s *TopologyService) buildEdges(
 			RateSource:    e.rateSource,
 			LatencySource: e.latencySource,
 		})
-		edgeID++
 	}
 
-	return edges, serverLatencies, nil
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].Source != edges[j].Source {
+			return edges[i].Source < edges[j].Source
+		}
+		if edges[i].Target != edges[j].Target {
+			return edges[i].Target < edges[j].Target
+		}
+		if edges[i].Protocol != edges[j].Protocol {
+			return edges[i].Protocol < edges[j].Protocol
+		}
+		if edges[i].Rate != edges[j].Rate {
+			return edges[i].Rate < edges[j].Rate
+		}
+		return edges[i].BytesRate < edges[j].BytesRate
+	})
+
+	usedIDs := make(map[string]int, len(edges))
+	for i := range edges {
+		baseID := deterministicEdgeID(edges[i].Source, edges[i].Target)
+		id := baseID
+		if count := usedIDs[baseID]; count > 0 {
+			id = fmt.Sprintf("%s-%d", baseID, count)
+		}
+		usedIDs[baseID]++
+		edges[i].ID = id
+	}
+
+	return edges
+}
+
+func (s *TopologyService) buildEdges(
+	ctx context.Context,
+	namespace, window string,
+	ipToService map[string]string,
+	svcProtocols map[string]string,
+	nodeMap map[string]models.Node,
+) ([]models.Edge, map[string]float64, error) {
+	if s.promClient == nil {
+		return nil, map[string]float64{}, nil
+	}
+	tel, err := s.promClient.FetchEdgeTelemetry(ctx, namespace, window)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	b := newEdgeBuilder(namespace, ipToService, svcProtocols, nodeMap)
+
+	// Layer 1: L7 Outbound Client Metrics (HTTP, gRPC)
+	b.addClientRates(tel.HTTPClientRates, "HTTP/1.1", false, false)
+	b.addClientRates(tel.RPCClientRates, "gRPC", true, true)
+
+	// Layer 2: eBPF Network Flow Metrics (TCP, RESP, DBs, uninstrumented clients)
+	b.processFlows(tel.InboundFlows)
+	b.processFlows(tel.OutboundFlows)
+
+	// Layer 1: DB/cache client metrics (only measured source for datastores;
+	// db_server_* histograms mis-pair operations on persistent connections).
+	b.addClientRates(tel.DBClientRates, "", false, false)
+	b.addClientLatencies(tel.DBClientLatencies, models.SourceClientObserved, false)
+
+	// Client edge latency and error rate
+	b.addClientLatencies(tel.RPCEdgeLatencies, models.SourceMetrics, true)
+	b.applyClientErrors(tel.RPCEdgeErrors)
+
+	// Server latencies (HTTP and gRPC) + server-level client latency fallback
+	b.applyServerLatencies(tel.HTTPServerLatencies)
+	b.applyServerLatencies(tel.RPCServerLatencies)
+	b.applyServerLatencyFallback(tel.ClientLatencyByServer)
+
+	srvRateMap := b.buildServerRateMap(tel.ServerRates)
+	return b.finalizeEdges(srvRateMap), b.serverLatencies, nil
 }

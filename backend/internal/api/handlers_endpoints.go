@@ -1,13 +1,13 @@
 package api
 
 import (
-	"encoding/json"
-	"github.com/gin-gonic/gin"
-	prometheus "github.com/kubevision/backend/internal/clients/prometheus"
-	"github.com/kubevision/backend/models"
 	"log/slog"
 	"net/http"
 	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/kubevision/backend/internal/clients/prometheus"
+	"github.com/kubevision/backend/models"
 )
 
 func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
@@ -26,23 +26,7 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 	}
 
 	endpointMap := make(map[string]*models.Endpoint)
-	getEndpoint := func(r metricEntry) *models.Endpoint {
-		// HTTP endpoints are keyed by route+verb; gRPC methods carry
-		// rpc_method ("/pkg.Service/Method"); datastore operations carry
-		// db_operation_name ("GET", "SET", "CLIENT", ...).
-		path := r.Metric["http_route"]
-		method := r.Metric["http_request_method"]
-		if path == "" {
-			path = r.Metric["rpc_method"]
-		}
-		if method == "" {
-			method = "RPC"
-		}
-		if op := r.Metric["db_operation_name"]; op != "" {
-			path = op
-			method = "DB"
-		}
-		// Non-Go gRPC clients export the semconv placeholder method.
+	ensureEndpoint := func(path, method string) *models.Endpoint {
 		if path == "_OTHER" {
 			path = "(method not captured)"
 		}
@@ -53,6 +37,20 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 			endpointMap[key] = ep
 		}
 		return ep
+	}
+	endpointForMetric := func(r prometheus.VectorResult) *models.Endpoint {
+		if op := r.Metric["db_operation_name"]; op != "" {
+			return ensureEndpoint(op, "DB")
+		}
+		path := r.Metric["http_route"]
+		method := r.Metric["http_request_method"]
+		if path == "" {
+			path = r.Metric["rpc_method"]
+		}
+		if method == "" {
+			method = "RPC"
+		}
+		return ensureEndpoint(path, method)
 	}
 
 	var knownServices map[string]string
@@ -68,117 +66,84 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 	}
 
 	if h.promClient != nil {
-		reqCtx := c.Request.Context()
-		quantiles := []struct {
-			q     string
-			get   func(ep *models.Endpoint) float64
-			field func(ep *models.Endpoint, v float64)
-		}{
-			{"0.5", func(ep *models.Endpoint) float64 { return ep.LatencyP50 }, func(ep *models.Endpoint, v float64) { ep.LatencyP50 = v }},
-			{"0.95", func(ep *models.Endpoint) float64 { return ep.LatencyP95 }, func(ep *models.Endpoint, v float64) { ep.LatencyP95 = v }},
-			{"0.99", func(ep *models.Endpoint) float64 { return ep.LatencyP99 }, func(ep *models.Endpoint, v float64) { ep.LatencyP99 = v }},
-		}
+		tel, _ := h.promClient.FetchEndpointTelemetry(c.Request.Context(), namespace, name, window, knownServices)
 
-		// Execute all independent PromQL queries concurrently:
-		// 0..5 = rates & errors (HTTP, RPC, DB); 6..14 = 3 quantiles x (HTTP, RPC, DB).
-		queries := make([]func() (json.RawMessage, error), 0, 6+len(quantiles)*3)
-		queries = append(queries,
-			func() (json.RawMessage, error) { return h.promClient.GetEndpointMetrics(reqCtx, namespace, name, window) },
-			func() (json.RawMessage, error) {
-				return h.promClient.GetEndpointRPCMetrics(reqCtx, namespace, name, window, knownServices)
-			},
-			func() (json.RawMessage, error) { return h.promClient.GetEndpointErrors(reqCtx, namespace, name, window) },
-			func() (json.RawMessage, error) {
-				return h.promClient.GetEndpointRPCErrors(reqCtx, namespace, name, window, knownServices)
-			},
-			func() (json.RawMessage, error) { return h.promClient.GetEndpointDBMetrics(reqCtx, namespace, name, window) },
-			func() (json.RawMessage, error) { return h.promClient.GetEndpointDBErrors(reqCtx, namespace, name, window) },
-		)
-		for _, q := range quantiles {
-			qVal := q.q
-			queries = append(queries,
-				func() (json.RawMessage, error) {
-					return h.promClient.GetEndpointLatency(reqCtx, namespace, name, window, qVal)
-				},
-				func() (json.RawMessage, error) {
-					return h.promClient.GetEndpointRPCLatency(reqCtx, namespace, name, window, qVal)
-				},
-				func() (json.RawMessage, error) {
-					return h.promClient.GetEndpointDBLatency(reqCtx, namespace, name, window, qVal)
-				},
-			)
-		}
-		results := prometheus.FetchParallel(queries...)
-
-		// 1. HTTP request rate
-		for _, r := range parseMetricEntries(results[0]) {
-			ep := getEndpoint(r)
-			ep.Rate += entryValue(r)
+		for _, r := range tel.HTTPRates {
+			ep := endpointForMetric(r)
+			ep.Rate += r.FloatValue()
 			if ep.Rate > 0 {
 				ep.RateSource = models.SourceMetrics
 			}
 		}
-		// 2. gRPC call rate
-		for _, r := range parseMetricEntries(results[1]) {
-			ep := getEndpoint(r)
-			ep.Rate += entryValue(r)
+		for method, rate := range tel.RPCRates {
+			ep := ensureEndpoint(method, "RPC")
+			ep.Rate += rate
 			if ep.Rate > 0 {
 				ep.RateSource = models.SourceMetrics
 			}
 		}
-		// 3. Error rates (HTTP & RPC)
-		for _, r := range parseMetricEntries(results[2]) {
-			ep := getEndpoint(r)
-			ep.ErrorRate = entryValue(r)
+		for _, r := range tel.HTTPErrors {
+			ep := endpointForMetric(r)
+			ep.ErrorRate = r.FloatValue()
 			ep.ErrorRateSource = models.SourceMetrics
 		}
-		for _, r := range parseMetricEntries(results[3]) {
-			ep := getEndpoint(r)
-			ep.ErrorRate += entryValue(r)
+		for method, ratio := range tel.RPCErrors {
+			ep := ensureEndpoint(method, "RPC")
+			ep.ErrorRate += ratio
 			ep.ErrorRateSource = models.SourceMetrics
 		}
-		// 3b. Datastore operations (client-observed)
-		for _, r := range parseMetricEntries(results[4]) {
-			ep := getEndpoint(r)
-			ep.Rate += entryValue(r)
+		for _, r := range tel.DBRates {
+			ep := endpointForMetric(r)
+			ep.Rate += r.FloatValue()
 			if ep.Rate > 0 {
 				ep.RateSource = models.SourceClientObserved
 			}
 		}
-		for _, r := range parseMetricEntries(results[5]) {
-			ep := getEndpoint(r)
-			if v := entryValue(r); v > 0 {
+		for _, r := range tel.DBErrors {
+			ep := endpointForMetric(r)
+			if v := r.FloatValue(); v > 0 {
 				ep.ErrorRate = v
 				ep.ErrorRateSource = models.SourceClientObserved
 			}
 		}
-		// 4. Latency quantiles
-		for i, q := range quantiles {
-			base := 6 + i*3
-			for _, r := range parseMetricEntries(results[base]) {
-				ep := getEndpoint(r)
-				if v := entryValue(r); v > 0 {
-					q.field(ep, v)
+
+		quantileAccessors := map[string]struct {
+			get func(*models.Endpoint) float64
+			set func(*models.Endpoint, float64)
+		}{
+			"0.5":  {func(ep *models.Endpoint) float64 { return ep.LatencyP50 }, func(ep *models.Endpoint, v float64) { ep.LatencyP50 = v }},
+			"0.95": {func(ep *models.Endpoint) float64 { return ep.LatencyP95 }, func(ep *models.Endpoint, v float64) { ep.LatencyP95 = v }},
+			"0.99": {func(ep *models.Endpoint) float64 { return ep.LatencyP99 }, func(ep *models.Endpoint, v float64) { ep.LatencyP99 = v }},
+		}
+		for _, qs := range tel.Quantiles {
+			acc, ok := quantileAccessors[qs.Quantile]
+			if !ok {
+				continue
+			}
+			for _, r := range qs.HTTP {
+				ep := endpointForMetric(r)
+				if v := r.FloatValue(); v > 0 {
+					acc.set(ep, v)
 					ep.LatencySource = models.SourceMetrics
 				}
 			}
-			for _, r := range parseMetricEntries(results[base+1]) {
+			for _, r := range qs.RPC {
 				if resolved := prometheus.ResolveRPCTarget(name, r.Metric["rpc_method"], knownServices); !strings.EqualFold(resolved, name) {
 					continue
 				}
-				ep := getEndpoint(r)
-				if q.get(ep) == 0 {
-					if v := entryValue(r); v > 0 {
-						q.field(ep, v)
+				ep := endpointForMetric(r)
+				if acc.get(ep) == 0 {
+					if v := r.FloatValue(); v > 0 {
+						acc.set(ep, v)
 						ep.LatencySource = models.SourceMetrics
 					}
 				}
 			}
-			for _, r := range parseMetricEntries(results[base+2]) {
-				ep := getEndpoint(r)
-				if q.get(ep) == 0 {
-					if v := entryValue(r); v > 0 {
-						q.field(ep, v)
+			for _, r := range qs.DB {
+				ep := endpointForMetric(r)
+				if acc.get(ep) == 0 {
+					if v := r.FloatValue(); v > 0 {
+						acc.set(ep, v)
 						ep.LatencySource = models.SourceClientObserved
 					}
 				}
@@ -186,7 +151,6 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 		}
 	}
 
-	// 5. Strict filter: drop any residual health check or trace export operations
 	endpoints := make([]models.Endpoint, 0, len(endpointMap))
 	for _, ep := range endpointMap {
 		lowerPath := strings.ToLower(ep.Path)
@@ -196,7 +160,6 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 		endpoints = append(endpoints, *ep)
 	}
 
-	// 6. If no active traffic observed in window, dynamically query Kubernetes service ports
 	if len(endpoints) == 0 && h.k8sClient != nil {
 		if declared, err := h.k8sClient.GetDeclaredServiceEndpoints(c.Request.Context(), namespace, name); err == nil && len(declared) > 0 {
 			endpoints = declared

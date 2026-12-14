@@ -7,6 +7,7 @@ import {
   Save,
   Activity,
   Layers,
+  Loader2,
 } from 'lucide-react';
 
 type ThresholdTone = 'warn' | 'crit';
@@ -140,7 +141,7 @@ const ThresholdControl: React.FC<ThresholdControlProps> = ({
           onKeyDown={(e) => {
             if (e.key === 'Enter') e.currentTarget.blur();
           }}
-          className="w-24 bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-right font-mono text-xs text-slate-200 focus:outline-none focus:border-cyan-500"
+          className="w-24 bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-right font-mono tabular-nums text-xs text-slate-200 focus:border-cyan-500"
         />
         <span className="text-[10px] font-mono text-slate-400">{withUnit(max)}</span>
       </div>
@@ -155,7 +156,7 @@ export const SettingsView: React.FC = () => {
   if (!config) {
     return (
       <div className="p-12 flex justify-center">
-        <LoadingSpinner message="Loading configuration from BadgerDB..." />
+        <LoadingSpinner message="Loading configuration from BadgerDB…" />
       </div>
     );
   }
@@ -249,7 +250,7 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
         <div className="flex items-center gap-2 border-b border-slate-800 pb-2 text-xs font-medium">
           <button
             onClick={() => setActiveTab('thresholds')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-md transition-colors ${
+            className={`btn-press flex items-center gap-2 px-4 py-2 rounded-md ${
               activeTab === 'thresholds'
                 ? 'bg-slate-800 text-cyan-400 font-semibold border border-slate-700'
                 : 'text-slate-400 hover:text-slate-200'
@@ -261,7 +262,7 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
 
           <button
             onClick={() => setActiveTab('display')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-md transition-colors ${
+            className={`btn-press flex items-center gap-2 px-4 py-2 rounded-md ${
               activeTab === 'display'
                 ? 'bg-slate-800 text-cyan-400 font-semibold border border-slate-700'
                 : 'text-slate-400 hover:text-slate-200'
@@ -479,10 +480,14 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
           <button
             onClick={handleSave}
             disabled={saving || !isDirty || thresholdErrors.length > 0}
-            className="flex items-center gap-2 px-4 py-2 rounded-md bg-cyan-500 text-slate-950 font-bold text-xs transition-colors enabled:hover:bg-cyan-400 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed"
+            className={`btn-press flex items-center gap-2 px-4 py-2 rounded-md font-bold text-xs ${
+              saving || !isDirty || thresholdErrors.length > 0
+                ? 'bg-slate-800 text-slate-400 cursor-not-allowed'
+                : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
+            }`}
           >
-            <Save className={`w-4 h-4 ${saving ? 'animate-spin' : ''}`} />
-            <span>{saving ? 'Saving...' : 'Save Changes'}</span>
+            {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+            <span>{saving ? 'Saving…' : 'Save Changes'}</span>
           </button>
         </div>
       </div>

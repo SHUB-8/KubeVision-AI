@@ -7,7 +7,15 @@ import { api } from '../../services/api';
 import { useApp } from '../../context/useApp';
 import { formatNs, formatAge } from '../../lib/format';
 import { serviceStep } from '../../lib/serviceColor';
-import { traceStartNs, isFailingSpan, computeTimelineLayout, findSpanBaseline } from '../../lib/trace';
+import {
+  traceStartNs,
+  isFailingSpan,
+  computeTimelineLayout,
+  computeSpanBaselineOverlay,
+  findSpanBaseline,
+  buildSpanTree,
+  filterVisibleWaterfallRows,
+} from '../../lib/trace';
 import { analyzeCascade } from '../../lib/cascade';
 import {
   ArrowLeft,
@@ -125,175 +133,16 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
   };
 
   // Build parent-child tree hierarchy, chronological DFS ordering & Clock Skew Adjustment
-  const { hierarchicalSpans, minStart, totalDurationNs, rawWindowNs, childrenCount, rootSpan } = useMemo(() => {
-    const spans = trace.spans ?? [];
-    if (spans.length === 0) {
-      return {
-        hierarchicalSpans: [] as { span: Span; depth: number; adjustedStartTime: number; adjustedDuration: number }[],
-        minStart: 0,
-        totalDurationNs: 1,
-        rawWindowNs: 1,
-        childrenCount: new Map<string, number>(),
-        rootSpan: null as Span | null,
-      };
-    }
+  const { hierarchicalSpans, minStart, totalDurationNs, rawWindowNs, childrenMap, childrenCount, rootSpan } = useMemo(
+    () => buildSpanTree(trace),
+    [trace]
+  );
 
-    const spanMap = new Map<string, Span>();
-    const childrenMap = new Map<string, Span[]>();
-
-    for (const span of spans) {
-      spanMap.set(span.spanId, span);
-      if (span.parentSpanId) {
-        const list = childrenMap.get(span.parentSpanId) || [];
-        list.push(span);
-        childrenMap.set(span.parentSpanId, list);
-      }
-    }
-
-    // Sort children chronologically by raw start time
-    for (const [, children] of childrenMap) {
-      children.sort((a, b) => a.startTime - b.startTime);
-    }
-
-    // Identify root spans: either parentSpanId is absent, or parent does not exist in this trace
-    const roots: Span[] = [];
-    for (const span of spans) {
-      if (!span.parentSpanId || !spanMap.has(span.parentSpanId)) {
-        roots.push(span);
-      }
-    }
-
-    roots.sort((a, b) => a.startTime - b.startTime);
-
-    // Depth-first traversal with Jaeger-style Clock Skew Adjustment:
-    // A child span (e.g. server RPC) cannot start before its caller (client RPC)
-    // or finish after its caller. If clock skew or timestamp precision truncation
-    // (such as Node.js millisecond truncation vs Go nanoseconds) causes
-    // child.startTime < parent.startTime, clamp the child's timeline within parent window.
-    interface RenderSpanItem {
-      span: Span;
-      depth: number;
-      adjustedStartTime: number;
-      adjustedDuration: number;
-    }
-
-    const result: RenderSpanItem[] = [];
-    const visited = new Set<string>();
-
-    let min = spans[0].startTime;
-    let max = spans[0].startTime + (spans[0].duration || 250_000);
-
-    function dfs(
-      current: Span,
-      depth: number,
-      parentStart?: number
-    ) {
-      if (visited.has(current.spanId)) return;
-      visited.add(current.spanId);
-
-      let adjStart = current.startTime;
-      let adjDur = current.duration > 0 ? current.duration : 250_000;
-
-      // Clock Skew Adjustment against parent span boundaries: a child span
-      // cannot START before its caller. When a parent's clock disagrees
-      // (or the exporter truncated precision), shift the child forward so
-      // the tree rows stay inside their parent's window.
-      if (parentStart !== undefined) {
-        if (adjStart < parentStart) {
-          adjStart = parentStart;
-        }
-      }
-
-      if (adjStart < min) min = adjStart;
-      const end = adjStart + adjDur;
-      if (end > max) max = end;
-
-      result.push({
-        span: current,
-        depth,
-        adjustedStartTime: adjStart,
-        adjustedDuration: adjDur,
-      });
-
-      const children = childrenMap.get(current.spanId) || [];
-      for (const child of children) {
-        dfs(child, depth + 1, adjStart);
-      }
-    }
-
-    for (const root of roots) {
-      dfs(root, 0);
-    }
-
-    for (const span of spans) {
-      if (!visited.has(span.spanId)) {
-        dfs(span, 0);
-      }
-    }
-
-    const diff = Math.max(max - min, 1_000_000);
-
-    // Header figures must describe the trace AS RECORDED, not the adjusted
-    // layout: clamping for the tree can compress children into their caller's
-    // window, which is what made the header read "15.1 ms" for a trace whose
-    // spans plainly extended a few seconds.
-    let rawMinStart = min;
-    let rawMaxEnd = max;
-    for (const span of spans) {
-      rawMinStart = Math.min(rawMinStart, span.startTime);
-      rawMaxEnd = Math.max(rawMaxEnd, span.startTime + (span.duration || 0));
-    }
-    const rawWindowNs = Math.max(rawMaxEnd - rawMinStart, 1_000_000);
-
-    const counts = new Map<string, number>();
-    for (const [parent] of childrenMap) {
-      counts.set(parent, (childrenMap.get(parent) || []).length);
-    }
-
-    return {
-      hierarchicalSpans: result,
-      minStart: min,
-      maxEnd: max,
-      totalDurationNs: diff,
-      rawWindowNs,
-      childrenCount: counts,
-      // First root in start order: the detail API omits the trace-level names,
-      // so the header falls back to what the root span itself recorded.
-      rootSpan: roots[0] ?? null,
-    };
-  }, [trace]);
-
-  // Rows currently visible under the collapsed-subtree state: a collapsed span
-  // renders its own row and hides everything beneath it. Guard against parent
-  // cycles in eBPF/inferred traces so collapsing never recurses infinitely.
-  const visibleRows = useMemo(() => {
-    const childrenByParent = new Map<string, Span[]>();
-    for (const s of trace.spans ?? []) {
-      if (!s.parentSpanId) continue;
-      const list = childrenByParent.get(s.parentSpanId) ?? [];
-      list.push(s);
-      childrenByParent.set(s.parentSpanId, list);
-    }
-
-    const hidden = new Set<string>();
-    const visited = new Set<string>();
-    const hideDescendants = (rootId: string) => {
-      const stack = [...(childrenByParent.get(rootId) ?? [])];
-      while (stack.length > 0) {
-        const child = stack.pop()!;
-        if (child.spanId === rootId || visited.has(child.spanId)) continue;
-        visited.add(child.spanId);
-        hidden.add(child.spanId);
-        const grandchildren = childrenByParent.get(child.spanId);
-        if (grandchildren) stack.push(...grandchildren);
-      }
-    };
-    for (const id of collapsedIds) {
-      visited.add(id);
-      hideDescendants(id);
-    }
-    return hierarchicalSpans.filter((row) => !hidden.has(row.span.spanId));
-  }, [hierarchicalSpans, collapsedIds, trace]);
+  // Rows currently visible under the collapsed-subtree state with parent cycle protection.
+  const visibleRows = useMemo(
+    () => filterVisibleWaterfallRows(hierarchicalSpans, childrenMap, collapsedIds),
+    [hierarchicalSpans, childrenMap, collapsedIds]
+  );
 
   // Header duration = the recorded window (earliest span start to latest span
   // end), NOT the adjusted layout extent: async fire-and-forget spans can
@@ -587,7 +436,7 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
               {hasAnyBaselines && (
                 <span
                   className="flex items-center gap-1.5"
-                  title="Dashed cyan marker inside a span bar shows that service/endpoint's historical P95 baseline from BadgerDB."
+                  title="Dashed cyan marker shows that endpoint's BadgerDB P95 baseline when it falls inside this trace window (skipped for spans <= 5 ms min-bucket floor and off-chart P95s)."
                 >
                   <span className="inline-block w-0.5 h-3 border-l border-dashed border-cyan-300 shrink-0" />
                   <span>baseline p95</span>
@@ -639,17 +488,27 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
               const leftPercent = clamp01((f0 - eff.start) / viewDenom) * 100;
               const rightPercent = clamp01((f1 - eff.start) / viewDenom) * 100;
               const widthPercent = rightPercent - leftPercent;
-              const baselineMatch = showBaselines ? findSpanBaseline(span, baselinesByService[span.serviceName]) : null;
-              const p95Ns = baselineMatch?.p95Ns;
-              const p95Ratio = p95Ns && p95Ns > 0 ? span.duration / p95Ns : undefined;
-              let baselineMarkerPercent: number | null = null;
-              if (p95Ns && p95Ns > 0) {
-                const bf = rawTimeline.mapNsToFrac(adjustedStartTime + p95Ns);
-                const bp = ((bf - eff.start) / viewDenom) * 100;
-                if (bp >= 0 && bp <= 100) {
-                  baselineMarkerPercent = bp;
-                }
-              }
+              const baselineOverlay = showBaselines
+                ? computeSpanBaselineOverlay(
+                    span,
+                    adjustedStartTime,
+                    minStart,
+                    totalDurationNs,
+                    eff.start,
+                    viewDenom,
+                    rawTimeline.mapNsToFrac,
+                    baselinesByService[span.serviceName]
+                  )
+                : null;
+              const baselineMarkerPercent = baselineOverlay?.markerPercent ?? null;
+              const p95Ratio = baselineOverlay?.ratio;
+              const baselineDurationTitle = baselineOverlay
+                ? baselineOverlay.isMinBucketFloor
+                  ? `${formatNs(span.duration)} · Baseline P95 (${baselineOverlay.endpoint}): ≤ ${formatNs(baselineOverlay.thresholdNs)} (5 ms min bucket)`
+                  : `${formatNs(span.duration)} · Baseline P95 (${baselineOverlay.endpoint}): ${formatNs(baselineOverlay.p95Ns)}${
+                      baselineOverlay.inTraceWindow ? '' : ' (beyond trace window)'
+                    }`
+                : undefined;
               const sColor = getServiceColor(span.serviceName);
               const isError = isFailingSpan(span);
               // Only the span where the failure started gets full rose; the
@@ -668,6 +527,9 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
               const inView = widthPercent > 0.05;
               const labelAfter = endPercent <= 80;
               const labelInside = !labelAfter && widthPercent >= 12;
+              const showInlineBaseline =
+                baselineOverlay !== null &&
+                (labelAfter || (labelInside && widthPercent >= 28) || (!labelInside && leftPercent >= 25));
 
               return (
                 <div
@@ -778,18 +640,22 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                           width: `${widthPercent}%`,
                           minWidth: 2,
                         }}
-                        className={`absolute h-4 rounded-md shadow-sm transition-all duration-150 ${
+                        className={`absolute h-4 rounded-md shadow-sm transition-[opacity,filter] duration-150 kv-hover-brighten ${
                           isError ? errorFill : sColor.bar
-                        } group-hover:brightness-125 opacity-90`}
+                        } opacity-90`}
                       />
                     )}
 
                     {/* Historical P95 baseline tick */}
-                    {inView && baselineMarkerPercent !== null && (
+                    {inView && baselineOverlay && baselineMarkerPercent !== null && (
                       <div
                         style={{ left: `${baselineMarkerPercent}%` }}
                         className="absolute top-1 bottom-1 w-0 border-l-2 border-dashed border-cyan-300/90 pointer-events-none"
-                        title={`Baseline P95 (${baselineMatch?.endpoint || '/'}): ${formatNs(p95Ns!)}`}
+                        title={
+                          baselineOverlay.isMinBucketFloor
+                            ? `Baseline P95 ceiling (${baselineOverlay.endpoint}): ≤ ${formatNs(baselineOverlay.thresholdNs)} (5 ms min bucket)`
+                            : `Baseline P95 (${baselineOverlay.endpoint}): ${formatNs(baselineOverlay.p95Ns)}`
+                        }
                       />
                     )}
 
@@ -803,21 +669,39 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                               ? { right: `${100 - endPercent}%`, paddingRight: 8 }
                               : { right: `${100 - leftPercent}%`, paddingRight: 8 }
                         }
+                        title={baselineDurationTitle}
                         className={`absolute flex items-center gap-1.5 text-[10px] font-mono whitespace-nowrap ${
                           labelInside ? 'text-white font-medium' : 'text-slate-400'
                         }`}
                       >
                         <span>{formatNs(span.duration)}</span>
-                        {p95Ratio !== undefined && p95Ratio >= 1.5 && (
+                        {showInlineBaseline && baselineOverlay && (
+                          <span
+                            className={`text-[9px] tabular-nums ${
+                              labelInside ? 'text-cyan-100/80' : 'text-cyan-300/75'
+                            }`}
+                          >
+                            {baselineOverlay.isMinBucketFloor
+                              ? '· p95 ≤5 ms'
+                              : `· p95 ${formatNs(baselineOverlay.p95Ns)}${baselineOverlay.inTraceWindow ? '' : ' →'}`}
+                          </span>
+                        )}
+                        {baselineOverlay && p95Ratio !== undefined && p95Ratio >= 1.5 && (
                           <span
                             className={`px-1 rounded-sm text-[9px] font-semibold ${
                               p95Ratio >= 3
                                 ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                                 : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                             }`}
-                            title={`Span duration (${formatNs(span.duration)}) vs baseline P95 (${formatNs(p95Ns!)}) for ${baselineMatch?.endpoint || '/'}`}
+                            title={
+                              baselineOverlay.isMinBucketFloor
+                                ? `Span duration (${formatNs(span.duration)}) vs ≤ ${formatNs(baselineOverlay.thresholdNs)} min-bucket P95 ceiling for ${baselineOverlay.endpoint}`
+                                : `Span duration (${formatNs(span.duration)}) vs baseline P95 (${formatNs(baselineOverlay.p95Ns)}) for ${baselineOverlay.endpoint}`
+                            }
                           >
-                            {p95Ratio.toFixed(1)}× p95
+                            {baselineOverlay.isMinBucketFloor
+                              ? `≥${p95Ratio.toFixed(1)}× <5ms`
+                              : `${p95Ratio.toFixed(1)}× p95`}
                           </span>
                         )}
                       </span>
@@ -837,6 +721,7 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
       {selectedSpan && (
         <SpanDetail
           span={selectedSpan}
+          baseline={findSpanBaseline(selectedSpan, baselinesByService[selectedSpan.serviceName])}
           onClose={() => setSelectedSpan(null)}
           cascadeRole={cascade.roles.get(selectedSpan.spanId)}
           origin={cascade.origin}

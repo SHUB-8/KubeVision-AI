@@ -1,9 +1,15 @@
 package services
 
 import (
+	"context"
+	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/models"
 )
 
@@ -33,41 +39,7 @@ func TestNodeLatencyPrefersServerSideMetrics(t *testing.T) {
 		"frontend": 0.0185, // 18.5 ms measured server-side
 	}
 
-	var totalInboundRate float64
-	var weightedLatencySum float64
-	var totalLatencyRate float64
-	var totalErrors float64
-	rateSource := ""
-	latencySource := ""
-
-	for _, e := range edges {
-		if e.Target == node.ID {
-			totalInboundRate += e.Rate
-			if e.Rate > 0 {
-				rateSource = weakerSource(rateSource, e.RateSource)
-			}
-			if e.LatencyP95 > 0 && e.Rate > 0 {
-				weightedLatencySum += e.LatencyP95 * e.Rate
-				totalLatencyRate += e.Rate
-				latencySource = weakerSource(latencySource, e.LatencySource)
-			}
-			totalErrors += e.ErrorRate * e.Rate
-		}
-	}
-
-	if totalInboundRate > 0 {
-		node.Rate = totalInboundRate
-		node.RateSource = rateSource
-		node.ErrorRate = totalErrors / totalInboundRate
-
-		if sLat, ok := serverLatencies[node.ID]; ok && sLat > 0 {
-			node.LatencyP95 = sLat
-			node.LatencySource = models.SourceMetrics
-		} else if totalLatencyRate > 0 {
-			node.LatencyP95 = weightedLatencySum / totalLatencyRate
-			node.LatencySource = latencySource
-		}
-	}
+	node = AggregateNodeFromEdges(node, edges, serverLatencies)
 
 	if math.Abs(node.LatencyP95-0.0185) > 1e-4 {
 		t.Fatalf("expected node latency to equal server-side latency 0.0185s (18.5ms), got %f", node.LatencyP95)
@@ -100,53 +72,8 @@ func TestNodeLatencyWeightedFallbackWhenServerMetricsAbsent(t *testing.T) {
 	}
 	serverLatencies := map[string]float64{} // No server metrics
 
-	var totalInboundRate float64
-	var weightedLatencySum float64
-	var totalLatencyRate float64
-	var totalErrors float64
-	rateSource := ""
-	latencySource := ""
+	node = AggregateNodeFromEdges(node, edges, serverLatencies)
 
-	for _, e := range edges {
-		if e.Target == node.ID {
-			totalInboundRate += e.Rate
-			if e.Rate > 0 {
-				rateSource = weakerSource(rateSource, e.RateSource)
-			}
-			if e.LatencyP95 > 0 && e.Rate > 0 {
-				weightedLatencySum += e.LatencyP95 * e.Rate
-				totalLatencyRate += e.Rate
-				latencySource = weakerSource(latencySource, e.LatencySource)
-			}
-			totalErrors += e.ErrorRate * e.Rate
-		}
-	}
-
-	if totalInboundRate > 0 {
-		node.Rate = totalInboundRate
-		node.RateSource = rateSource
-		node.ErrorRate = totalErrors / totalInboundRate
-
-		sLat, hasServer := serverLatencies[node.ID]
-		weightedCallerLat := 0.0
-		if totalLatencyRate > 0 {
-			weightedCallerLat = weightedLatencySum / totalLatencyRate
-		}
-
-		if hasServer && sLat > 0 && !(sLat >= 10.0 && weightedCallerLat > 0 && weightedCallerLat < 5.0) {
-			node.LatencyP95 = sLat
-			node.LatencySource = models.SourceMetrics
-		} else if weightedCallerLat > 0 {
-			node.LatencyP95 = weightedCallerLat
-			node.LatencySource = latencySource
-		} else if hasServer && sLat > 0 {
-			node.LatencyP95 = sLat
-			node.LatencySource = models.SourceMetrics
-		}
-	}
-
-	// Expected: (100 * 0.005 + 0.1 * 10.0) / 100.1 = (0.5 + 1.0) / 100.1 = 0.01498s (~15ms)
-	// Under the old max() bug, this would have been 10.0s (10000ms)!
 	if node.LatencyP95 >= 1.0 {
 		t.Fatalf("expected rate-weighted latency (~0.015s), but got unweighted max skew: %f", node.LatencyP95)
 	}
@@ -175,50 +102,7 @@ func TestNodeLatencyRejects10sArtifactWhenCallersAreFast(t *testing.T) {
 		"frontend": 10.0, // Prometheus histogram 10s extrapolation peg
 	}
 
-	var totalInboundRate float64
-	var weightedLatencySum float64
-	var totalLatencyRate float64
-	var totalErrors float64
-	rateSource := ""
-	latencySource := ""
-
-	for _, e := range edges {
-		if e.Target == node.ID {
-			totalInboundRate += e.Rate
-			if e.Rate > 0 {
-				rateSource = weakerSource(rateSource, e.RateSource)
-			}
-			if e.LatencyP95 > 0 && e.Rate > 0 {
-				weightedLatencySum += e.LatencyP95 * e.Rate
-				totalLatencyRate += e.Rate
-				latencySource = weakerSource(latencySource, e.LatencySource)
-			}
-			totalErrors += e.ErrorRate * e.Rate
-		}
-	}
-
-	if totalInboundRate > 0 {
-		node.Rate = totalInboundRate
-		node.RateSource = rateSource
-		node.ErrorRate = totalErrors / totalInboundRate
-
-		sLat, hasServer := serverLatencies[node.ID]
-		weightedCallerLat := 0.0
-		if totalLatencyRate > 0 {
-			weightedCallerLat = weightedLatencySum / totalLatencyRate
-		}
-
-		if hasServer && sLat > 0 && !(sLat >= 10.0 && weightedCallerLat > 0 && weightedCallerLat < 5.0) {
-			node.LatencyP95 = sLat
-			node.LatencySource = models.SourceMetrics
-		} else if weightedCallerLat > 0 {
-			node.LatencyP95 = weightedCallerLat
-			node.LatencySource = latencySource
-		} else if hasServer && sLat > 0 {
-			node.LatencyP95 = sLat
-			node.LatencySource = models.SourceMetrics
-		}
-	}
+	node = AggregateNodeFromEdges(node, edges, serverLatencies)
 
 	if node.LatencyP95 >= 10.0 {
 		t.Fatalf("expected 10.0s artifact to be rejected, but got %f", node.LatencyP95)
@@ -244,6 +128,69 @@ func TestWeakerSourceProvenanceOrdering(t *testing.T) {
 	for _, tc := range cases {
 		if got := weakerSource(tc.a, tc.b); got != tc.want {
 			t.Errorf("weakerSource(%q, %q) = %q, want %q", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestDeterministicEdgeIDsAcrossRefreshes(t *testing.T) {
+	if got1, got2 := deterministicEdgeID("frontend", "checkoutservice"), deterministicEdgeID("frontend", "checkoutservice"); got1 != got2 || !strings.HasPrefix(got1, "e-") {
+		t.Fatalf("expected stable e- prefixed id, got %q and %q", got1, got2)
+	}
+	if deterministicEdgeID("frontend", "checkoutservice") == deterministicEdgeID("checkoutservice", "frontend") {
+		t.Fatalf("expected directional edge IDs to differ")
+	}
+
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		var res []map[string]any
+		if strings.Contains(q, "http_client_request_duration_seconds_count") {
+			res = []map[string]any{
+				{
+					"metric": map[string]string{"k8s_owner_name": "frontend", "server_address": "checkoutservice"},
+					"value":  []any{1700000000, "2.5"},
+				},
+				{
+					"metric": map[string]string{"k8s_owner_name": "frontend", "server_address": "adservice"},
+					"value":  []any{1700000000, "1.5"},
+				},
+				{
+					"metric": map[string]string{"k8s_owner_name": "checkoutservice", "server_address": "paymentservice"},
+					"value":  []any{1700000000, "0.5"},
+				},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data":   map[string]any{"resultType": "vector", "result": res},
+		})
+	}))
+	defer promSrv.Close()
+
+	svc := NewTopologyService(nil, prometheus.NewClient(promSrv.URL))
+	nodeMap := map[string]models.Node{
+		"frontend":        {ID: "frontend"},
+		"checkoutservice": {ID: "checkoutservice"},
+		"adservice":       {ID: "adservice"},
+		"paymentservice":  {ID: "paymentservice"},
+	}
+
+	var first []models.Edge
+	for i := 0; i < 10; i++ {
+		edges, _, err := svc.buildEdges(context.Background(), "boutique", "5m", map[string]string{}, map[string]string{}, nodeMap)
+		if err != nil {
+			t.Fatalf("buildEdges run %d: %v", i, err)
+		}
+		if len(edges) != 3 {
+			t.Fatalf("expected 3 edges, got %d", len(edges))
+		}
+		if i == 0 {
+			first = edges
+			continue
+		}
+		for idx := range edges {
+			if edges[idx].ID != first[idx].ID || edges[idx].Source != first[idx].Source || edges[idx].Target != first[idx].Target {
+				t.Fatalf("edge drift on run %d index %d: got %+v, want %+v", i, idx, edges[idx], first[idx])
+			}
 		}
 	}
 }

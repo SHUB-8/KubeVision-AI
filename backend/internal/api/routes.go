@@ -24,8 +24,8 @@ type RouteConfig struct {
 	AllowedOrigins     []string
 }
 
-func SetupRoutes(ctx context.Context, store *storage.Store, k8sClient *k8s.Client, promClient *prometheus.Client,
-	lokiClient *loki.Client, tempoClient *tempo.Client, config RouteConfig) *gin.Engine {
+func SetupRoutes(ctx context.Context, store *storage.Store, k8sClient k8s.Inventory, promClient prometheus.MetricsReader,
+	lokiClient *loki.Client, tempoClient tempo.TraceReader, config RouteConfig) *gin.Engine {
 
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()

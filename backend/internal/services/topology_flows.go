@@ -1,41 +1,27 @@
 package services
 
-import (
-	"encoding/json"
-	"github.com/kubevision/backend/models"
-)
-
-func (s *TopologyService) processFlows(
-	raw json.RawMessage,
-	namespace string,
-	ipToService map[string]string,
-	svcProtocols map[string]string,
-	nodeMap map[string]models.Node,
-	getOrCreate func(string, string, string, string) *edgeAccumulator,
-	edgeKey func(string, string, string, string) string,
-	edgeMap map[string]*edgeAccumulator,
-) {
-	for _, r := range parseMetricEntries(raw) {
+func (b *edgeBuilder) processFlows(entries []rawMetricEntry) {
+	for _, r := range entries {
 		srcRaw := r.Metric["k8s_src_owner_name"]
 		dstRaw := r.Metric["k8s_dst_owner_name"]
 		dir := r.Metric["direction"]
 
-		sourceNS := firstNonEmpty(r.Metric["k8s_src_namespace"], namespace)
+		sourceNS := firstNonEmpty(r.Metric["k8s_src_namespace"], b.namespace)
 		targetNS := r.Metric["k8s_dst_namespace"]
 		if srcRaw == "" || dstRaw == "" || (srcRaw == dstRaw && (targetNS == "" || sourceNS == targetNS)) {
 			continue
 		}
 
 		// Filter out infrastructure agents outside the user's workload scope
-		if isSystemWorkload(srcRaw) && r.Metric["k8s_src_namespace"] != namespace {
+		if isSystemWorkload(srcRaw) && r.Metric["k8s_src_namespace"] != b.namespace {
 			continue
 		}
-		if isSystemWorkload(dstRaw) && r.Metric["k8s_dst_namespace"] != namespace {
+		if isSystemWorkload(dstRaw) && r.Metric["k8s_dst_namespace"] != b.namespace {
 			continue
 		}
 
-		source := resolveTarget(srcRaw, ipToService)
-		target := resolveTarget(dstRaw, ipToService)
+		source := resolveTarget(srcRaw, b.ipToService)
+		target := resolveTarget(dstRaw, b.ipToService)
 		if source == "" || target == "" || (source == target && (targetNS == "" || sourceNS == targetNS)) {
 			continue
 		}
@@ -48,22 +34,21 @@ func (s *TopologyService) processFlows(
 			r.Metric["k8s_src_namespace"], r.Metric["k8s_dst_namespace"] = r.Metric["k8s_dst_namespace"], r.Metric["k8s_src_namespace"]
 		}
 
-		byteRate := parseRateValue(r.Value)
+		byteRate := r.FloatValue()
 		if dir == "response" {
 			// Response packets flow in the return direction; ignore to prevent back-edges
 			continue
 		}
 
 		if dir == "request" {
-			sourceNS := firstNonEmpty(r.Metric["k8s_src_namespace"], namespace)
+			sourceNS := firstNonEmpty(r.Metric["k8s_src_namespace"], b.namespace)
 			targetNS := r.Metric["k8s_dst_namespace"]
-			e := getOrCreate(source, target, sourceNS, targetNS)
-			setEdgeNamespaces(e, sourceNS, targetNS)
+			e := b.getOrCreate(source, target, sourceNS, targetNS)
 			e.bytesRate += byteRate
 		} else if dir == "unknown" {
 			// For raw socket flows where protocol handshake is opaque (e.g. client -> service):
-			_, dstIsSvc := svcProtocols[target]
-			_, srcIsSvc := svcProtocols[source]
+			_, dstIsSvc := b.svcProtocols[target]
+			_, srcIsSvc := b.svcProtocols[source]
 
 			var edgeSrc, edgeDst string
 			if dstIsSvc && !srcIsSvc {
@@ -75,18 +60,17 @@ func (s *TopologyService) processFlows(
 			}
 
 			// Do not override an already discovered forward edge with a reverse flow
-			edgeSourceNS := firstNonEmpty(r.Metric["k8s_src_namespace"], namespace)
+			edgeSourceNS := firstNonEmpty(r.Metric["k8s_src_namespace"], b.namespace)
 			edgeTargetNS := r.Metric["k8s_dst_namespace"]
 			if edgeSrc != source {
 				edgeSourceNS, edgeTargetNS = edgeTargetNS, edgeSourceNS
 			}
-			revKey := edgeKey(edgeDst, edgeSrc, edgeTargetNS, edgeSourceNS)
-			if _, revExists := edgeMap[revKey]; revExists {
+			revKey := b.edgeKey(edgeDst, edgeSrc, edgeTargetNS, edgeSourceNS)
+			if _, revExists := b.edgeMap[revKey]; revExists {
 				continue
 			}
 
-			e := getOrCreate(edgeSrc, edgeDst, edgeSourceNS, edgeTargetNS)
-			setEdgeNamespaces(e, edgeSourceNS, edgeTargetNS)
+			e := b.getOrCreate(edgeSrc, edgeDst, edgeSourceNS, edgeTargetNS)
 			e.bytesRate += byteRate
 		}
 	}

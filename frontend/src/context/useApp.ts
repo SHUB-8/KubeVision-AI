@@ -3,6 +3,27 @@ import type { HealthResponse, UISettings } from '../types/api';
 
 export type TabType = 'topology' | 'services' | 'traces' | 'logs' | 'events' | 'cluster' | 'incidents' | 'settings';
 
+export interface LogSeed {
+  keyword?: string;
+  pod?: string;
+  fromNs?: number;
+  toNs?: number;
+  label?: string;
+}
+
+export interface TraceSeed {
+  minDurationMs?: number;
+  status?: 'error';
+}
+
+export interface OpenLogsOptions extends LogSeed {
+  service?: string | null;
+}
+
+export interface OpenTracesOptions extends TraceSeed {
+  service?: string | null;
+}
+
 export interface ToastMessage {
   id: string;
   type: 'success' | 'error' | 'warning' | 'info';
@@ -31,24 +52,16 @@ export interface AppContextType {
   setSelectedService: (svc: string | null) => void;
   selectedTraceId: string | null;
   setSelectedTraceId: (traceId: string | null) => void;
-  // One-shot seeds for cross-view navigation with preset filters (e.g. the
-  // topology panel's "error logs" / "slow traces" actions). Consumers apply
-  // the seed once and clear it.
-  // fromNs/toNs anchor the log query to the failing span's own time: jumping
-  // from a trace that happened minutes ago must not land in the live 5m window.
-  logSeed: { keyword?: string; pod?: string; fromNs?: number; toNs?: number; label?: string } | null;
-  setLogSeed: (
-    seed: { keyword?: string; pod?: string; fromNs?: number; toNs?: number; label?: string } | null
-  ) => void;
-  traceSeed: { minDurationMs?: number; status?: 'error' } | null;
-  setTraceSeed: (seed: { minDurationMs?: number; status?: 'error' } | null) => void;
-  /** Incremented whenever the user clicks a top-level navigation tab, so active
-   *  views clear local drilldown filters and return to their default list. */
+  logSeed: LogSeed | null;
+  setLogSeed: (seed: LogSeed | null) => void;
+  traceSeed: TraceSeed | null;
+  setTraceSeed: (seed: TraceSeed | null) => void;
+  navigateTab: (tab: TabType) => void;
+  openLogs: (opts: OpenLogsOptions) => void;
+  openTraces: (opts: OpenTracesOptions) => void;
+  openServiceView: (service: string) => void;
   navResetCount: number;
   triggerNavReset: () => void;
-  /** True once the persisted config (namespace, window) has been applied.
-   *  Views gate their first fetch on this: otherwise every view fires one
-   *  request without the saved namespace and a second one right after. */
   configReady: boolean;
 }
 

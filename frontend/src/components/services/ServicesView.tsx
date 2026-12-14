@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
+import { usePolledResource } from '../../hooks/usePolledResource';
 import { Service, Endpoint, MetricSource } from '../../types/api';
 import { formatMs, formatErrorRate, formatRate } from '../../lib/format';
 import { StatusBadge } from '../common/StatusBadge';
@@ -38,11 +39,8 @@ export const ServicesView: React.FC = () => {
     timeWindow,
     refreshCount,
     config,
-    setActiveTab,
-    setSelectedService,
-    setSelectedTraceId,
-    setTraceSeed,
-    setLogSeed,
+    openLogs,
+    openTraces,
     selectedService,
     navResetCount,
     addToast,
@@ -52,9 +50,10 @@ export const ServicesView: React.FC = () => {
   const latencyWarningThreshold = config?.thresholds.latencyWarning ?? 0.5;
   const latencyCriticalThreshold = config?.thresholds.latencyCritical ?? 1.0;
 
-  const [services, setServices] = useState<Service[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
+  const { data: services, loading, error, reload: fetchServices } = usePolledResource<Service[]>(
+    (signal) => api.getServices(activeNamespace, timeWindow, signal),
+    { initialData: [], refreshCount, deps: [activeNamespace, timeWindow] }
+  );
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<'name' | 'rate' | 'latency' | 'error'>('name');
 
@@ -65,8 +64,6 @@ export const ServicesView: React.FC = () => {
   // Active baseline modal service
   const [baselineModalService, setBaselineModalService] = useState<string | null>(null);
 
-  const requestSeq = useRef(0);
-  const isFirstRender = useRef(true);
   const appliedServiceRef = useRef<string | null>(null);
   const expandedSelectedRef = useRef<string | null>(null);
   const initialNavResetRef = useRef(navResetCount);
@@ -76,36 +73,6 @@ export const ServicesView: React.FC = () => {
     initialNavResetRef.current = navResetCount;
     setSearchQuery('');
   }, [navResetCount]);
-
-  const fetchServices = async (background = false) => {
-    if (!background) setLoading(true);
-    setError(null);
-    const seq = ++requestSeq.current;
-    try {
-      const data = await api.getServices(activeNamespace, timeWindow);
-      if (seq !== requestSeq.current) return;
-      setServices(data);
-    } catch (err: any) {
-      if (seq !== requestSeq.current) return;
-      setError(err.message);
-    } finally {
-      if (seq === requestSeq.current) setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchServices();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeNamespace, timeWindow]);
-
-  useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
-    }
-    fetchServices(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshCount]);
 
   // Arriving from the topology panel's "Metrics" shortcut: narrow the list
   // to that service once, and expand its endpoints once loaded. Never snap
@@ -151,18 +118,9 @@ export const ServicesView: React.FC = () => {
     }
   };
 
-  const handleDrilldownTraces = (svcName: string) => {
-    setSelectedTraceId(null);
-    setTraceSeed(null);
-    setSelectedService(svcName);
-    setActiveTab('traces');
-  };
+  const handleDrilldownTraces = (svcName: string) => openTraces({ service: svcName });
 
-  const handleDrilldownLogs = (svcName: string) => {
-    setLogSeed(null);
-    setSelectedService(svcName);
-    setActiveTab('logs');
-  };
+  const handleDrilldownLogs = (svcName: string) => openLogs({ service: svcName });
 
   const filteredAndSortedServices = useMemo(() => {
     let list = services.filter((s) =>
@@ -237,7 +195,7 @@ export const ServicesView: React.FC = () => {
             aria-label="Search service name"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
+            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
           />
           {searchQuery && (
             <button
@@ -258,7 +216,7 @@ export const ServicesView: React.FC = () => {
             name="servicesSort"
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as any)}
-            className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
+            className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
           >
             <option value="name">Service Name (A-Z)</option>
             <option value="rate">Highest Request Rate</option>
@@ -315,7 +273,7 @@ export const ServicesView: React.FC = () => {
                     onClick={() => toggleEndpoints(svc.name)}
                     aria-expanded={isExpanded}
                     aria-label={isExpanded ? `Collapse ${svc.name} endpoints` : `Expand ${svc.name} endpoints`}
-                    className="flex items-center gap-3 md:flex-1 md:min-w-0 text-left group cursor-pointer rounded-md focus:outline-none"
+                    className="flex items-center gap-3 md:flex-1 md:min-w-0 text-left group cursor-pointer rounded-md"
                   >
                     <span className="p-1 rounded-md text-slate-400 group-hover:text-cyan-400 group-hover:bg-slate-800 transition-colors">
                       {isExpanded ? (
@@ -351,8 +309,8 @@ export const ServicesView: React.FC = () => {
 
                   {/* Middle: RED Telemetry Metrics. Fixed width on md+ keeps the
                       three columns aligned across every row. */}
-                  <div className="grid grid-cols-3 gap-4 font-mono text-xs border-y md:border-y-0 md:border-x border-slate-800 py-3 md:py-0 md:px-6 md:w-[24rem] md:shrink-0">
-                    <div>
+                  <div className="grid grid-cols-3 gap-4 font-mono tabular-nums text-xs border-y md:border-y-0 md:border-x border-slate-800 py-3 md:py-0 md:px-6 md:w-[27rem] md:shrink-0">
+                    <div className="whitespace-nowrap">
                       <span className="text-[10px] text-slate-400 uppercase tracking-wider block">
                         Rate
                       </span>
@@ -369,7 +327,7 @@ export const ServicesView: React.FC = () => {
                       </span>
                     </div>
 
-                    <div>
+                    <div className="whitespace-nowrap">
                       <span className="text-[10px] text-slate-400 uppercase tracking-wider block">
                         Error Rate
                       </span>
@@ -392,7 +350,7 @@ export const ServicesView: React.FC = () => {
                       </span>
                     </div>
 
-                    <div>
+                    <div className="whitespace-nowrap">
                       <span className="text-[10px] text-slate-400 uppercase tracking-wider block">
                         P95 Latency
                       </span>
@@ -420,7 +378,7 @@ export const ServicesView: React.FC = () => {
                   <div className="flex items-center gap-1.5 flex-wrap justify-end">
                     <button
                       onClick={() => setBaselineModalService(svc.name)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white transition"
+                      className="btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
                       title="View BadgerDB Historical Baselines"
                     >
                       <Database className="w-3.5 h-3.5 text-cyan-400" />
@@ -429,7 +387,7 @@ export const ServicesView: React.FC = () => {
 
                     <button
                       onClick={() => handleDrilldownTraces(svc.name)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white transition"
+                      className="btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
                       title="Drilldown to Tempo Traces"
                     >
                       <GitBranch className="w-3.5 h-3.5 text-cyan-400" />
@@ -438,7 +396,7 @@ export const ServicesView: React.FC = () => {
 
                     <button
                       onClick={() => handleDrilldownLogs(svc.name)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white transition"
+                      className="btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
                       title="Drilldown to Loki Logs"
                     >
                       <Terminal className="w-3.5 h-3.5 text-emerald-400" />

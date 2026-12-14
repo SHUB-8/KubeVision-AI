@@ -17,6 +17,10 @@ import {
 const BASE_URL = '/api/v1';
 const API_TOKEN_KEY = 'kubevision.apiToken';
 
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException ? err.name === 'AbortError' : (err as { name?: string })?.name === 'AbortError';
+}
+
 async function fetchMutation(input: RequestInfo | URL, init: RequestInit): Promise<Response> {
   const request = (token: string | null) => {
     const headers = new Headers(init.headers);
@@ -52,40 +56,40 @@ async function handleResponse<T>(res: Response): Promise<T> {
 }
 
 export const api = {
-  async getHealth(): Promise<HealthResponse> {
-    const res = await fetch(`${BASE_URL}/health`);
+  async getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+    const res = await fetch(`${BASE_URL}/health`, { signal });
     return handleResponse<HealthResponse>(res);
   },
 
-  async getTopology(namespace?: string, window?: string): Promise<Topology> {
+  async getTopology(namespace?: string, window?: string, signal?: AbortSignal): Promise<Topology> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
     if (window) params.set('window', window);
-    const res = await fetch(`${BASE_URL}/topology?${params.toString()}`);
+    const res = await fetch(`${BASE_URL}/topology?${params.toString()}`, { signal });
     return handleResponse<Topology>(res);
   },
 
-  async getServices(namespace?: string, window?: string): Promise<Service[]> {
+  async getServices(namespace?: string, window?: string, signal?: AbortSignal): Promise<Service[]> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
     if (window) params.set('window', window);
-    const res = await fetch(`${BASE_URL}/services?${params.toString()}`);
+    const res = await fetch(`${BASE_URL}/services?${params.toString()}`, { signal });
     return handleResponse<Service[]>(res).then((d) => d ?? []);
   },
 
-  async getServiceEndpoints(name: string, namespace?: string, window?: string): Promise<Endpoint[]> {
+  async getServiceEndpoints(name: string, namespace?: string, window?: string, signal?: AbortSignal): Promise<Endpoint[]> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
     if (window) params.set('window', window);
-    const res = await fetch(`${BASE_URL}/services/${encodeURIComponent(name)}/endpoints?${params.toString()}`);
+    const res = await fetch(`${BASE_URL}/services/${encodeURIComponent(name)}/endpoints?${params.toString()}`, { signal });
     return handleResponse<Endpoint[]>(res).then((d) => d ?? []);
   },
 
-  async getBaselines(serviceName: string, namespace?: string, window?: string): Promise<Baseline[]> {
+  async getBaselines(serviceName: string, namespace?: string, window?: string, signal?: AbortSignal): Promise<Baseline[]> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
     if (window) params.set('window', window);
-    const res = await fetch(`${BASE_URL}/services/${encodeURIComponent(serviceName)}/baselines?${params.toString()}`);
+    const res = await fetch(`${BASE_URL}/services/${encodeURIComponent(serviceName)}/baselines?${params.toString()}`, { signal });
     return handleResponse<Baseline[]>(res).then((d) => d ?? []);
   },
 
@@ -105,7 +109,8 @@ export const api = {
     window?: string,
     status?: string,
     minDurationMs?: number,
-    namespace?: string
+    namespace?: string,
+    signal?: AbortSignal
   ): Promise<Trace[]> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
@@ -116,31 +121,34 @@ export const api = {
     if (minDurationMs && minDurationMs > 0) {
       params.set('minDuration', `${minDurationMs}ms`);
     }
-    const res = await fetch(`${BASE_URL}/traces?${params.toString()}`);
+    const res = await fetch(`${BASE_URL}/traces?${params.toString()}`, { signal });
     return handleResponse<Trace[]>(res).then((d) => d ?? []);
   },
 
-  async getTraceDetail(traceId: string): Promise<Trace> {
-    const res = await fetch(`${BASE_URL}/traces/${encodeURIComponent(traceId)}`);
+  async getTraceDetail(traceId: string, signal?: AbortSignal): Promise<Trace> {
+    const res = await fetch(`${BASE_URL}/traces/${encodeURIComponent(traceId)}`, { signal });
     return handleResponse<Trace>(res);
   },
 
-  async getTraceLogs(traceId: string, namespace?: string): Promise<TraceLogs> {
+  async getTraceLogs(traceId: string, namespace?: string, signal?: AbortSignal): Promise<TraceLogs> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
     const qs = params.toString();
-    const res = await fetch(`${BASE_URL}/traces/${encodeURIComponent(traceId)}/logs${qs ? `?${qs}` : ''}`);
+    const res = await fetch(`${BASE_URL}/traces/${encodeURIComponent(traceId)}/logs${qs ? `?${qs}` : ''}`, { signal });
     return handleResponse<TraceLogs>(res);
   },
 
-  async getLogs(params: {
-    namespace?: string;
-    pod?: string;
-    filter?: string;
-    limit?: number;
-    start?: string;
-    end?: string;
-  }): Promise<LogEntry[]> {
+  async getLogs(
+    params: {
+      namespace?: string;
+      pod?: string;
+      filter?: string;
+      limit?: number;
+      start?: string;
+      end?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<LogEntry[]> {
     const query = new URLSearchParams();
     if (params.namespace) query.set('namespace', params.namespace);
     if (params.pod) query.set('pod', params.pod);
@@ -149,19 +157,22 @@ export const api = {
     if (params.start) query.set('start', params.start);
     if (params.end) query.set('end', params.end);
 
-    const res = await fetch(`${BASE_URL}/logs?${query.toString()}`);
+    const res = await fetch(`${BASE_URL}/logs?${query.toString()}`, { signal });
     return handleResponse<LogEntry[]>(res).then((d) => d ?? []);
   },
 
-  async getLogVolume(params: {
-    namespace?: string;
-    service?: string;
-    pod?: string;
-    window?: string;
-    start?: number;
-    end?: number;
-    step?: string;
-  }): Promise<LogVolumeBucket[]> {
+  async getLogVolume(
+    params: {
+      namespace?: string;
+      service?: string;
+      pod?: string;
+      window?: string;
+      start?: number;
+      end?: number;
+      step?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<LogVolumeBucket[]> {
     const query = new URLSearchParams();
     if (params.namespace) query.set('namespace', params.namespace);
     if (params.service) query.set('service', params.service);
@@ -171,12 +182,12 @@ export const api = {
     if (params.end) query.set('end', params.end.toString());
     if (params.step) query.set('step', params.step);
 
-    const res = await fetch(`${BASE_URL}/logs/volume?${query.toString()}`);
+    const res = await fetch(`${BASE_URL}/logs/volume?${query.toString()}`, { signal });
     return handleResponse<LogVolumeBucket[]>(res).then((d) => d ?? []);
   },
 
-  async getConfig(): Promise<UISettings> {
-    const res = await fetch(`${BASE_URL}/config`);
+  async getConfig(signal?: AbortSignal): Promise<UISettings> {
+    const res = await fetch(`${BASE_URL}/config`, { signal });
     return handleResponse<UISettings>(res);
   },
 
@@ -191,39 +202,42 @@ export const api = {
     return handleResponse<UISettings>(res);
   },
 
-  async getClusterInfo(namespace?: string): Promise<ClusterInfo> {
+  async getClusterInfo(namespace?: string, signal?: AbortSignal): Promise<ClusterInfo> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
     const qs = params.toString();
-    const res = await fetch(`${BASE_URL}/cluster${qs ? `?${qs}` : ''}`);
+    const res = await fetch(`${BASE_URL}/cluster${qs ? `?${qs}` : ''}`, { signal });
     return handleResponse<ClusterInfo>(res);
   },
 
-  async getNamespaces(): Promise<string[]> {
-    const res = await fetch(`${BASE_URL}/namespaces`);
+  async getNamespaces(signal?: AbortSignal): Promise<string[]> {
+    const res = await fetch(`${BASE_URL}/namespaces`, { signal });
     return handleResponse<string[]>(res).then((d) => d ?? []);
   },
 
-  async getKubernetesEvents(namespace?: string, limit: number = 100): Promise<KubernetesEvent[]> {
+  async getKubernetesEvents(namespace?: string, limit: number = 100, signal?: AbortSignal): Promise<KubernetesEvent[]> {
     const params = new URLSearchParams({ limit: limit.toString() });
     if (namespace) params.set('namespace', namespace);
-    const res = await fetch(`${BASE_URL}/events?${params.toString()}`);
+    const res = await fetch(`${BASE_URL}/events?${params.toString()}`, { signal });
     return handleResponse<KubernetesEvent[]>(res).then((d) => d ?? []);
   },
 
-  async getIncidents(params: {
-    namespace?: string;
-    status?: string;
-    severity?: string;
-    limit?: number;
-  } = {}): Promise<Incident[]> {
+  async getIncidents(
+    params: {
+      namespace?: string;
+      status?: string;
+      severity?: string;
+      limit?: number;
+    } = {},
+    signal?: AbortSignal
+  ): Promise<Incident[]> {
     const query = new URLSearchParams();
     if (params.namespace) query.set('namespace', params.namespace);
     if (params.status) query.set('status', params.status);
     if (params.severity) query.set('severity', params.severity);
     if (params.limit) query.set('limit', params.limit.toString());
     const qs = query.toString();
-    const res = await fetch(`${BASE_URL}/incidents${qs ? `?${qs}` : ''}`);
+    const res = await fetch(`${BASE_URL}/incidents${qs ? `?${qs}` : ''}`, { signal });
     return handleResponse<Incident[]>(res).then((d) => d ?? []);
   },
 

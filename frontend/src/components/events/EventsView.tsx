@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { AlertTriangle, RefreshCw, Terminal } from 'lucide-react';
 import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
+import { usePolledResource } from '../../hooks/usePolledResource';
 import { formatAge } from '../../lib/format';
+import { windowDurationMs } from '../../lib/logs';
 import type { KubernetesEvent } from '../../types/api';
 
 const LOGGABLE_KINDS = new Set([
@@ -21,17 +23,6 @@ function displayTime(value: string): string {
   return Number.isNaN(date.getTime()) ? 'Unknown' : `${formatAge(date.getTime())} ago`;
 }
 
-// The window picker emits short Prometheus-style durations ("5m", "24h"); parse
-// them here so the client-side filter matches the label the bar shows.
-function windowDurationMs(window: string): number {
-  const units: Record<string, number> = { ms: 1, s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
-  let total = 0;
-  for (const [, value, unit] of window.matchAll(/(\d+(?:\.\d+)?)(ms|s|m|h|d|w)/g)) {
-    total += Number(value) * units[unit];
-  }
-  return total > 0 ? total : 3_600_000;
-}
-
 export const EventsView: React.FC = () => {
   const {
     activeNamespace,
@@ -39,9 +30,7 @@ export const EventsView: React.FC = () => {
     refreshInterval,
     timeWindow,
     setTimeWindow,
-    setActiveTab,
-    setSelectedService,
-    setLogSeed,
+    openLogs,
   } = useApp();
 
   const openEventLogs = (event: KubernetesEvent) => {
@@ -49,7 +38,7 @@ export const EventsView: React.FC = () => {
     const lastMs = Date.parse(event.lastObservedAt);
     const anchorStart = Number.isFinite(firstMs) ? firstMs : lastMs;
     const anchorEnd = Number.isFinite(lastMs) ? lastMs : anchorStart;
-    const padMs = 120_000; // ±2 minutes around the event
+    const padMs = 120_000;
     const hasTime = Number.isFinite(anchorStart) && Number.isFinite(anchorEnd);
     const eventTime = hasTime
       ? new Date(anchorEnd).toLocaleTimeString([], {
@@ -59,8 +48,8 @@ export const EventsView: React.FC = () => {
         })
       : '';
 
-    setSelectedService(null);
-    setLogSeed({
+    openLogs({
+      service: null,
       pod: event.involvedObjectName,
       ...(hasTime
         ? {
@@ -70,57 +59,29 @@ export const EventsView: React.FC = () => {
           }
         : {}),
     });
-    setActiveTab('logs');
   };
-  const [events, setEvents] = useState<KubernetesEvent[]>([]);
   const [limit, setLimit] = useState(100);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const requestSeq = useRef(0);
-  const isFirstRender = useRef(true);
-
-  const fetchEvents = async (background = false) => {
-    if (!background) setLoading(true);
-    setError(null);
-    const seq = ++requestSeq.current;
-    try {
-      const data = await api.getKubernetesEvents(activeNamespace, limit);
-      if (seq !== requestSeq.current) return;
-      setEvents(data);
-    } catch (err: any) {
-      if (seq !== requestSeq.current) return;
-      setError(err.message);
-    } finally {
-      if (seq === requestSeq.current) setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchEvents();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeNamespace, limit]);
-
-  // Auto-refresh ticks refetch in the background so the table never blanks.
-  useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
-    }
-    fetchEvents(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshCount]);
+  const [snapshotMs, setSnapshotMs] = useState(() => Date.now());
+  const { data: events, loading, error } = usePolledResource<KubernetesEvent[]>(
+    async (signal) => {
+      const result = await api.getKubernetesEvents(activeNamespace, limit, signal);
+      setSnapshotMs(Date.now());
+      return result;
+    },
+    { initialData: [], refreshCount, deps: [activeNamespace, limit] }
+  );
 
   // The events endpoint has no window parameter — it returns the latest
   // persisted events regardless of age. Scope them here by last-seen time and
   // keep the raw result so the empty state can tell "nothing in this window"
   // from "nothing at all". A malformed timestamp cannot be proven in-window.
   const windowedEvents = useMemo(() => {
-    const cutoff = Date.now() - windowDurationMs(timeWindow);
+    const cutoff = snapshotMs - windowDurationMs(timeWindow);
     return events.filter((event) => {
       const lastSeen = Date.parse(event.lastObservedAt);
       return Number.isFinite(lastSeen) && lastSeen >= cutoff;
     });
-  }, [events, timeWindow]);
+  }, [events, timeWindow, snapshotMs]);
 
   return (
     <div className="p-4 lg:p-8 space-y-5">
@@ -135,7 +96,7 @@ export const EventsView: React.FC = () => {
           onChange={(e) => setLimit(Number(e.target.value))}
           aria-label="Number of persisted events to load"
           title="Warning events persisted for 7 days; the time range comes from the header"
-          className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
+          className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
         >
           <option value={50}>50 events</option>
           <option value={100}>100 events</option>

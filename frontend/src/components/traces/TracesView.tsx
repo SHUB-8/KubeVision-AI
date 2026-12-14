@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
+import { usePolledResource } from '../../hooks/usePolledResource';
 import { Trace } from '../../types/api';
 import { TraceWaterfall } from './TraceWaterfall';
 import { traceDurationMs, traceSpanCount, traceStartNs, traceHasError, isFailingSpan } from '../../lib/trace';
@@ -38,23 +39,35 @@ export const TracesView: React.FC = () => {
     addToast,
   } = useApp();
 
-  const [traces, setTraces] = useState<Trace[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const [serviceFilter, setServiceFilter] = useState<string>(selectedService || '');
   const [limit, setLimit] = useState<number>(25);
 
   // Debounced copy of the filter so typing doesn't fire one query per keystroke.
+  const [serviceFilter, setServiceFilter] = useState<string>(selectedService || '');
   const [debouncedService, setDebouncedService] = useState<string>(serviceFilter);
 
   // Client-side result filters: error spans only, and a minimum duration.
   const [errorsOnly, setErrorsOnly] = useState<boolean>(false);
-  // Server-side Tempo status filter. The client-side "Errors" toggle only
-  // inspects the newest N traces, so a low error rate can be invisible; a
-  // seeded pivot asks Tempo for failing traces directly.
   const [statusFilter, setStatusFilter] = useState<'' | 'error'>('');
   const [minDurMs, setMinDurMs] = useState<number>(0);
+
+  const { data: traces, loading, error, reload: fetchTraces } = usePolledResource<Trace[]>(
+    (signal) =>
+      api.getTraces(
+        debouncedService || undefined,
+        limit,
+        timeWindow || undefined,
+        statusFilter || undefined,
+        minDurMs > 0 ? minDurMs : undefined,
+        activeNamespace || undefined,
+        signal
+      ),
+    {
+      initialData: [],
+      refreshCount,
+      deps: [debouncedService, limit, timeWindow, statusFilter, minDurMs, activeNamespace],
+    }
+  );
+
   // One-shot seed: a cross-view navigation (e.g. topology "Slow traces") may
   // preset the minimum-duration filter. Apply once, then clear.
   useEffect(() => {
@@ -84,8 +97,6 @@ export const TracesView: React.FC = () => {
     setTimeout(() => setCopiedId((current) => (current === traceId ? null : current)), 2000);
   };
 
-  const requestSeq = useRef(0);
-  const isFirstRender = useRef(true);
   const initialNavResetRef = useRef(navResetCount);
 
   useEffect(() => {
@@ -104,51 +115,12 @@ export const TracesView: React.FC = () => {
     return () => clearTimeout(t);
   }, [serviceFilter]);
 
-  const fetchTraces = async (background = false) => {
-    if (!background) setLoading(true);
-    setError(null);
-    const seq = ++requestSeq.current;
-    try {
-      const data = await api.getTraces(
-        debouncedService || undefined,
-        limit,
-        timeWindow || undefined,
-        statusFilter || undefined,
-        minDurMs > 0 ? minDurMs : undefined,
-        activeNamespace || undefined
-      );
-      if (seq !== requestSeq.current) return;
-      setTraces(data);
-    } catch (err: any) {
-      if (seq !== requestSeq.current) return;
-      setError(err.message);
-    } finally {
-      if (seq === requestSeq.current) setLoading(false);
-    }
-  };
-
   useEffect(() => {
     if (selectedService && selectedService !== serviceFilter) {
       setServiceFilter(selectedService);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedService]);
-
-  // Filter/limit/window/minDuration/namespace changes reload visibly; the auto-refresh tick refetches
-  // in the background so the table never flashes back to a spinner.
-  useEffect(() => {
-    fetchTraces();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedService, limit, timeWindow, statusFilter, minDurMs, activeNamespace]);
-
-  useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
-    }
-    fetchTraces(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshCount]);
 
   useEffect(() => {
     api.getServices(activeNamespace, timeWindow)
@@ -226,7 +198,7 @@ export const TracesView: React.FC = () => {
             aria-label="Filter traces by service name"
             value={serviceFilter}
             onChange={(e) => setServiceFilter(e.target.value)}
-            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
+            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
           />
           {serviceFilter && (
             <button
@@ -252,7 +224,7 @@ export const TracesView: React.FC = () => {
               setErrorsOnly(next);
               setStatusFilter(next ? 'error' : '');
             }}
-            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium transition ${
+            className={`btn-press flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium ${
               errorsOnly
                 ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
                 : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-slate-200'
@@ -269,7 +241,7 @@ export const TracesView: React.FC = () => {
             aria-label="Minimum trace duration"
             value={minDurMs}
             onChange={(e) => setMinDurMs(Number(e.target.value))}
-            className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
+            className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
             title="Minimum trace duration"
           >
             {MIN_DURATIONS.map((d) => (
@@ -283,7 +255,7 @@ export const TracesView: React.FC = () => {
             name="traceLimit"
             value={limit}
             onChange={(e) => setLimit(Number(e.target.value))}
-            className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
+            className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
           >
             <option value={10}>10 Traces</option>
             <option value={25}>25 Traces</option>

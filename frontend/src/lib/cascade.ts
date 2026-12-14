@@ -1,5 +1,5 @@
 import type { Span, Trace } from '../types/api';
-import { isFailingSpan } from './trace';
+import { indexTraceSpans, isFailingSpan } from './trace';
 
 export type ErrorRole = 'origin' | 'propagated';
 
@@ -51,14 +51,7 @@ const depthOf = (span: Span, byId: Map<string, Span>): number => {
  */
 export function analyzeCascade(trace: Trace): CascadeInfo {
   const spans = trace.spans ?? [];
-  const byId = new Map(spans.map((span) => [span.spanId, span]));
-  const children = new Map<string, Span[]>();
-  for (const span of spans) {
-    if (!span.parentSpanId) continue;
-    const list = children.get(span.parentSpanId) ?? [];
-    list.push(span);
-    children.set(span.parentSpanId, list);
-  }
+  const { spanMap: byId, childrenMap: children } = indexTraceSpans(spans);
 
   const roles = new Map<string, ErrorRole>();
   const failing = spans.filter(isFailingSpan);

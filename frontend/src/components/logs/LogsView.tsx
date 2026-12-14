@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useApp } from '../../context/useApp';
-import { api } from '../../services/api';
+import { api, isAbortError } from '../../services/api';
 import { LogEntry, LogVolumeBucket } from '../../types/api';
 import { LogEntryRow } from './LogEntryRow';
 import { FilterCombobox, ComboboxOption } from './FilterCombobox';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
 import { formatErrorRate } from '../../lib/format';
+import { windowDurationMs, toUnixNanos } from '../../lib/logs';
 import {
   Search,
   Server,
@@ -39,22 +40,6 @@ const readRecentKeywords = (): string[] => {
 
 const podOf = (entry: LogEntry): string =>
   entry.labels?.kubernetes_pod_name || entry.labels?.pod || entry.stream || 'unknown';
-
-// The window picker emits short Prometheus-style durations ("5m", "24h"). Parse
-// generically so a stored config value outside the picker list still bounds the
-// query; fall back to the backend's own 1h default when it cannot be parsed.
-const windowDurationMs = (window: string): number => {
-  const units: Record<string, number> = { ms: 1, s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
-  let total = 0;
-  for (const [, value, unit] of window.matchAll(/(\d+(?:\.\d+)?)(ms|s|m|h|d|w)/g)) {
-    total += Number(value) * units[unit];
-  }
-  return total > 0 ? total : 3_600_000;
-};
-
-// Loki takes unix-nanosecond bounds. BigInt keeps them exact: a Number near
-// 1.7e18 is already far past Number.MAX_SAFE_INTEGER.
-const toUnixNanos = (ms: number): string => (BigInt(Math.floor(ms)) * 1_000_000n).toString();
 
 export const LogsView: React.FC = () => {
   const {
@@ -127,6 +112,7 @@ export const LogsView: React.FC = () => {
 
   const logContainerRef = useRef<HTMLDivElement>(null);
   const requestSeq = useRef(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
   const isFirstRender = useRef(true);
   const initialNavResetRef = useRef(navResetCount);
 
@@ -162,6 +148,10 @@ export const LogsView: React.FC = () => {
   }, [filterText]);
 
   const fetchLogs = async (background = false) => {
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
     if (!background) setLoading(true);
     setError(null);
     const seq = ++requestSeq.current;
@@ -176,38 +166,47 @@ export const LogsView: React.FC = () => {
       // bucket so the user can see which bar is active, keep seeing error spikes,
       // and click another bar or jump back at any time.
       if (!seededRange?.bucketTs) {
-        api.getLogVolume({
-          namespace: activeNamespace,
-          service: debouncedPod || undefined,
-          ...(seededRange
-            ? {
-                start: Math.floor(seededRange.fromNs / 1e9),
-                end: Math.ceil(seededRange.toNs / 1e9),
-              }
-            : { window: timeWindow }),
-        }).then((vol) => {
-          if (seq === requestSeq.current) setLogVolume(vol);
+        api.getLogVolume(
+          {
+            namespace: activeNamespace,
+            service: debouncedPod || undefined,
+            ...(seededRange
+              ? {
+                  start: Math.floor(seededRange.fromNs / 1e9),
+                  end: Math.ceil(seededRange.toNs / 1e9),
+                }
+              : { window: timeWindow }),
+          },
+          controller.signal
+        ).then((vol) => {
+          if (seq === requestSeq.current && !controller.signal.aborted) setLogVolume(vol);
         }).catch(() => {});
       }
 
-      const data = await api.getLogs({
-        namespace: activeNamespace,
-        pod: debouncedPod || undefined,
-        filter: debouncedFilter || undefined,
-        limit,
-        start,
-        end,
-      });
-      if (seq !== requestSeq.current) return; // a newer query superseded this one
-      if (data.length === 0 && debouncedFilter && seedFilter && debouncedFilter === seedFilter) {
-        const unfiltered = await api.getLogs({
+      const data = await api.getLogs(
+        {
           namespace: activeNamespace,
           pod: debouncedPod || undefined,
+          filter: debouncedFilter || undefined,
           limit,
           start,
           end,
-        });
-        if (seq !== requestSeq.current) return;
+        },
+        controller.signal
+      );
+      if (seq !== requestSeq.current || controller.signal.aborted) return;
+      if (data.length === 0 && debouncedFilter && seedFilter && debouncedFilter === seedFilter) {
+        const unfiltered = await api.getLogs(
+          {
+            namespace: activeNamespace,
+            pod: debouncedPod || undefined,
+            limit,
+            start,
+            end,
+          },
+          controller.signal
+        );
+        if (seq !== requestSeq.current || controller.signal.aborted) return;
         if (unfiltered.length > 0) {
           setLogs(unfiltered);
           setFilterFallback({ keyword: debouncedFilter, count: unfiltered.length });
@@ -218,10 +217,10 @@ export const LogsView: React.FC = () => {
       setFilterFallback(null);
       setLogs(data);
     } catch (err: any) {
-      if (seq !== requestSeq.current) return;
+      if (seq !== requestSeq.current || controller.signal.aborted || isAbortError(err)) return;
       setError(err.message);
     } finally {
-      if (seq === requestSeq.current) setLoading(false);
+      if (seq === requestSeq.current && !controller.signal.aborted) setLoading(false);
     }
   };
 
@@ -462,7 +461,7 @@ export const LogsView: React.FC = () => {
             aria-label="Number of log lines to load"
             value={limit}
             onChange={(e) => setLimit(Number(e.target.value))}
-            className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
+            className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
           >
             <option value={50}>50 lines</option>
             <option value={100}>100 lines</option>
@@ -498,7 +497,7 @@ export const LogsView: React.FC = () => {
 
           <button
             onClick={() => setRawMode(!rawMode)}
-            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium transition ${
+            className={`btn-press flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium ${
               rawMode
                 ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
                 : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-slate-200'
@@ -511,8 +510,9 @@ export const LogsView: React.FC = () => {
 
           <button
             onClick={() => fetchLogs()}
-            className="p-2 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
+            className="btn-press p-2 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700"
             title="Refresh Logs Now"
+            aria-label="Refresh logs"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
@@ -634,7 +634,7 @@ export const LogsView: React.FC = () => {
                 >
                   <div
                     style={{ height: `${heightPct}%` }}
-                    className={`w-full rounded-t-sm transition-all flex flex-col justify-between overflow-hidden ${
+                    className={`w-full rounded-t-sm transition-colors duration-150 flex flex-col justify-between overflow-hidden ${
                       bucket.errors > 0 ? 'bg-slate-700 group-hover:bg-slate-600' : 'bg-cyan-600/50 group-hover:bg-cyan-500/70'
                     } ${isSelectedBucket ? 'ring-2 ring-cyan-400' : ''}`}
                   >

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
+import { usePolledResource } from '../../hooks/usePolledResource';
 import { formatAge, formatErrorRate, formatMs } from '../../lib/format';
 import type { Incident } from '../../types/api';
 
@@ -73,79 +74,20 @@ export const IncidentsView: React.FC = () => {
     timeWindow,
     refreshCount,
     setActiveTab,
-    setSelectedService,
-    setSelectedTraceId,
-    setTraceSeed,
-    setLogSeed,
+    openLogs,
+    openTraces,
     addToast,
   } = useApp();
 
-  const [incidents, setIncidents] = useState<Incident[]>([]);
-  const [loadedNamespace, setLoadedNamespace] = useState<string | null>(null);
+  const { data: incidents, setData: setIncidents, loading, error, setError } = usePolledResource<Incident[]>(
+    (signal) => api.getIncidents({ namespace: activeNamespace || undefined, limit: 250 }, signal),
+    { initialData: [], refreshCount, deps: [activeNamespace] }
+  );
   const [scanning, setScanning] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'acknowledged' | 'resolved'>('all');
   const [severityFilter, setSeverityFilter] = useState<'all' | 'critical' | 'warning'>('all');
   const [searchQuery, setSearchQuery] = useState('');
-
-  const requestSeq = useRef(0);
-  const isFirstRender = useRef(true);
-  const loading = loadedNamespace !== activeNamespace;
-
-  const fetchIncidents = useCallback(
-    async () => {
-      const seq = ++requestSeq.current;
-      try {
-        const data = await api.getIncidents({
-          namespace: activeNamespace || undefined,
-          limit: 250,
-        });
-        if (seq !== requestSeq.current) return;
-        setIncidents(data);
-        setError(null);
-      } catch (err: any) {
-        if (seq !== requestSeq.current) return;
-        setError(err.message);
-      } finally {
-        if (seq === requestSeq.current) {
-          setLoadedNamespace(activeNamespace);
-        }
-      }
-    },
-    [activeNamespace]
-  );
-
-  useEffect(() => {
-    let active = true;
-    const seq = ++requestSeq.current;
-    api.getIncidents({
-      namespace: activeNamespace || undefined,
-      limit: 250,
-    })
-      .then((data) => {
-        if (!active || seq !== requestSeq.current) return;
-        setIncidents(data);
-        setError(null);
-      })
-      .catch((err: any) => {
-        if (active && seq === requestSeq.current) setError(err.message);
-      })
-      .finally(() => {
-        if (active && seq === requestSeq.current) setLoadedNamespace(activeNamespace);
-      });
-    return () => {
-      active = false;
-    };
-  }, [activeNamespace]);
-
-  useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
-    }
-    void fetchIncidents();
-  }, [refreshCount, fetchIncidents]);
 
   const handleScanNow = async () => {
     setScanning(true);
@@ -187,20 +129,17 @@ export const IncidentsView: React.FC = () => {
     }
   };
 
-  const openTraces = (inc: Incident) => {
-    setSelectedTraceId(null);
+  const openTracesForIncident = (inc: Incident) => {
     if (inc.evidence?.traceStatus === 'error') {
-      setTraceSeed({ status: 'error' });
+      openTraces({ service: inc.service, status: 'error' });
     } else if (inc.evidence?.minDurationMs) {
-      setTraceSeed({ minDurationMs: inc.evidence.minDurationMs });
+      openTraces({ service: inc.service, minDurationMs: inc.evidence.minDurationMs });
     } else {
-      setTraceSeed(null);
+      openTraces({ service: inc.service });
     }
-    setSelectedService(inc.service);
-    setActiveTab('traces');
   };
 
-  const openLogs = (inc: Incident, podOverride?: string) => {
+  const openLogsForIncident = (inc: Incident, podOverride?: string) => {
     const firstMs = Date.parse(inc.firstSeenAt);
     const lastMs = Date.parse(inc.lastSeenAt);
     const startMs = Number.isFinite(firstMs) ? firstMs : lastMs;
@@ -210,8 +149,8 @@ export const IncidentsView: React.FC = () => {
     const targetPod = podOverride || inc.evidence?.pod || inc.service;
     const targetSvc = podOverride || inc.service;
 
-    setSelectedService(targetSvc);
-    setLogSeed({
+    openLogs({
+      service: targetSvc,
       pod: targetPod,
       ...(inc.evidence?.logKeyword ? { keyword: inc.evidence.logKeyword } : {}),
       ...(hasTime
@@ -222,7 +161,6 @@ export const IncidentsView: React.FC = () => {
           }
         : {}),
     });
-    setActiveTab('logs');
   };
 
   const counts = useMemo(() => {
@@ -307,7 +245,7 @@ export const IncidentsView: React.FC = () => {
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Filter by service, rule, or message…"
             aria-label="Filter incidents"
-            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-900/80 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
+            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-900/80 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
           />
           {searchQuery && (
             <button
@@ -343,7 +281,7 @@ export const IncidentsView: React.FC = () => {
             value={severityFilter}
             onChange={(e) => setSeverityFilter(e.target.value as 'all' | 'critical' | 'warning')}
             aria-label="Severity filter"
-            className="bg-slate-900 border border-slate-800 rounded-md px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
+            className="bg-slate-900 border border-slate-800 rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
           >
             <option value="all">All severities</option>
             <option value="critical">Critical only</option>
@@ -354,7 +292,7 @@ export const IncidentsView: React.FC = () => {
             type="button"
             onClick={handleScanNow}
             disabled={scanning}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 font-semibold transition-colors disabled:opacity-50"
+            className="btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 font-semibold disabled:opacity-50"
           >
             <Radar className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
             <span>{scanning ? 'Scanning…' : 'Scan now'}</span>
@@ -464,7 +402,7 @@ export const IncidentsView: React.FC = () => {
                     {inc.category === 'red' && (
                       <button
                         type="button"
-                        onClick={() => openTraces(inc)}
+                        onClick={() => openTracesForIncident(inc)}
                         className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-200 transition-colors"
                       >
                         <GitBranch className="w-3.5 h-3.5 text-cyan-400" />
@@ -474,7 +412,7 @@ export const IncidentsView: React.FC = () => {
 
                     <button
                       type="button"
-                      onClick={() => openLogs(inc)}
+                      onClick={() => openLogsForIncident(inc)}
                       className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-200 transition-colors"
                     >
                       <Terminal className="w-3.5 h-3.5 text-emerald-400" />
@@ -484,7 +422,7 @@ export const IncidentsView: React.FC = () => {
                     {inc.evidence?.callerService && inc.evidence.callerService !== inc.service && (
                       <button
                         type="button"
-                        onClick={() => openLogs(inc, inc.evidence?.callerService)}
+                        onClick={() => openLogsForIncident(inc, inc.evidence?.callerService)}
                         title="Caller-observed failure — check upstream caller logs for timeout/dial warnings"
                         className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 transition-colors"
                       >

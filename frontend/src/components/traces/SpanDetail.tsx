@@ -3,11 +3,12 @@ import { Span } from '../../types/api';
 import { X, GitBranch, Copy, Check, Terminal } from 'lucide-react';
 import { useApp } from '../../context/useApp';
 import { formatNs } from '../../lib/format';
-import { isFailingSpan } from '../../lib/trace';
+import { isFailingSpan, type SpanBaselineMatch } from '../../lib/trace';
 import type { ErrorRole } from '../../lib/cascade';
 
 interface SpanDetailProps {
   span: Span;
+  baseline?: SpanBaselineMatch | null;
   onClose: () => void;
   /** 'origin' = this span recorded the failure, 'propagated' = it inherited it. */
   cascadeRole?: ErrorRole;
@@ -24,13 +25,14 @@ interface SpanDetailProps {
  */
 export const SpanDetail: React.FC<SpanDetailProps> = ({
   span,
+  baseline,
   onClose,
   cascadeRole,
   origin,
   culprit,
   onSelectSpan,
 }) => {
-  const { config, setActiveTab, setSelectedService, setLogSeed } = useApp();
+  const { config, openLogs } = useApp();
   const showK8sMetadata = config?.display.showK8sMetadata ?? true;
   const [copied, setCopied] = useState(false);
 
@@ -46,8 +48,8 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
   const handleOpenPodLogs = () => {
     const pad = 15_000_000_000; // 15s either side, in nanoseconds
     const hasWindow = Number.isFinite(span.startTime) && span.startTime > 0;
-    setSelectedService(podName ? null : span.serviceName || null);
-    setLogSeed({
+    openLogs({
+      service: podName ? null : span.serviceName || null,
       ...(podName ? { pod: podName } : {}),
       ...(hasWindow
         ? {
@@ -57,7 +59,6 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
           }
         : {}),
     });
-    setActiveTab('logs');
   };
 
   const isError = isFailingSpan(span);
@@ -75,22 +76,22 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
   // this is the one-click path from a victim span to the service that logged it.
   const openCulpritLogs = () => {
     if (!culpritService) return;
-    // Anchor on the failing call itself: a trace opened minutes later must not
-    // land in the live window where the failure is already gone.
     const anchor = origin ?? span;
     const pad = 5_000_000_000; // 5s either side, in nanoseconds
-    setSelectedService(culpritService);
-    setLogSeed({
+    openLogs({
+      service: culpritService,
       keyword: 'error|deadline|timeout|refused',
       fromNs: Math.max(0, anchor.startTime - pad),
       toNs: anchor.startTime + (anchor.duration || 0) + pad,
       label: 'around failure',
     });
-    setActiveTab('logs');
   };
 
   return (
-    <div className="fixed top-4 right-4 bottom-4 w-[420px] max-w-[calc(100vw-2rem)] bg-slate-900 border border-slate-700/80 rounded-md flex flex-col z-40 overflow-hidden shadow-2xl">
+    <aside
+      aria-label={`Span details for ${span.operationName}`}
+      className="kv-drawer-right fixed top-4 right-4 bottom-4 w-[420px] max-w-[calc(100vw-2rem)] bg-slate-900 border border-slate-700/80 rounded-md flex flex-col z-40 overflow-hidden shadow-2xl"
+    >
       {/* Header */}
       <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-800/40">
         <div className="flex items-center gap-3 overflow-hidden">
@@ -113,7 +114,8 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
         </div>
         <button
           onClick={onClose}
-          className="p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 transition shrink-0"
+          aria-label="Close span details"
+          className="btn-press p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 shrink-0"
           title="Close span details"
         >
           <X className="w-5 h-5" />
@@ -121,7 +123,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
       </div>
 
       {/* Body */}
-      <div className="p-4 overflow-y-auto space-y-4 text-xs font-mono">
+      <div className="p-4 overflow-y-auto space-y-4 text-xs font-mono tabular-nums">
         {/* Metadata Grid */}
         <div className="grid grid-cols-2 gap-3 p-3 bg-slate-800/50 rounded-md border border-slate-700/60">
           <div>
@@ -149,6 +151,23 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
               {Number.isFinite(span.startTime) ? new Date(span.startTime / 1_000_000).toLocaleTimeString() : '—'}
             </span>
           </div>
+          {baseline?.p95Ns && (
+            <div className="col-span-2">
+              <span className="text-slate-400 text-[10px] block">
+                Baseline P95 ({baseline.endpoint || '/'})
+              </span>
+              <span className="text-cyan-300 font-semibold">
+                {baseline.isMinBucketFloor
+                  ? `≤ ${formatNs(baseline.minBucketCeilingNs ?? 5_000_000)} (5 ms min bucket)`
+                  : formatNs(baseline.p95Ns)}
+              </span>
+              {baseline.p50Ns && !baseline.isMinBucketFloor && (
+                <span className="ml-2 text-slate-400 font-normal">
+                  P50: {formatNs(baseline.p50Ns)}
+                </span>
+              )}
+            </div>
+          )}
           {showK8sMetadata && podName && (
             <div className="col-span-2">
               <span className="text-slate-400 text-[10px] block">Pod Replica</span>
@@ -170,7 +189,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
         {showK8sMetadata && podName && (
           <button
             onClick={handleOpenPodLogs}
-            className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 transition text-xs font-semibold"
+            className="btn-press w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-xs font-semibold"
           >
             <Terminal className="w-3.5 h-3.5" />
             <span>Stream Logs for this Pod</span>
@@ -209,7 +228,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
               {origin && origin.spanId !== span.spanId && onSelectSpan && (
                 <button
                   onClick={() => onSelectSpan(origin)}
-                  className="px-2 py-1 rounded-sm border border-slate-700 bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 text-[10px] font-semibold transition-colors"
+                  className="btn-press px-2 py-1 rounded-sm border border-slate-700 bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 text-[10px] font-semibold"
                 >
                   Open origin span
                 </button>
@@ -217,7 +236,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
               {culpritService && (
                 <button
                   onClick={openCulpritLogs}
-                  className="px-2 py-1 rounded-sm bg-rose-500/15 border border-rose-500/30 text-rose-300 hover:bg-rose-500/25 text-[10px] font-semibold transition-colors"
+                  className="btn-press px-2 py-1 rounded-sm bg-rose-500/15 border border-rose-500/30 text-rose-300 hover:bg-rose-500/25 text-[10px] font-semibold"
                   title={`Open error logs for ${culpritService}`}
                 >
                   Logs in {culpritService}
@@ -235,7 +254,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
             <p className="text-rose-200 break-words whitespace-pre-wrap leading-relaxed">
               {span.statusMessage}
             </p>
-            <p className="mt-1 text-[10px] text-rose-300/60">
+            <p className="mt-1 text-[10px] text-rose-200/80">
               Recorded on the span (OTLP status.message). The service may not log this line at all.
             </p>
           </div>
@@ -272,6 +291,6 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </aside>
   );
 };

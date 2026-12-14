@@ -113,6 +113,7 @@ export const FilterCombobox: React.FC<FilterComboboxProps> = ({
         type="text"
         role="combobox"
         aria-expanded={open}
+        aria-controls={`${id}-listbox`}
         aria-autocomplete="list"
         aria-label={ariaLabel}
         placeholder={placeholder}
@@ -135,7 +136,7 @@ export const FilterCombobox: React.FC<FilterComboboxProps> = ({
         }}
         className={`w-full pl-9 ${
           value ? 'pr-12' : 'pr-8'
-        } py-1.5 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono`}
+        } py-1.5 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono`}
       />
       {value && (
         <button
@@ -146,7 +147,7 @@ export const FilterCombobox: React.FC<FilterComboboxProps> = ({
             onClear();
           }}
           aria-label={clearAriaLabel}
-          className="absolute right-7 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm transition-colors"
+          className="btn-press absolute right-7 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
         >
           <X className="w-3 h-3" />
         </button>
@@ -164,15 +165,16 @@ export const FilterCombobox: React.FC<FilterComboboxProps> = ({
           });
         }}
         aria-label={toggleAriaLabel}
-        className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm transition-colors"
+        className="btn-press absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
       >
-        <ChevronDown className={`w-3.5 h-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
+        <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-150 ${open ? 'rotate-180' : ''}`} />
       </button>
 
       {open && (
         <div
+          id={`${id}-listbox`}
           role="listbox"
-          className="absolute left-0 top-full mt-1 z-30 min-w-full w-max max-w-[360px] max-h-72 overflow-y-auto rounded-md border border-slate-700 bg-slate-900 py-1 shadow-xl font-mono text-xs"
+          className="kv-popover-tl absolute left-0 top-full mt-1 z-30 min-w-full w-max max-w-[360px] max-h-72 overflow-y-auto rounded-md border border-slate-700 bg-slate-900 py-1 shadow-xl font-mono text-xs"
         >
           {showEmptyRow && emptyOptionLabel && (
             <button
@@ -198,7 +200,7 @@ export const FilterCombobox: React.FC<FilterComboboxProps> = ({
             groupedOptions.map(([group, items]) => (
               <div key={group || '__ungrouped'}>
                 {group && (
-                  <div className="px-2.5 pt-2 pb-1 text-[10px] uppercase tracking-wider text-slate-500 border-t border-slate-800/80 first:border-t-0">
+                  <div className="px-2.5 pt-2 pb-1 text-[10px] uppercase tracking-wider text-slate-400 border-t border-slate-800/80 first:border-t-0">
                     {group}
                   </div>
                 )}

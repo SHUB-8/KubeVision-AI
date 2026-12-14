@@ -13,6 +13,7 @@ import (
 	"github.com/kubevision/backend/models"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"sync"
 	"time"
 )
@@ -22,17 +23,40 @@ type Handlers struct {
 	defaultNamespace   string
 	observedNamespaces []string
 	dynamicNamespaces  bool
-	k8sClient          *k8s.Client
-	promClient         *prometheus.Client
+	k8sClient          k8s.Inventory
+	promClient         prometheus.MetricsReader
 	lokiClient         *loki.Client
-	tempoClient        *tempo.Client
+	tempoClient        tempo.TraceReader
 	topologySvc        *services.TopologyService
 	baseliner          *services.Baseliner
 	detector           *services.Detector
+	langCatalog        *services.LanguageCatalog
 }
 
-func NewHandlers(store *storage.Store, k8sClient *k8s.Client, promClient *prometheus.Client,
-	lokiClient *loki.Client, tempoClient *tempo.Client, defaultNamespace string, observedNamespaces []string, dynamicNamespaces bool) *Handlers {
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func NewHandlers(store *storage.Store, k8sClient k8s.Inventory, promClient prometheus.MetricsReader,
+	lokiClient *loki.Client, tempoClient tempo.TraceReader, defaultNamespace string, observedNamespaces []string, dynamicNamespaces bool) *Handlers {
+	if isNilInterface(k8sClient) {
+		k8sClient = nil
+	}
+	if isNilInterface(promClient) {
+		promClient = nil
+	}
+	if isNilInterface(tempoClient) {
+		tempoClient = nil
+	}
 	return &Handlers{
 		store:              store,
 		defaultNamespace:   defaultNamespace,
@@ -45,6 +69,7 @@ func NewHandlers(store *storage.Store, k8sClient *k8s.Client, promClient *promet
 		topologySvc:        services.NewTopologyService(k8sClient, promClient),
 		baseliner:          services.NewBaseliner(store, promClient),
 		detector:           services.NewDetector(store, k8sClient, promClient),
+		langCatalog:        services.NewLanguageCatalog(promClient, tempoClient),
 	}
 }
 
@@ -297,12 +322,14 @@ func (h *Handlers) GetTopology(c *gin.Context) {
 		return
 	}
 
+	h.langCatalog.WarmAsync()
+
 	serveCachedJSON(c, "topology:"+namespace+":"+window, 5*time.Second, func() (any, error) {
 		topology, err := h.topologySvc.GetTopology(c.Request.Context(), namespace, window)
 		if err != nil {
 			return nil, err
 		}
-		attachNodeLanguages(topology, h.serviceLanguages(c.Request.Context(), namespace))
+		services.AttachNodeLanguages(topology, h.langCatalog.ForNamespace(c.Request.Context(), namespace))
 		return topology, nil
 	})
 }

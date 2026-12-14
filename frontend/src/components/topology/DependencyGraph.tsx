@@ -158,7 +158,7 @@ const nodeTypes: any = {
 };
 
 export const DependencyGraph: React.FC = () => {
-  const { activeNamespace, timeWindow, refreshCount, config, setSelectedService, setTraceSeed, setActiveTab } = useApp();
+  const { activeNamespace, timeWindow, refreshCount, config, openTraces } = useApp();
   const errorWarningThreshold = config?.thresholds.errorRateWarning ?? 0.01;
   const latencyWarningThreshold = config?.thresholds.latencyWarning ?? 0.5;
   const showProtocolStats = config?.display.showProtocolStats ?? true;
@@ -305,11 +305,7 @@ export const DependencyGraph: React.FC = () => {
                 : undefined,
               onFailingTraces:
                 node.type === 'service'
-                  ? () => {
-                      setSelectedService(node.id);
-                      setTraceSeed({ status: 'error' });
-                      setActiveTab('traces');
-                    }
+                  ? () => openTraces({ service: node.id, status: 'error' })
                   : undefined,
               replicas: svc?.replicas,
               ready: svc?.ready,
@@ -426,9 +422,7 @@ export const DependencyGraph: React.FC = () => {
     latencyWarningThreshold,
     showProtocolStats,
     showAnnotations,
-    setSelectedService,
-    setTraceSeed,
-    setActiveTab,
+    openTraces,
   ]);
 
   const handleRetry = () => {
@@ -659,7 +653,7 @@ export const DependencyGraph: React.FC = () => {
                   setFilterQuery('');
                 }
               }}
-              className={`w-56 pl-8 ${filterQuery ? 'pr-14' : 'pr-3'} py-1.5 rounded-md bg-slate-900/90 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono`}
+              className={`w-56 pl-8 ${filterQuery ? 'pr-14' : 'pr-3'} py-1.5 rounded-md bg-slate-900/90 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono`}
             />
             {searchFocus && (
               <>
@@ -698,7 +692,7 @@ export const DependencyGraph: React.FC = () => {
           {/* Traffic animation: edges with measured rate animate; toggle switches motion off */}
           <button
             onClick={() => setShowTrafficAnim((v) => !v)}
-            className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-mono transition ${
+            className={`btn-press hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-mono ${
               showTrafficAnim
                 ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
                 : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700/80 text-slate-300 hover:text-cyan-400'
@@ -721,7 +715,7 @@ export const DependencyGraph: React.FC = () => {
             >
               {activeFlow.path.join(' → ')}
             </span>
-            <span className="text-rose-300/60 shrink-0">
+            <span className="text-rose-200/80 shrink-0 tabular-nums">
               {cascade.failing.size} failing
             </span>
             {cascade.flows.length > 1 ? (
@@ -776,7 +770,7 @@ export const DependencyGraph: React.FC = () => {
                   setIsolatedFlowOrigin(activeFlow.origin);
                   setSelectedNodeId(activeFlow.origin);
                 }}
-                className="ml-auto shrink-0 rounded-sm border border-rose-500/30 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 transition-colors"
+                className="btn-press ml-auto shrink-0 rounded-sm border border-rose-500/30 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10 hover:text-rose-200"
                 title={`Open and isolate ${activeFlow.origin}`}
               >
                 Focus cause

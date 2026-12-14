@@ -2,9 +2,13 @@ package storage
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/kubevision/backend/models"
 )
 
 func TestStoreIterateValues(t *testing.T) {
@@ -61,4 +65,34 @@ func TestStoreIterateValues(t *testing.T) {
 
 func init() {
 	_ = os.Setenv("TMPDIR", "/tmp")
+}
+
+func TestMemoryStoreDomainOperations(t *testing.T) {
+	store := NewMemoryStore()
+	defer store.Close()
+
+	// UI settings
+	if _, ok, err := store.GetUISettings(); err != nil || ok {
+		t.Fatalf("expected empty settings, got ok=%v err=%v", ok, err)
+	}
+	if err := store.SaveUISettings(models.UISettings{Namespace: "boutique", TimeWindow: "15m"}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, ok, err := store.GetUISettings(); err != nil || !ok || cfg.Namespace != "boutique" {
+		t.Fatalf("unexpected settings: cfg=%+v ok=%v err=%v", cfg, ok, err)
+	}
+
+	// Events ordering
+	now := time.Now().UTC()
+	_ = store.UpsertK8sEvent(models.KubernetesEvent{UID: "old", Namespace: "boutique", LastObservedAt: now.Add(-10 * time.Minute).Format(time.RFC3339Nano)})
+	_ = store.UpsertK8sEvent(models.KubernetesEvent{UID: "new", Namespace: "boutique", LastObservedAt: now.Add(-1 * time.Minute).Format(time.RFC3339Nano)})
+	events, err := store.ListK8sEvents("boutique", 1)
+	if err != nil || len(events) != 1 || events[0].UID != "new" {
+		t.Fatalf("expected newest event first, got %+v err=%v", events, err)
+	}
+
+	// Incident NotFound sentinel
+	if _, err := store.GetIncident("boutique:missing:error_rate"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
 }

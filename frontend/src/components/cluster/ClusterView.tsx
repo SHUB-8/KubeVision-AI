@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
+import { usePolledResource } from '../../hooks/usePolledResource';
 import { ClusterInfo, PodInfo } from '../../types/api';
 import { formatAge, formatCores, formatBytes } from '../../lib/format';
 import { PodDetailModal } from './PodDetailModal';
@@ -17,54 +18,21 @@ import {
 } from 'lucide-react';
 
 export const ClusterView: React.FC = () => {
-  const { activeNamespace, refreshCount, config, setActiveTab, setSelectedService, setLogSeed } = useApp();
+  const { activeNamespace, refreshCount, config, openLogs } = useApp();
   const cpuWarn = config?.thresholds.cpuWarning ?? 0.7;
   const cpuCrit = config?.thresholds.cpuCritical ?? 0.9;
   const memWarn = config?.thresholds.memoryWarning ?? 0.7;
   const memCrit = config?.thresholds.memoryCritical ?? 0.9;
-  const [clusterInfo, setClusterInfo] = useState<ClusterInfo | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
+
+  const { data: clusterInfo, loading, error, reload: handleRetry } = usePolledResource<ClusterInfo | null>(
+    (signal) => api.getClusterInfo(activeNamespace, signal),
+    { initialData: null, refreshCount, deps: [activeNamespace] }
+  );
 
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [selectedPod, setSelectedPod] = useState<PodInfo | null>(null);
   const [subTab, setSubTab] = useState<'pods' | 'storage'>('pods');
-
-  const requestSeq = useRef(0);
-
-  const loadClusterInfo = useCallback((namespace: string, background = false) => {
-    if (!background) setLoading(true);
-    setError(null);
-    const seq = ++requestSeq.current;
-    api.getClusterInfo(namespace)
-      .then((data) => {
-        if (seq !== requestSeq.current) return;
-        setClusterInfo(data);
-        setError(null);
-      })
-      .catch((err: any) => {
-        if (seq !== requestSeq.current) return;
-        setError(err.message);
-      })
-      .finally(() => {
-        if (seq === requestSeq.current) setLoading(false);
-      });
-  }, []);
-
-  const handleRetry = () => {
-    loadClusterInfo(activeNamespace, false);
-  };
-
-  useEffect(() => {
-    loadClusterInfo(activeNamespace, false);
-  }, [activeNamespace, loadClusterInfo]);
-
-  useEffect(() => {
-    if (refreshCount === 0) return;
-    loadClusterInfo(activeNamespace, true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshCount]);
 
   const pods = useMemo(() => clusterInfo?.pods ?? [], [clusterInfo]);
 
@@ -94,9 +62,7 @@ export const ClusterView: React.FC = () => {
   );
 
   const handleOpenPodLogs = (pod: PodInfo) => {
-    setSelectedService(null);
-    setLogSeed({ pod: pod.name });
-    setActiveTab('logs');
+    openLogs({ service: null, pod: pod.name });
   };
 
   return (
@@ -187,7 +153,7 @@ export const ClusterView: React.FC = () => {
                 aria-label="Search pod name or IP"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500 font-mono"
+                className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
               />
               {searchQuery && (
                 <button
@@ -208,7 +174,7 @@ export const ClusterView: React.FC = () => {
                 name="clusterStatusFilter"
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
-                className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500 cursor-pointer"
+                className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
               >
                 <option value="all">All Pods ({pods.length})</option>
                 <option value="running">Running Only</option>
@@ -240,7 +206,7 @@ export const ClusterView: React.FC = () => {
           ) : (
             <div className="rounded-md border border-slate-800 bg-slate-900/60 overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs font-mono">
+                <table className="w-full text-left text-xs font-mono tabular-nums">
                   <thead className="bg-slate-800/60 text-slate-400 border-b border-slate-800 text-[10px] uppercase tracking-wider">
                     <tr>
                       <th className="p-4">Pod Name</th>
@@ -266,8 +232,16 @@ export const ClusterView: React.FC = () => {
                       return (
                         <tr
                           key={p.name}
+                          tabIndex={0}
+                          aria-label={`Inspect pod ${p.name}`}
                           onClick={() => setSelectedPod(p)}
-                          className="hover:bg-slate-800/40 cursor-pointer transition group"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedPod(p);
+                            }
+                          }}
+                          className="hover:bg-slate-800/40 cursor-pointer transition-colors group"
                         >
                           <td className="p-4 font-semibold text-slate-100 group-hover:text-cyan-300 transition">
                             <div className="flex items-center gap-2">
@@ -298,7 +272,7 @@ export const ClusterView: React.FC = () => {
                                 ) : null}
                               </span>
                             ) : (
-                              <span className="text-slate-500">—</span>
+                              <span className="text-slate-400">—</span>
                             )}
                           </td>
                           <td className="p-4 text-slate-200">
@@ -320,7 +294,7 @@ export const ClusterView: React.FC = () => {
                                 ) : null}
                               </span>
                             ) : (
-                              <span className="text-slate-500">—</span>
+                              <span className="text-slate-400">—</span>
                             )}
                           </td>
                           <td className="p-4 text-cyan-400 font-semibold">{p.ip || '-'}</td>
@@ -348,7 +322,7 @@ export const ClusterView: React.FC = () => {
                                 e.stopPropagation();
                                 handleOpenPodLogs(p);
                               }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500 text-emerald-400 hover:text-slate-950 font-semibold border border-emerald-500/30 transition text-[11px]"
+                              className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500 text-emerald-400 hover:text-slate-950 font-semibold border border-emerald-500/30 text-[11px]"
                               title="Stream Pod Logs"
                             >
                               <Terminal className="w-3.5 h-3.5" />

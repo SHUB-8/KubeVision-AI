@@ -55,8 +55,8 @@ const MainContent: React.FC = () => {
   // right after — doubling the backend's most expensive calls on every load.
   if (!configReady) {
     return (
-      <main className="flex-1 min-h-0 overflow-y-auto flex items-center justify-center">
-        <div className="text-slate-400 text-sm font-mono animate-pulse">Loading configuration…</div>
+      <main id="main-content" tabIndex={-1} className="flex-1 min-h-0 overflow-y-auto flex items-center justify-center focus:outline-none">
+        <LoadingSpinner size="sm" message="Loading configuration…" />
       </main>
     );
   }
@@ -65,7 +65,9 @@ const MainContent: React.FC = () => {
 
   return (
     <main
-      className={`flex-1 min-h-0 flex flex-col ${
+      id="main-content"
+      tabIndex={-1}
+      className={`flex-1 min-h-0 flex flex-col focus:outline-none ${
         isTopology ? 'overflow-hidden' : 'overflow-y-auto'
       }`}
     >
@@ -99,6 +101,9 @@ const MainContent: React.FC = () => {
 export function App() {
   return (
     <AppProvider>
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
       <div className="h-screen flex bg-slate-950 text-slate-100 font-sans">
         <Navigation />
         <div className="flex-1 flex flex-col min-w-0">

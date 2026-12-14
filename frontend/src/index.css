@@ -51,6 +51,15 @@
 
 :root {
   color-scheme: dark;
+  --color-focus: oklch(0.8 0.1 215);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --dur-press: 160ms;
+  --dur-popover: 180ms;
+  --dur-modal: 220ms;
+  --dur-drawer: 240ms;
+  --dur-toast: 400ms;
 }
 
 body {
@@ -62,18 +71,125 @@ body {
   font-size: 13px;
   line-height: 1.5;
   overflow-x: clip;
+  caret-color: var(--color-cyan-400);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
+a {
+  text-underline-offset: 0.18em;
+}
+
+/* Keyboard skip link — visible only when focused */
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 12px;
+  z-index: 100;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background-color: var(--color-cyan-500);
+  color: var(--color-slate-950);
+  font-size: 12px;
+  font-weight: 600;
+}
+.skip-link:focus {
+  top: 12px;
+}
+
 /* Focus is always visible, never animated. */
 :focus-visible {
-  outline: 2px solid var(--color-cyan-400);
+  outline: 2px solid var(--color-focus);
   outline-offset: 1px;
 }
 
 ::selection {
   background: oklch(0.72 0.11 215 / 0.25);
+  color: var(--color-slate-100);
+}
+
+/* Tactile press feedback for action buttons (Emil Kowalski motion floor). */
+.btn-press {
+  transition:
+    transform var(--dur-press) var(--ease-out),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+.btn-press:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Physical overlay entrances via @starting-style (GPU-only transform + opacity). */
+.kv-popover-tr {
+  transform-origin: top right;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity var(--dur-popover) var(--ease-out),
+    transform var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+.kv-popover-tl {
+  transform-origin: top left;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity var(--dur-popover) var(--ease-out),
+    transform var(--dur-popover) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+.kv-backdrop {
+  opacity: 1;
+  transition: opacity var(--dur-modal) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+.kv-modal {
+  transform-origin: center;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity var(--dur-modal) var(--ease-out),
+    transform var(--dur-modal) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+.kv-drawer-right {
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    opacity var(--dur-drawer) var(--ease-drawer),
+    transform var(--dur-drawer) var(--ease-drawer);
+  @starting-style {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+
+.kv-toast {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--dur-toast) ease,
+    transform var(--dur-toast) ease;
+  @starting-style {
+    opacity: 0;
+    transform: translateY(100%);
+  }
 }
 
 /* Scrollbars: quiet, square-ish, blend into the paper. */
@@ -124,12 +240,30 @@ body {
   fill: var(--color-slate-950) !important;
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .kv-hover-brighten:hover,
+  .group:hover .kv-hover-brighten {
+    filter: brightness(1.18);
+  }
+}
+
+/* Reduced motion: preserve quick opacity/color feedback, drop movement/scale/pulse. */
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+  .btn-press:active:not(:disabled) {
+    transform: none;
+  }
+  .kv-popover-tr,
+  .kv-popover-tl,
+  .kv-modal,
+  .kv-drawer-right,
+  .kv-toast {
+    transition: opacity 120ms ease;
+    @starting-style {
+      opacity: 0;
+      transform: none;
+    }
+  }
+  .animate-pulse {
+    animation: none !important;
   }
 }

@@ -4,27 +4,14 @@ import { api } from '../../services/api';
 import { useApp } from '../../context/useApp';
 import { TraceLogs } from '../../types/api';
 import { LoadingSpinner } from '../common/LoadingSpinner';
+import { unwrapLogLine } from '../../lib/logs';
 
 interface TraceLogsPanelProps {
   traceId: string;
   onClose: () => void;
 }
 
-/** Fluent Bit may forward the whole structured record; show the message field. */
-const displayLine = (line: string): string => {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith('{')) return trimmed;
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    const message = parsed.log ?? parsed.message ?? parsed.msg;
-    if (typeof message === 'string') {
-      return message.trim() === '' ? '(empty stdout line)' : message;
-    }
-    return trimmed;
-  } catch {
-    return trimmed;
-  }
-};
+const displayLine = (line: string): string => unwrapLogLine(line).message.trim();
 
 /** Nanosecond strings exceed Number precision; keep only the millisecond prefix. */
 const nsToMs = (ns: string): number => Number(ns.slice(0, 13));

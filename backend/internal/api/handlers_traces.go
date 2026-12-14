@@ -30,6 +30,7 @@ func (h *Handlers) GetTraces(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	h.langCatalog.NoteSpans(spans)
 	c.JSON(http.StatusOK, models.Trace{TraceID: traceID, Spans: spans})
 }
 
@@ -109,6 +110,9 @@ func (h *Handlers) SearchTraces(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	for _, tr := range traces {
+		h.langCatalog.NoteSpans(tr.Spans)
 	}
 	c.JSON(http.StatusOK, traces)
 }

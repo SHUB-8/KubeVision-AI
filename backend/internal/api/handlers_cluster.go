@@ -2,17 +2,16 @@ package api
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"github.com/gin-gonic/gin"
-	"github.com/kubevision/backend/internal/clients/k8s"
-	"github.com/kubevision/backend/internal/clients/prometheus"
-	"github.com/kubevision/backend/models"
 	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
-	"time"
+	"sync"
+
+	"github.com/gin-gonic/gin"
+	"github.com/kubevision/backend/internal/clients/k8s"
+	"github.com/kubevision/backend/internal/clients/prometheus"
+	"github.com/kubevision/backend/models"
 )
 
 func (h *Handlers) GetClusterInfo(c *gin.Context) {
@@ -31,85 +30,59 @@ func (h *Handlers) GetClusterInfo(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	pods, err := h.k8sClient.GetPods(ctx, namespace)
-	if err == nil {
+	if pods, err := h.k8sClient.GetPods(ctx, namespace); err == nil {
 		info.Pods = pods
 	} else {
 		slog.Warn("cluster response could not load namespace pods", "namespace", namespace, "error", err)
 	}
 
-	pvcs, err := h.k8sClient.GetPersistentVolumeClaims(ctx, namespace)
-	if err == nil {
+	if pvcs, err := h.k8sClient.GetPersistentVolumeClaims(ctx, namespace); err == nil {
 		info.PVCs = pvcs
 	} else {
 		slog.Warn("cluster response could not load namespace PVCs", "namespace", namespace, "error", err)
 	}
 
-	if h.promClient != nil && len(info.Pods) > 0 {
-		results := prometheus.FetchParallel(
-			func() (json.RawMessage, error) { return h.promClient.GetPodCPUUsage(ctx, namespace) },
-			func() (json.RawMessage, error) { return h.promClient.GetPodMemoryUsage(ctx, namespace) },
-			func() (json.RawMessage, error) { return h.promClient.GetPodCPULimits(ctx, namespace) },
-			func() (json.RawMessage, error) { return h.promClient.GetPodMemoryLimits(ctx, namespace) },
+	if h.promClient != nil {
+		var (
+			podRes     prometheus.PodResources
+			clusterRes prometheus.ClusterResources
+			clusterErr error
+			wg         sync.WaitGroup
 		)
-
-		cpuUsageMap := make(map[string]float64)
-		for _, r := range prometheus.ParseMetricEntries(results[0]) {
-			if pod := prometheus.ExtractPodName(r.Metric); pod != "" {
-				cpuUsageMap[pod] = r.FloatValue()
-			}
+		if len(info.Pods) > 0 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				podRes, _ = h.promClient.FetchPodResources(ctx, namespace)
+			}()
 		}
-
-		memUsageMap := make(map[string]float64)
-		for _, r := range prometheus.ParseMetricEntries(results[1]) {
-			if pod := prometheus.ExtractPodName(r.Metric); pod != "" {
-				memUsageMap[pod] = r.FloatValue()
-			}
-		}
-
-		cpuLimitMap := make(map[string]float64)
-		for _, r := range prometheus.ParseMetricEntries(results[2]) {
-			if pod := prometheus.ExtractPodName(r.Metric); pod != "" {
-				cpuLimitMap[pod] = r.FloatValue()
-			}
-		}
-
-		memLimitMap := make(map[string]float64)
-		for _, r := range prometheus.ParseMetricEntries(results[3]) {
-			if pod := prometheus.ExtractPodName(r.Metric); pod != "" {
-				memLimitMap[pod] = r.FloatValue()
-			}
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			clusterRes, clusterErr = h.promClient.FetchClusterResources(ctx)
+		}()
+		wg.Wait()
 
 		for i := range info.Pods {
 			podName := info.Pods[i].Name
-			if val, ok := cpuUsageMap[podName]; ok {
+			if val, ok := podRes.CPUUsage[podName]; ok {
 				info.Pods[i].CPUUsageCores = val
 			}
-			if val, ok := memUsageMap[podName]; ok {
+			if val, ok := podRes.MemoryUsage[podName]; ok {
 				info.Pods[i].MemoryUsageBytes = val
 			}
-			if val, ok := cpuLimitMap[podName]; ok {
+			if val, ok := podRes.CPULimits[podName]; ok {
 				info.Pods[i].CPULimitCores = val
 			}
-			if val, ok := memLimitMap[podName]; ok {
+			if val, ok := podRes.MemoryLimits[podName]; ok {
 				info.Pods[i].MemoryLimitBytes = val
 			}
 		}
-	}
-
-	if h.promClient != nil {
-		if cpuUsage, err := h.promClient.GetClusterCPUUsage(ctx); err == nil {
-			info.CPUUsageCores = cpuUsage
-		}
-		if cpuTotal, err := h.promClient.GetClusterCPUTotal(ctx); err == nil {
-			info.CPUTotalCores = cpuTotal
-		}
-		if memUsage, err := h.promClient.GetClusterMemoryUsage(ctx); err == nil {
-			info.MemoryUsageBytes = memUsage
-		}
-		if memTotal, err := h.promClient.GetClusterMemoryTotal(ctx); err == nil {
-			info.MemoryTotalBytes = memTotal
+		if clusterErr == nil || clusterRes.CPUTotalCores > 0 || clusterRes.MemoryTotalBytes > 0 {
+			info.CPUUsageCores = clusterRes.CPUUsageCores
+			info.CPUTotalCores = clusterRes.CPUTotalCores
+			info.MemoryUsageBytes = clusterRes.MemoryUsageBytes
+			info.MemoryTotalBytes = clusterRes.MemoryTotalBytes
 		}
 	}
 
@@ -161,7 +134,7 @@ func (h *Handlers) GetBaselines(c *gin.Context) {
 		return
 	}
 	if window != "" && !validWindow(window) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "window must be a valid Prometheus duration"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "window must be a Prometheus duration"})
 		return
 	}
 	baselines, err := h.baseliner.GetBaselines(namespace, service, window)
@@ -187,31 +160,10 @@ func (h *Handlers) GetK8sEvents(c *gin.Context) {
 		limit = parsed
 	}
 
-	var events []models.KubernetesEvent
-	err := h.store.IterateValues(fmt.Sprintf("event:k8s:%s:", namespace), func(val []byte) error {
-		var event models.KubernetesEvent
-		if err := json.Unmarshal(val, &event); err != nil {
-			return nil
-		}
-		if event.Namespace == namespace {
-			events = append(events, event)
-		}
-		return nil
-	})
+	events, err := h.store.ListK8sEvents(namespace, limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
-	}
-	sort.Slice(events, func(i, j int) bool {
-		left, leftErr := time.Parse(time.RFC3339Nano, events[i].LastObservedAt)
-		right, rightErr := time.Parse(time.RFC3339Nano, events[j].LastObservedAt)
-		if leftErr != nil || rightErr != nil {
-			return events[i].LastObservedAt > events[j].LastObservedAt
-		}
-		return left.After(right)
-	})
-	if len(events) > limit {
-		events = events[:limit]
 	}
 	c.JSON(http.StatusOK, events)
 }

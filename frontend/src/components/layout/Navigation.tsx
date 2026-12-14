@@ -8,16 +8,7 @@ import { TABS } from './tabs';
  * TABS list — see MobileNav in App.tsx.
  */
 export const Navigation: React.FC = () => {
-  const { activeTab, setActiveTab, setSelectedService, setSelectedTraceId, setLogSeed, setTraceSeed, triggerNavReset } = useApp();
-
-  const navigateTab = (tabId: typeof TABS[number]['id']) => {
-    setSelectedService(null);
-    setSelectedTraceId(null);
-    setLogSeed(null);
-    setTraceSeed(null);
-    triggerNavReset();
-    setActiveTab(tabId);
-  };
+  const { activeTab, navigateTab } = useApp();
 
   return (
     <nav
@@ -32,7 +23,7 @@ export const Navigation: React.FC = () => {
         </span>
       </div>
 
-      <div className="flex-1 py-2">
+      <div className="flex-1 px-2 py-2 space-y-0.5">
         {TABS.map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;
@@ -41,17 +32,14 @@ export const Navigation: React.FC = () => {
               key={tab.id}
               onClick={() => navigateTab(tab.id)}
               aria-current={isActive ? 'page' : undefined}
-              className={`relative w-full flex items-center gap-2.5 pl-4 pr-3 py-1.5 text-[13px] transition-colors ${
+              className={`btn-press w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] ${
                 isActive
-                  ? 'bg-slate-900 text-slate-100 font-medium'
+                  ? 'bg-slate-900 text-slate-100 font-medium ring-1 ring-inset ring-slate-800'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
               }`}
             >
-              {isActive && (
-                <span className="absolute left-0 top-1 bottom-1 w-0.5 bg-cyan-400" />
-              )}
               <Icon
-                className={`w-4 h-4 ${isActive ? 'text-cyan-400' : 'text-slate-500'}`}
+                className={`w-4 h-4 shrink-0 ${isActive ? 'text-cyan-400' : 'text-slate-400'}`}
               />
               {tab.label}
             </button>
@@ -65,7 +53,7 @@ export const Navigation: React.FC = () => {
 
 /** Horizontal nav for <md screens, rendered under the status bar. */
 export const MobileNav: React.FC = () => {
-  const { activeTab, setActiveTab, setSelectedService, setSelectedTraceId, setLogSeed, setTraceSeed, triggerNavReset } = useApp();
+  const { activeTab, navigateTab } = useApp();
   // The native scrollbar drew a stray pill under the tabs on mobile; it stays
   // scrollable, only the bar itself is hidden.
   return (
@@ -79,18 +67,11 @@ export const MobileNav: React.FC = () => {
         return (
           <button
             key={tab.id}
-            onClick={() => {
-              setSelectedService(null);
-              setSelectedTraceId(null);
-              setLogSeed(null);
-              setTraceSeed(null);
-              triggerNavReset();
-              setActiveTab(tab.id);
-            }}
+            onClick={() => navigateTab(tab.id)}
             aria-current={isActive ? 'page' : undefined}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs whitespace-nowrap ${
+            className={`btn-press flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs whitespace-nowrap ${
               isActive
-                ? 'bg-slate-800 text-slate-100'
+                ? 'bg-slate-800 text-slate-100 font-medium'
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >

@@ -1,10 +1,14 @@
 package k8s
 
 import (
+	"context"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestExtractServiceName(t *testing.T) {
@@ -89,5 +93,58 @@ func TestFilterUserNamespaces(t *testing.T) {
 	kept := FilterUserNamespaces([]string{"monitoring", "boutique"}, "monitoring")
 	if len(kept) != 2 || kept[0] != "monitoring" {
 		t.Errorf("expected keep list to retain monitoring, got %v", kept)
+	}
+}
+
+func TestGetNamespaceInventorySingleCachedFetch(t *testing.T) {
+	cs := fake.NewClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "frontend-abc-123",
+				Namespace: "boutique",
+				Labels:    map[string]string{"app": "frontend"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.42.0.10"},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "frontend", Namespace: "boutique"},
+			Spec: corev1.ServiceSpec{
+				ClusterIP: "10.43.0.10",
+				Ports:     []corev1.ServicePort{{Name: "http", Port: 8080}},
+			},
+		},
+	)
+
+	var podLists, svcLists int
+	cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		podLists++
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+		svcLists++
+		return false, nil, nil
+	})
+
+	client := NewClientWithClientset(cs, "k3s")
+	inv, err := client.GetNamespaceInventory(context.Background(), "boutique")
+	if err != nil {
+		t.Fatalf("GetNamespaceInventory: %v", err)
+	}
+	if len(inv.Pods) != 1 || inv.IPToService["10.42.0.10"] != "frontend" || inv.IPToService["10.43.0.10"] != "frontend" {
+		t.Fatalf("unexpected inventory: %+v", inv)
+	}
+	if inv.ServiceProtocols["frontend"] != "HTTP/1.1" {
+		t.Fatalf("expected HTTP/1.1 protocol, got %q", inv.ServiceProtocols["frontend"])
+	}
+
+	// Subsequent calls within TTL hit cache without extra API server List calls.
+	if _, err := client.GetServicePortProtocols(context.Background(), "boutique"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetPodIPs(context.Background(), "boutique"); err != nil {
+		t.Fatal(err)
+	}
+	if podLists != 1 || svcLists != 1 {
+		t.Fatalf("expected 1 pod list and 1 service list, got pods=%d svcs=%d", podLists, svcLists)
 	}
 }
