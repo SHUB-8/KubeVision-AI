@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -41,6 +42,10 @@ func (h *Handlers) GetServices(c *gin.Context) {
 		serviceMap := make(map[string]*models.Service)
 		phaseCounts := make(map[string][3]int)
 		for _, pod := range inv.Pods {
+			// Completed Job pods are terminal and should not count toward live service replicas or readiness.
+			if pod.Status == "Succeeded" {
+				continue
+			}
 			svcName := k8s.PodWorkloadName(pod)
 			counts := phaseCounts[svcName]
 			switch pod.Status {
@@ -61,13 +66,26 @@ func (h *Handlers) GetServices(c *gin.Context) {
 			}
 			svc := serviceMap[svcName]
 			svc.Replicas++
-			if pod.Status == "Running" {
+			if pod.Ready {
 				svc.Ready++
 			}
 		}
 		for name, counts := range phaseCounts {
-			serviceMap[name].Status = deriveServiceStatus(counts[0], counts[1], counts[2])
+			svc := serviceMap[name]
+			svc.Status = deriveServiceStatus(counts[0], counts[1], counts[2], svc.Ready, svc.Replicas)
 		}
+
+		var (
+			langMap map[string]string
+			snap    prometheus.WorkloadREDSnapshot
+			promErr error
+			wg      sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			langMap = h.langCatalog.ForNamespace(reqCtx, namespace)
+		}()
 
 		if h.promClient != nil {
 			knownServices := prometheus.BuildServiceLookup()
@@ -77,10 +95,13 @@ func (h *Handlers) GetServices(c *gin.Context) {
 			for svcName := range inv.ServiceProtocols {
 				prometheus.RegisterServiceLookupNames(knownServices, svcName)
 			}
-			snap, _ := h.promClient.FetchWorkloadRED(reqCtx, namespace, window, prometheus.WorkloadREDOptions{
+			snap, promErr = h.promClient.FetchWorkloadRED(reqCtx, namespace, window, prometheus.WorkloadREDOptions{
 				KnownServices: knownServices,
 				Quantiles:     []string{"0.95"},
 			})
+			if promErr != nil {
+				slog.Warn("service RED telemetry failed", "namespace", namespace, "window", window, "error", promErr)
+			}
 			for name, w := range services.AggregateWorkloadRED(snap) {
 				svc, ok := serviceMap[name]
 				if !ok {
@@ -98,8 +119,16 @@ func (h *Handlers) GetServices(c *gin.Context) {
 				}
 			}
 		}
+		wg.Wait()
 
-		if h.topologySvc != nil {
+		needsTopologyEnrichment := false
+		for _, svc := range serviceMap {
+			if svc.Rate == 0 {
+				needsTopologyEnrichment = true
+				break
+			}
+		}
+		if needsTopologyEnrichment && h.topologySvc != nil {
 			if topo := h.cachedOrFetchTopology(reqCtx, namespace, window); topo != nil {
 				enrichMissingServiceRatesFromTopology(serviceMap, topo.Edges)
 			}
@@ -109,23 +138,28 @@ func (h *Handlers) GetServices(c *gin.Context) {
 		for _, svc := range serviceMap {
 			out = append(out, *svc)
 		}
-		return services.AttachServiceLanguages(out, h.langCatalog.ForNamespace(reqCtx, namespace)), nil
+		return services.AttachServiceLanguages(out, langMap), nil
 	})
 }
 
 func (h *Handlers) cachedOrFetchTopology(ctx context.Context, namespace, window string) *models.Topology {
-	if body, ok := responseCache.get("topology:" + namespace + ":" + window); ok {
-		var cachedTopo models.Topology
-		if err := json.Unmarshal(body, &cachedTopo); err == nil {
-			return &cachedTopo
+	key := "topology:" + namespace + ":" + window
+	body, err := responseCache.getOrCompute(key, 5*time.Second, func() ([]byte, error) {
+		fetched, err := h.topologySvc.GetTopology(ctx, namespace, window)
+		if err != nil {
+			return nil, err
 		}
-	}
-	fetched, err := h.topologySvc.GetTopology(ctx, namespace, window)
+		return json.Marshal(fetched)
+	})
 	if err != nil {
 		slog.Warn("service response topology enrichment failed", "namespace", namespace, "window", window, "error", err)
 		return nil
 	}
-	return fetched
+	var cachedTopo models.Topology
+	if err := json.Unmarshal(body, &cachedTopo); err != nil {
+		return nil
+	}
+	return &cachedTopo
 }
 
 func setServiceRate(svc *models.Service, value float64, source string) {
@@ -149,26 +183,76 @@ func setServiceLatency(svc *models.Service, value float64, source string) {
 }
 
 func enrichMissingServiceRatesFromTopology(serviceMap map[string]*models.Service, edges []models.Edge) {
+	missing := make(map[string]bool)
+	for name, svc := range serviceMap {
+		if svc.Rate == 0 {
+			missing[name] = true
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+
+	inboundSum := make(map[string]float64)
+	inboundSrc := make(map[string]string)
+	outboundSum := make(map[string]float64)
+	outboundSrc := make(map[string]string)
+
 	for _, edge := range edges {
 		if edge.Rate <= 0 || edge.RateSource == "" {
 			continue
 		}
-		if target, ok := serviceMap[edge.Target]; ok && target.Rate == 0 {
-			setServiceRate(target, edge.Rate, edge.RateSource)
+		if missing[edge.Target] {
+			inboundSum[edge.Target] += edge.Rate
+			inboundSrc[edge.Target] = weakerRateSource(inboundSrc[edge.Target], edge.RateSource)
 		}
-		if source, ok := serviceMap[edge.Source]; ok && source.Rate == 0 {
-			setServiceRate(source, edge.Rate, edge.RateSource)
+		if missing[edge.Source] {
+			outboundSum[edge.Source] += edge.Rate
+			outboundSrc[edge.Source] = weakerRateSource(outboundSrc[edge.Source], edge.RateSource)
+		}
+	}
+
+	for name := range missing {
+		svc := serviceMap[name]
+		if inboundSum[name] > 0 {
+			setServiceRate(svc, inboundSum[name], inboundSrc[name])
+		} else if outboundSum[name] > 0 {
+			setServiceRate(svc, outboundSum[name], outboundSrc[name])
 		}
 	}
 }
 
-func deriveServiceStatus(running, pending, failed int) string {
+func weakerRateSource(a, b string) string {
+	rank := func(s string) int {
+		switch s {
+		case models.SourceMetrics:
+			return 1
+		case models.SourceClientObserved:
+			return 2
+		case models.SourceTraces:
+			return 3
+		case models.SourceEstimated:
+			return 4
+		default:
+			return 0
+		}
+	}
+	if a == "" {
+		return b
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
+}
+
+func deriveServiceStatus(running, pending, failed int, ready, replicas int32) string {
 	switch {
 	case failed > 0:
 		return "Failed"
 	case pending > 0 && running == 0:
 		return "Pending"
-	case pending > 0:
+	case pending > 0 || ready < replicas:
 		return "Degraded"
 	case running > 0:
 		return "Running"

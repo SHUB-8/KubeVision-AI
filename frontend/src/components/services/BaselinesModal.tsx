@@ -5,6 +5,8 @@ import { api } from '../../services/api';
 import { Baseline } from '../../types/api';
 import { X, RefreshCw, Database, TrendingUp } from 'lucide-react';
 import { LoadingSpinner } from '../common/LoadingSpinner';
+import { IconButton } from '../common/IconButton';
+import { StatusBanner } from '../common/StatusBanner';
 import { formatAge, formatErrorRate, formatMs, formatRate } from '../../lib/format';
 import { isMinBucketQuantileFloor } from '../../lib/trace';
 
@@ -116,13 +118,13 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
               </p>
             </div>
           </div>
-          <button
+          <IconButton
             onClick={onClose}
-            aria-label="Close baselines modal"
-            className="btn-press p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800"
+            label="Close baselines modal"
+            className="text-slate-400 hover:text-slate-200 hover:bg-slate-800 shrink-0"
           >
-            <X className="w-5 h-5" />
-          </button>
+            <X className="w-5 h-5" aria-hidden="true" />
+          </IconButton>
         </div>
 
         {/* Modal Body */}
@@ -141,12 +143,24 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
             </button>
           </div>
 
+          {recalculating && (
+            <StatusBanner
+              variant="info"
+              className="px-3 py-2 rounded-md bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 text-xs font-mono"
+            >
+              Recalculating baselines from Prometheus…
+            </StatusBanner>
+          )}
+
           {loading ? (
             <LoadingSpinner message="Loading stored baselines…" />
           ) : error ? (
-            <div className="p-4 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs">
+            <StatusBanner
+              variant="error"
+              className="p-4 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs"
+            >
               {error}
-            </div>
+            </StatusBanner>
           ) : baselines.length === 0 ? (
             <div className="p-8 text-center bg-slate-800/30 rounded-md border border-dashed border-slate-700">
               <TrendingUp className="w-8 h-8 text-slate-500 mx-auto mb-2" />
@@ -156,15 +170,15 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
               </p>
             </div>
           ) : (
-            <div className="border border-slate-800 rounded-md overflow-hidden">
+            <div className="border border-slate-800 rounded-md overflow-x-auto">
               <table className="w-full text-left text-xs font-mono tabular-nums">
                 <thead className="bg-slate-800/60 text-slate-400 border-b border-slate-800 text-[11px] uppercase">
                   <tr>
-                    <th className="p-3">Endpoint</th>
-                    <th className="p-3">Metric</th>
-                    <th className="p-3 text-right">Snapshot Value</th>
-                    <th className="p-3 text-right">Window</th>
-                    <th className="p-3 text-right">Updated</th>
+                    <th scope="col" className="p-3">Endpoint</th>
+                    <th scope="col" className="p-3">Metric</th>
+                    <th scope="col" className="p-3 text-right">Snapshot Value</th>
+                    <th scope="col" className="p-3 text-right">Window</th>
+                    <th scope="col" className="p-3 text-right">Updated</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60 text-slate-200">

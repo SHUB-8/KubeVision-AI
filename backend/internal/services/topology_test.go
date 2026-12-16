@@ -194,3 +194,23 @@ func TestDeterministicEdgeIDsAcrossRefreshes(t *testing.T) {
 		}
 	}
 }
+
+func TestProcessFlowsDeduplicatesIntraNamespaceBytes(t *testing.T) {
+	b := newEdgeBuilder("boutique", map[string]string{}, map[string]string{}, map[string]models.Node{})
+	flow := rawMetricEntry{
+		Metric: map[string]string{
+			"k8s_src_owner_name": "frontend",
+			"k8s_dst_owner_name": "cartservice",
+			"k8s_src_namespace":  "boutique",
+			"k8s_dst_namespace":  "boutique",
+			"direction":          "request",
+		},
+		Value: []any{1700000000, "1024"},
+	}
+	b.processFlows([]rawMetricEntry{flow})
+	b.processFlows([]rawMetricEntry{flow})
+	edges := b.finalizeEdges(map[string]float64{})
+	if len(edges) != 1 || edges[0].BytesRate != 1024 {
+		t.Fatalf("expected 1 edge with 1024 bytesRate, got %+v", edges)
+	}
+}

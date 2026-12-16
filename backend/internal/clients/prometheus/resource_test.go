@@ -1,8 +1,12 @@
 package prometheus
 
 import (
+	"context"
 	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -80,5 +84,44 @@ func TestMergeEndpointRPCErrorRatiosAndSeries(t *testing.T) {
 	wantRatio := 0.05 / 0.15
 	if math.Abs(gotRatio-wantRatio) > 1e-6 {
 		t.Fatalf("paymentservice error ratio = %f, want %f", gotRatio, wantRatio)
+	}
+}
+
+func TestFetchClusterResourcesAndStrictErrorsOK(t *testing.T) {
+	var seenCPUQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		if strings.Contains(q, "node_cpu_seconds_total") && strings.Contains(q, "count(") {
+			seenCPUQuery = q
+		}
+		if strings.Contains(q, "http_server_request_duration_seconds_count") && strings.Contains(q, "5..") {
+			http.Error(w, "prom partial failure", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data":   map[string]any{"resultType": "vector", "result": []any{}},
+		})
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	if _, err := c.FetchClusterResources(context.Background()); err != nil {
+		t.Fatalf("FetchClusterResources: %v", err)
+	}
+	if !strings.Contains(seenCPUQuery, "count by (instance, cpu)") {
+		t.Fatalf("expected per-instance CPU count query, got %q", seenCPUQuery)
+	}
+
+	snap, err := c.FetchWorkloadRED(context.Background(), "boutique", "5m", WorkloadREDOptions{})
+	if err != nil {
+		t.Fatalf("FetchWorkloadRED unexpected rate error: %v", err)
+	}
+	if !snap.RatesOK {
+		t.Fatal("expected RatesOK to be true")
+	}
+	if snap.ErrorsOK {
+		t.Fatal("expected ErrorsOK to be false when HTTP error query failed")
 	}
 }

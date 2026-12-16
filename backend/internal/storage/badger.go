@@ -17,9 +17,16 @@ var (
 	ErrNotFound      = errors.New("key not found")
 )
 
+type batchEntry struct {
+	key string
+	val []byte
+	ttl time.Duration
+}
+
 type kvBackend interface {
 	close() error
 	set(key string, val []byte, ttl time.Duration) error
+	setBatch(items []batchEntry) error
 	get(key string) ([]byte, error)
 	delete(key string) error
 	list(prefix string) (map[string][]byte, error)
@@ -108,6 +115,24 @@ func (b *badgerBackend) set(key string, val []byte, ttl time.Duration) error {
 		}
 		return txn.SetEntry(entry)
 	})
+}
+
+func (b *badgerBackend) setBatch(items []batchEntry) error {
+	if len(items) == 0 {
+		return nil
+	}
+	wb := b.db.NewWriteBatch()
+	defer wb.Cancel()
+	for _, it := range items {
+		entry := badger.NewEntry([]byte(it.key), it.val)
+		if it.ttl > 0 {
+			entry = entry.WithTTL(it.ttl)
+		}
+		if err := wb.SetEntry(entry); err != nil {
+			return err
+		}
+	}
+	return wb.Flush()
 }
 
 func (b *badgerBackend) get(key string) ([]byte, error) {

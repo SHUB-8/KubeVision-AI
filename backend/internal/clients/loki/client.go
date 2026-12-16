@@ -45,15 +45,22 @@ func NewClient(baseURL string) *Client {
 }
 
 func (c *Client) QueryRange(ctx context.Context, logQL string, start, end string, limit int) ([]models.LogEntry, error) {
+	return c.QueryRangeWithDirection(ctx, logQL, start, end, limit, "backward")
+}
+
+func (c *Client) QueryRangeWithDirection(ctx context.Context, logQL string, start, end string, limit int, direction string) ([]models.LogEntry, error) {
 	if limit <= 0 {
 		limit = 100
+	}
+	if direction != "forward" {
+		direction = "backward"
 	}
 	params := url.Values{}
 	params.Set("query", logQL)
 	params.Set("start", start)
 	params.Set("end", end)
 	params.Set("limit", fmt.Sprintf("%d", limit))
-	params.Set("direction", "backward")
+	params.Set("direction", direction)
 
 	u := fmt.Sprintf("%s/loki/api/v1/query_range?%s", c.baseURL, params.Encode())
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
@@ -107,10 +114,16 @@ func (c *Client) QueryRange(ctx context.Context, logQL string, start, end string
 
 	// Loki returns one sorted list per stream; flattening them as-is yields a
 	// stream-major order that reads as shuffled once several pods are queried
-	// together. Merge by timestamp — direction=backward means newest first.
+	// together. Merge by timestamp respecting the requested query direction.
 	sort.SliceStable(entries, func(i, j int) bool {
 		ti, tiErr := strconv.ParseInt(entries[i].Timestamp, 10, 64)
 		tj, tjErr := strconv.ParseInt(entries[j].Timestamp, 10, 64)
+		if direction == "forward" {
+			if tiErr != nil || tjErr != nil {
+				return entries[i].Timestamp < entries[j].Timestamp
+			}
+			return ti < tj
+		}
 		if tiErr != nil || tjErr != nil {
 			return entries[i].Timestamp > entries[j].Timestamp
 		}
@@ -120,6 +133,37 @@ func (c *Client) QueryRange(ctx context.Context, logQL string, start, end string
 		entries = entries[:limit]
 	}
 	return entries, nil
+}
+
+// BuildLogQLForPods selects an exact deduplicated list of pod names in a namespace.
+func BuildLogQLForPods(namespace string, pods []string, filter string) string {
+	selectors := fmt.Sprintf(`kubernetes_namespace_name=%s`, strconv.Quote(namespace))
+	seen := make(map[string]struct{}, len(pods))
+	patterns := make([]string, 0, len(pods))
+	for _, pod := range pods {
+		pod = strings.TrimSpace(pod)
+		if pod == "" {
+			continue
+		}
+		if _, ok := seen[pod]; ok {
+			continue
+		}
+		seen[pod] = struct{}{}
+		patterns = append(patterns, regexp.QuoteMeta(pod))
+	}
+	if len(patterns) > 0 {
+		sort.Strings(patterns)
+		selectors += fmt.Sprintf(`, kubernetes_pod_name=~%s`, strconv.Quote("^("+strings.Join(patterns, "|")+")$"))
+	}
+	query := fmt.Sprintf(`{%s}`, selectors)
+	if filter != "" {
+		f := filter
+		if !strings.HasPrefix(f, "(?") {
+			f = "(?i)" + f
+		}
+		query += fmt.Sprintf(` |~ %s`, strconv.Quote(f))
+	}
+	return query
 }
 
 // BuildLogQLForServices selects the pods of several services in one query.
@@ -200,12 +244,13 @@ func (c *Client) Health(ctx context.Context) error {
 // containers' output as the full record JSON (with embedded kubernetes
 // metadata); the actual message lives in the "log" field.
 func normalizeLogLine(line string) string {
+	trimmed := strings.TrimSpace(line)
 	var envelope struct {
-		Log string `json:"log"`
+		Log *string `json:"log"`
 	}
-	if strings.HasPrefix(line, "{") && strings.HasSuffix(line, "}") {
-		if err := json.Unmarshal([]byte(line), &envelope); err == nil && envelope.Log != "" {
-			return strings.TrimRight(envelope.Log, "\n\r")
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+		if err := json.Unmarshal([]byte(trimmed), &envelope); err == nil && envelope.Log != nil {
+			return strings.TrimRight(*envelope.Log, "\n\r")
 		}
 	}
 	return line
@@ -213,6 +258,7 @@ func normalizeLogLine(line string) string {
 
 type lokiMatrixResponse struct {
 	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
 	Data   struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
@@ -222,22 +268,47 @@ type lokiMatrixResponse struct {
 	} `json:"data"`
 }
 
-// GetLogVolume returns log entry volume and error counts bucketed over time across a time window.
-func (c *Client) GetLogVolume(ctx context.Context, namespace, service string, startSec, endSec int64, step string) ([]models.LogVolumeBucket, error) {
+// ResolveLogVolumeStep resolves the effective step string and duration in seconds for a range.
+func ResolveLogVolumeStep(startSec, endSec int64, step string) (string, int64, error) {
 	if step == "" {
 		span := endSec - startSec
-		if span <= 300 {
-			step = "15s"
-		} else if span <= 1800 {
-			step = "30s"
-		} else if span <= 7200 {
-			step = "1m"
-		} else {
-			step = "5m"
+		switch {
+		case span <= 300:
+			return "15s", 15, nil
+		case span <= 1800:
+			return "30s", 30, nil
+		case span <= 7200:
+			return "1m", 60, nil
+		default:
+			return "5m", 300, nil
 		}
 	}
+	dur, err := time.ParseDuration(step)
+	if err != nil || dur < time.Second || dur > 24*time.Hour {
+		return "", 0, fmt.Errorf("invalid log volume step %q: must be between 1s and 24h", step)
+	}
+	return dur.String(), int64(dur.Seconds()), nil
+}
 
-	baseSelector := BuildLogQL(namespace, service, "")
+// GetLogVolume returns log entry volume and error counts bucketed over time across a time window.
+func (c *Client) GetLogVolume(ctx context.Context, namespace, service string, startSec, endSec int64, step string) ([]models.LogVolumeBucket, error) {
+	return c.GetLogVolumeWithPods(ctx, namespace, service, nil, startSec, endSec, step)
+}
+
+// GetLogVolumeWithPods computes log volume using explicit pod names when resolved, falling back to service matching.
+func (c *Client) GetLogVolumeWithPods(ctx context.Context, namespace, service string, pods []string, startSec, endSec int64, step string) ([]models.LogVolumeBucket, error) {
+	resolvedStep, _, err := ResolveLogVolumeStep(startSec, endSec, step)
+	if err != nil {
+		return nil, err
+	}
+	step = resolvedStep
+
+	var baseSelector string
+	if len(pods) > 0 {
+		baseSelector = BuildLogQLForPods(namespace, pods, "")
+	} else {
+		baseSelector = BuildLogQL(namespace, service, "")
+	}
 	totalLogQL := fmt.Sprintf("sum(count_over_time(%s[%s]))", baseSelector, step)
 	errorLogQL := fmt.Sprintf("sum(count_over_time(%s |~ \"(?i)(error|fatal|panic|exception)\" [%s]))", baseSelector, step)
 
@@ -265,9 +336,15 @@ func (c *Client) GetLogVolume(ctx context.Context, namespace, service string, st
 		if err != nil {
 			return nil, err
 		}
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			return nil, fmt.Errorf("loki query_range status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
 		var matrixResp lokiMatrixResponse
 		if err := json.Unmarshal(body, &matrixResp); err != nil {
 			return nil, err
+		}
+		if matrixResp.Status != "" && matrixResp.Status != "success" {
+			return nil, fmt.Errorf("loki query_range failed (%s): %s", matrixResp.Status, matrixResp.Error)
 		}
 		counts := make(map[int64]int64)
 		for _, s := range matrixResp.Data.Result {
@@ -298,10 +375,12 @@ func (c *Client) GetLogVolume(ctx context.Context, namespace, service string, st
 
 	totalCounts, err := queryMatrix(totalLogQL)
 	if err != nil {
-		slog.Warn("failed to query total log volume", "error", err)
-		return []models.LogVolumeBucket{}, nil
+		return nil, fmt.Errorf("query total log volume: %w", err)
 	}
-	errorCounts, _ := queryMatrix(errorLogQL)
+	errorCounts, err := queryMatrix(errorLogQL)
+	if err != nil {
+		return nil, fmt.Errorf("query error log volume: %w", err)
+	}
 
 	var timestamps []int64
 	for ts := range totalCounts {

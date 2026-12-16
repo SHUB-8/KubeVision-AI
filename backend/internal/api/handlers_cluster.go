@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/kubevision/backend/internal/clients/k8s"
 	"github.com/kubevision/backend/internal/clients/prometheus"
+	"github.com/kubevision/backend/internal/services"
 	"github.com/kubevision/backend/models"
 )
 
@@ -177,7 +178,8 @@ func (h *Handlers) RecalculateBaselines(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.baseliner.CalculateBaselines(c.Request.Context(), namespace, window); err != nil {
+	force := c.Query("force") != "false"
+	if err := h.baseliner.CalculateBaselinesWithOptions(c.Request.Context(), namespace, window, services.BaselineOptions{Force: force}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

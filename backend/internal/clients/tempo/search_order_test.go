@@ -114,3 +114,69 @@ func TestGetTraceChecksHTTPStatus(t *testing.T) {
 		t.Fatalf("expected HTTP 404 error, got %v", err)
 	}
 }
+
+func TestSearchTracesErrorFilterAvoidsTautologyAndSkipsUnfilteredFallback(t *testing.T) {
+	var queries []string
+	var sawTagsFallback bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/search" {
+			if q := r.URL.Query().Get("q"); q != "" {
+				queries = append(queries, q)
+				http.Error(w, "traceql failed", http.StatusInternalServerError)
+				return
+			}
+			if r.URL.Query().Get("tags") != "" {
+				sawTagsFallback = true
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	_, err := c.SearchTraces(context.Background(), "boutique", "frontend", 10, 0, 0, "error", "5ms")
+	if err == nil {
+		t.Fatal("expected error when TraceQL error search fails")
+	}
+	if sawTagsFallback {
+		t.Fatal("status=error search must not fall back to unfiltered tags query")
+	}
+	if len(queries) == 0 {
+		t.Fatal("expected TraceQL query to be sent")
+	}
+	q := queries[0]
+	if strings.Contains(q, `status_code != 0 ||`) {
+		t.Fatalf("tautological != 0 || != \"0\" filter still present in %q", q)
+	}
+	if !strings.Contains(q, `span.rpc.grpc.status_code > 0`) {
+		t.Fatalf("expected typed numeric/string gRPC status filter in %q", q)
+	}
+}
+
+func TestSearchTracesRejectsInvalidMinDuration(t *testing.T) {
+	c := NewClient("http://127.0.0.1:0")
+	if _, err := c.SearchTraces(context.Background(), "boutique", "frontend", 10, 0, 0, "", "5ms || status = ok"); err == nil {
+		t.Fatal("expected invalid minDuration to be rejected")
+	}
+}
+
+func TestDeriveSpanStatusCodeAndTraceMatchesStatus(t *testing.T) {
+	if got := deriveSpanStatusCode("1", map[string]string{"http.status_code": "200"}); got != "STATUS_CODE_OK" {
+		t.Fatalf("numeric 1 status = %q, want STATUS_CODE_OK", got)
+	}
+	if got := deriveSpanStatusCode("STATUS_CODE_OK", map[string]string{
+		"http.response.status_code": "200",
+		"rpc.grpc.status_code":      "13",
+	}); got != "STATUS_CODE_ERROR" {
+		t.Fatalf("gRPC error on HTTP 200 = %q, want STATUS_CODE_ERROR", got)
+	}
+	if !traceMatchesStatus([]models.Span{{StatusCode: "STATUS_CODE_ERROR"}}, "error") {
+		t.Fatal("expected traceMatchesStatus error to match")
+	}
+	if traceMatchesStatus([]models.Span{{StatusCode: "STATUS_CODE_OK"}}, "error") {
+		t.Fatal("healthy trace must not match status=error")
+	}
+	if !traceMatchesStatus([]models.Span{{StatusCode: "STATUS_CODE_UNSET"}}, "unset") {
+		t.Fatal("unset trace should match status=unset")
+	}
+}

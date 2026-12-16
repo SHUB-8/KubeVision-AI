@@ -16,11 +16,20 @@ export const LoadingSpinner: React.FC<LoadingSpinnerProps> = ({
   };
 
   return (
-    <div className="flex flex-col items-center justify-center p-8 gap-3">
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex flex-col items-center justify-center p-8 gap-3"
+    >
       <div
+        aria-hidden="true"
         className={`${sizeClasses[size]} rounded-full border-cyan-500/20 border-t-cyan-400 animate-spin`}
       />
-      {message && <p className="text-xs text-slate-400 font-mono tracking-wide">{message}</p>}
+      {message ? (
+        <p className="text-xs text-slate-400 font-mono tracking-wide">{message}</p>
+      ) : (
+        <span className="sr-only">Loading</span>
+      )}
     </div>
   );
 };

@@ -12,9 +12,10 @@ import {
   MarkerType,
   Node as FlowNode,
   Edge as FlowEdge,
+  type NodeChange,
 } from '@xyflow/react';
 import { useApp } from '../../context/useApp';
-import { api } from '../../services/api';
+import { api, isAbortError } from '../../services/api';
 import { analyzeTopologyCascade, type TopologyCascade } from '../../lib/topologyCascade';
 import type { MetricSource } from '../../types/api';
 import { formatBytesRate, formatErrorRate } from '../../lib/format';
@@ -172,9 +173,11 @@ export const DependencyGraph: React.FC = () => {
   const [isolatedFlowOrigin, setIsolatedFlowOrigin] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState<string>('');
-  // Edge traffic animation: edges with a measured request rate animate by
-  // default (the pre-existing behavior); the toggle switches motion off.
-  const [showTrafficAnim, setShowTrafficAnim] = useState<boolean>(true);
+  // Edge traffic animation: respect prefers-reduced-motion by default; user toggle overrides.
+  const [showTrafficAnim, setShowTrafficAnim] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true;
+    return !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  });
   const [layoutLocked, setLayoutLocked] = useState<boolean>(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const flowInstanceRef = useRef<any>(null);
@@ -183,6 +186,8 @@ export const DependencyGraph: React.FC = () => {
   // fetch callback without making it a dependency.
   const structureKeyRef = useRef<string | null>(null);
   const layoutDirectionRef = useRef<'LR' | 'TB'>('LR');
+  const fetchControllerRef = useRef<AbortController | null>(null);
+  const fetchSeqRef = useRef(0);
 
   const getContainerSize = useCallback(() => {
     if (containerRef.current) {
@@ -198,11 +203,17 @@ export const DependencyGraph: React.FC = () => {
   }, []);
 
   const fetchTopologyData = useCallback(() => {
+    fetchControllerRef.current?.abort();
+    const controller = new AbortController();
+    fetchControllerRef.current = controller;
+    const seq = ++fetchSeqRef.current;
+
     return Promise.all([
-      api.getTopology(activeNamespace, timeWindow),
-      api.getServices(activeNamespace, timeWindow),
+      api.getTopology(activeNamespace, timeWindow, controller.signal),
+      api.getServices(activeNamespace, timeWindow, controller.signal),
     ])
       .then(([topoData, servicesData]) => {
+        if (seq !== fetchSeqRef.current || controller.signal.aborted) return;
         setError(null);
         const serviceMap = new Map(servicesData.map((s) => [s.name, s]));
 
@@ -283,6 +294,7 @@ export const DependencyGraph: React.FC = () => {
             id: node.id,
             type: 'serviceNode',
             position: { x: pos.x, y: pos.y },
+            ariaLabel: `${node.label || node.id}${isEgress ? ' egress' : ''} service, status ${svc?.status || 'Running'}${rate !== undefined ? `, ${rate.toFixed(1)} requests per second` : ''}${node.errorRate ? `, ${(node.errorRate * 100).toFixed(1)}% error rate` : ''}${latencyP95 ? `, ${(latencyP95 * 1000).toFixed(1)} ms p95 latency` : ''}`,
             data: {
               label: node.label || node.id,
               type: node.type,
@@ -407,11 +419,14 @@ export const DependencyGraph: React.FC = () => {
         }
       })
       .catch((err: any) => {
+        if (seq !== fetchSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
         console.error('Error fetching topology:', err);
-        setError(err.message);
+        setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        setLoading(false);
+        if (seq === fetchSeqRef.current && !controller.signal.aborted) {
+          setLoading(false);
+        }
       });
   }, [
     activeNamespace,
@@ -433,6 +448,9 @@ export const DependencyGraph: React.FC = () => {
 
   useEffect(() => {
     void fetchTopologyData();
+    return () => {
+      fetchControllerRef.current?.abort();
+    };
   }, [fetchTopologyData, refreshCount]);
 
   const onNodeClick = (_: React.MouseEvent, node: FlowNode) => {
@@ -591,7 +609,23 @@ export const DependencyGraph: React.FC = () => {
     () => (selectedNodeId ? nodes.find((node) => node.id === selectedNodeId) ?? null : null),
     [nodes, selectedNodeId]
   );
-  const handleCloseDetail = useCallback(() => setSelectedNodeId(null), []);
+  const handleCloseDetail = useCallback(() => {
+    setSelectedNodeId(null);
+    setNodes((nds) => nds.map((n) => (n.selected ? { ...n, selected: false } : n)));
+  }, [setNodes]);
+
+  const handleNodesChange = useCallback(
+    (changes: NodeChange<FlowNode>[]) => {
+      onNodesChange(changes);
+      for (const change of changes) {
+        if (change.type === 'select' && change.selected) {
+          setSelectedNodeId(change.id);
+          return;
+        }
+      }
+    },
+    [onNodesChange],
+  );
 
   const orphanCount = useMemo(
     () => nodes.filter((n: any) => !edges.some((e: any) => e.source === n.id || e.target === n.id)).length,
@@ -658,18 +692,21 @@ export const DependencyGraph: React.FC = () => {
             {searchFocus && (
               <>
                 <span
-                  className={`absolute right-7 top-1/2 -translate-y-1/2 text-[10px] tabular-nums font-mono ${
+                  role="status"
+                  aria-live="polite"
+                  className={`absolute right-8 top-1/2 -translate-y-1/2 text-[10px] tabular-nums font-mono ${
                     searchFocus.matchedIds.size === 0 ? 'text-rose-400' : 'text-cyan-300'
                   }`}
                   title={`${searchFocus.matchedIds.size} matching service${searchFocus.matchedIds.size === 1 ? '' : 's'}`}
                 >
                   {searchFocus.matchedIds.size}
+                  <span className="sr-only"> matching services</span>
                 </span>
                 <button
                   type="button"
                   onClick={() => setFilterQuery('')}
                   aria-label="Clear topology search"
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[24px] min-h-[24px] inline-flex items-center justify-center text-slate-400 hover:text-slate-200 rounded-sm"
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -691,8 +728,10 @@ export const DependencyGraph: React.FC = () => {
 
           {/* Traffic animation: edges with measured rate animate; toggle switches motion off */}
           <button
+            type="button"
+            aria-pressed={showTrafficAnim}
             onClick={() => setShowTrafficAnim((v) => !v)}
-            className={`btn-press hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-mono ${
+            className={`btn-press flex items-center gap-1.5 px-2.5 py-1.5 min-h-[24px] rounded-md border text-[11px] font-mono ${
               showTrafficAnim
                 ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
                 : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700/80 text-slate-300 hover:text-cyan-400'
@@ -707,7 +746,11 @@ export const DependencyGraph: React.FC = () => {
         {/* Cascade strip: summarizes active error flows and lets the user isolate
             and focus any distinct failing origin when multiple chains overlap. */}
         {cascade && cascade.failing.size > 0 && activeFlow && (
-          <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-md border border-rose-500/30 bg-slate-950/95 px-3 py-1.5 text-[11px] font-mono text-rose-200">
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-auto flex max-w-full flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-md border border-rose-500/30 bg-slate-950/95 px-3 py-1.5 text-[11px] font-mono text-rose-200"
+          >
             <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
             <span
               className="truncate"
@@ -793,11 +836,11 @@ export const DependencyGraph: React.FC = () => {
           <ReactFlow
             nodes={displayedNodes}
             edges={displayedEdges}
-            onNodesChange={onNodesChange}
+            onNodesChange={handleNodesChange}
             onEdgesChange={onEdgesChange}
             onNodeClick={onNodeClick}
             onPaneClick={() => {
-              setSelectedNodeId(null);
+              handleCloseDetail();
               setIsolatedFlowOrigin(null);
             }}
             onNodeMouseEnter={(_, node) => setHoveredId(node.id)}

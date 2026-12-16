@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sync"
 
 	"github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/models"
@@ -17,28 +16,30 @@ func (d *Detector) evaluatePrometheusSignatures(
 	podToWorkload map[string]string,
 	knownServices map[string]string,
 	emit func(models.Incident),
-) (redOK bool, resOK bool) {
-	var (
-		redSnap prometheus.WorkloadREDSnapshot
-		podRes  prometheus.PodResources
-		wg      sync.WaitGroup
+) (redErrorsOK bool, redLatencyOK bool, resOK bool) {
+	podRes, _ := d.promClient.FetchPodResources(ctx, namespace)
+	return d.evaluatePrometheusSignaturesWithPodResources(
+		ctx, namespace, window, thresholds, podToWorkload, knownServices, podRes, emit,
 	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		redSnap, _ = d.promClient.FetchWorkloadRED(ctx, namespace, window, prometheus.WorkloadREDOptions{
-			KnownServices:     knownServices,
-			Quantiles:         []string{"0.95"},
-			IncludeEdgeErrors: true,
-		})
-	}()
-	go func() {
-		defer wg.Done()
-		podRes, _ = d.promClient.FetchPodResources(ctx, namespace)
-	}()
-	wg.Wait()
+}
 
-	redOK = redSnap.ErrorsOK
+func (d *Detector) evaluatePrometheusSignaturesWithPodResources(
+	ctx context.Context,
+	namespace, window string,
+	thresholds models.ThresholdSettings,
+	podToWorkload map[string]string,
+	knownServices map[string]string,
+	podRes prometheus.PodResources,
+	emit func(models.Incident),
+) (redErrorsOK bool, redLatencyOK bool, resOK bool) {
+	redSnap, _ := d.promClient.FetchWorkloadRED(ctx, namespace, window, prometheus.WorkloadREDOptions{
+		KnownServices:     knownServices,
+		Quantiles:         []string{"0.95"},
+		IncludeEdgeErrors: true,
+	})
+
+	redErrorsOK = redSnap.ErrorsOK
+	redLatencyOK = redSnap.LatencyOK
 	resOK = podRes.OK
 
 	workloads := AggregateWorkloadRED(redSnap)
@@ -66,7 +67,7 @@ func (d *Detector) evaluatePrometheusSignatures(
 		emit,
 	)
 
-	return redOK, resOK
+	return redErrorsOK, redLatencyOK, resOK
 }
 
 func worstFailingCallers(entries []prometheus.VectorResult, knownServices map[string]string) map[string]string {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Span } from '../../types/api';
 import { X, GitBranch, Copy, Check, Terminal } from 'lucide-react';
 import { useApp } from '../../context/useApp';
@@ -33,11 +33,12 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
   onSelectSpan,
 }) => {
   const { config, openLogs } = useApp();
+  const drawerRef = useRef<HTMLElement>(null);
   const showK8sMetadata = config?.display.showK8sMetadata ?? true;
   const [copied, setCopied] = useState(false);
 
   const copyJson = () => {
-    navigator.clipboard.writeText(JSON.stringify(span, null, 2));
+    navigator.clipboard?.writeText(JSON.stringify(span, null, 2))?.catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -62,6 +63,24 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
   };
 
   const isError = isFailingSpan(span);
+
+  useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const drawer = drawerRef.current;
+    drawer?.focus();
+
+    return () => {
+      const active = document.activeElement;
+      if (
+        previouslyFocused &&
+        previouslyFocused.isConnected &&
+        (!active || active === document.body || (drawer && drawer.contains(active)))
+      ) {
+        previouslyFocused.focus();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -89,8 +108,10 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
 
   return (
     <aside
+      ref={drawerRef}
+      tabIndex={-1}
       aria-label={`Span details for ${span.operationName}`}
-      className="kv-drawer-right fixed top-4 right-4 bottom-4 w-[420px] max-w-[calc(100vw-2rem)] bg-slate-900 border border-slate-700/80 rounded-md flex flex-col z-40 overflow-hidden shadow-2xl"
+      className="kv-drawer-right fixed top-4 right-4 bottom-4 w-[420px] max-w-[calc(100vw-2rem)] bg-slate-900 border border-slate-700/80 rounded-md flex flex-col z-40 overflow-hidden shadow-2xl focus:outline-none"
     >
       {/* Header */}
       <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-800/40">
@@ -113,9 +134,10 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
           </div>
         </div>
         <button
+          type="button"
           onClick={onClose}
           aria-label="Close span details"
-          className="btn-press p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 shrink-0"
+          className="btn-press min-w-[24px] min-h-[24px] p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800 shrink-0"
           title="Close span details"
         >
           <X className="w-5 h-5" />
@@ -267,12 +289,16 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
               Span Attributes ({span.attributes ? Object.keys(span.attributes).length : 0})
             </span>
             <button
+              type="button"
               onClick={copyJson}
-              className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-cyan-400 transition"
+              className="btn-press min-h-6 flex items-center gap-1 text-[11px] text-slate-400 hover:text-cyan-400 transition px-1.5 rounded-sm"
             >
-              {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+              {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" /> : <Copy className="w-3.5 h-3.5" aria-hidden="true" />}
               <span>{copied ? 'Copied' : 'Copy JSON'}</span>
             </button>
+            <span role="status" aria-live="polite" className="sr-only">
+              {copied ? 'Copied span JSON to clipboard' : ''}
+            </span>
           </div>
 
           {span.attributes && Object.keys(span.attributes).length > 0 ? (

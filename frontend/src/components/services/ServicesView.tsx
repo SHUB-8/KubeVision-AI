@@ -8,6 +8,8 @@ import { StatusBadge } from '../common/StatusBadge';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
 import { LanguageBadge } from '../common/LanguageBadge';
+import { IconButton } from '../common/IconButton';
+import { ThresholdValue } from '../common/ThresholdValue';
 import { EndpointList } from './EndpointList';
 import { BaselinesModal } from './BaselinesModal';
 import {
@@ -165,9 +167,12 @@ export const ServicesView: React.FC = () => {
         </span>
         <span className="text-slate-400">
           Pods ready
-          <span className={`ml-1.5 font-mono ${totalReady < totalReplicas ? 'text-amber-400' : 'text-slate-100'}`}>
+          <ThresholdValue
+            severity={totalReady < totalReplicas ? 'warn' : 'normal'}
+            className={`ml-1.5 font-mono ${totalReady < totalReplicas ? 'text-amber-400' : 'text-slate-100'}`}
+          >
             {totalReady}/{totalReplicas}
-          </span>
+          </ThresholdValue>
         </span>
         {totalRate > 0 && (
           <span className="text-slate-400">
@@ -177,16 +182,19 @@ export const ServicesView: React.FC = () => {
         )}
         <span className="text-slate-400">
           Max P95
-          <span className={`ml-1.5 font-mono ${maxLatency > latencyWarningThreshold ? 'text-amber-400' : 'text-slate-100'}`}>
+          <ThresholdValue
+            severity={maxLatency > latencyWarningThreshold ? 'warn' : 'normal'}
+            className={`ml-1.5 font-mono ${maxLatency > latencyWarningThreshold ? 'text-amber-400' : 'text-slate-100'}`}
+          >
             {maxLatency > 0 ? formatMs(maxLatency * 1000) : '—'}
-          </span>
+          </ThresholdValue>
         </span>
       </div>
 
       {/* Controls Bar: Search & Sort */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 rounded-md bg-slate-900/60 border border-slate-800">
         <div className="relative w-full sm:w-80">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
           <input
             id="services-search"
             name="servicesSearch"
@@ -195,17 +203,16 @@ export const ServicesView: React.FC = () => {
             aria-label="Search service name"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
+            className="w-full pl-9 pr-9 py-2 rounded-md bg-slate-800/80 border border-[var(--color-control-border)] text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
           />
           {searchQuery && (
-            <button
-              type="button"
+            <IconButton
               onClick={() => setSearchQuery('')}
-              aria-label="Clear service search"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
+              label="Clear service search"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
             >
-              <X className="w-3.5 h-3.5" />
-            </button>
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </IconButton>
           )}
         </div>
 
@@ -256,6 +263,7 @@ export const ServicesView: React.FC = () => {
               svc.errorRateSource === 'metrics' ||
               svc.errorRateSource === 'client-observed';
             const hasLatency = svc.latencyP95 > 0;
+            const epPanelId = `service-endpoints-${svc.name.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 
             return (
               <div
@@ -264,48 +272,57 @@ export const ServicesView: React.FC = () => {
               >
                 {/* Service Header Row */}
                 <div className="p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  {/* Left: expander, name and replica/meta line. It flexes
-                      instead of holding a fixed width so the meta line cannot
-                      wrap mid-word; the RED and action columns stay fixed, so
-                      they still align across rows. */}
-                  <button
-                    type="button"
-                    onClick={() => toggleEndpoints(svc.name)}
-                    aria-expanded={isExpanded}
-                    aria-label={isExpanded ? `Collapse ${svc.name} endpoints` : `Expand ${svc.name} endpoints`}
-                    className="flex items-center gap-3 md:flex-1 md:min-w-0 text-left group cursor-pointer rounded-md"
-                  >
-                    <span className="p-1 rounded-md text-slate-400 group-hover:text-cyan-400 group-hover:bg-slate-800 transition-colors">
-                      {isExpanded ? (
-                        <ChevronDown className="w-5 h-5 text-cyan-400" />
-                      ) : (
-                        <ChevronRight className="w-5 h-5" />
-                      )}
-                    </span>
-
-                    <div className="p-2.5 rounded-md bg-slate-800/80 border border-slate-700/60 text-cyan-400 shrink-0">
+                  {/* Left: scoped disclosure button around service name + sibling metadata
+                      so status/namespace/readiness/language remain readable to AT. */}
+                  <div className="flex items-start sm:items-center gap-3 md:flex-1 md:min-w-0">
+                    <div className="p-2.5 rounded-md bg-slate-800/80 border border-slate-700/60 text-cyan-400 shrink-0" aria-hidden="true">
                       <Server className="w-5 h-5" />
                     </div>
 
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-sm font-bold text-slate-100 group-hover:text-cyan-300 tracking-tight truncate transition-colors" title={svc.name}>
-                          {svc.name}
-                        </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center flex-wrap gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => toggleEndpoints(svc.name)}
+                          aria-expanded={isExpanded}
+                          aria-controls={isExpanded ? epPanelId : undefined}
+                          className="inline-flex items-center gap-1.5 min-h-6 text-left group cursor-pointer rounded-md pr-1"
+                        >
+                          <span className="p-0.5 rounded-md text-slate-400 group-hover:text-cyan-400 group-hover:bg-slate-800 transition-colors" aria-hidden="true">
+                            {isExpanded ? (
+                              <ChevronDown className="w-4 h-4 text-cyan-400" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4" />
+                            )}
+                          </span>
+                          <span className="text-sm font-bold text-slate-100 group-hover:text-cyan-300 tracking-tight truncate transition-colors" title={svc.name}>
+                            {svc.name}
+                          </span>
+                          <span className="sr-only"> endpoints</span>
+                        </button>
                         <StatusBadge status={svc.status} size="sm" />
                       </div>
-                      <div className="flex items-center gap-2 mt-1 text-xs font-mono text-slate-400 md:whitespace-nowrap">
+                      <div className="flex items-center flex-wrap gap-2 mt-1 text-xs font-mono text-slate-400 md:whitespace-nowrap">
                         <span>ns: {svc.namespace}</span>
-                        <span>•</span>
-                        <span className="text-slate-300">
+                        <span aria-hidden="true">•</span>
+                        <ThresholdValue
+                          severity={svc.replicas > 0 && svc.ready === 0 ? 'crit' : svc.ready < svc.replicas ? 'warn' : 'normal'}
+                          className={
+                            svc.replicas > 0 && svc.ready === 0
+                              ? 'text-rose-400 font-semibold'
+                              : svc.ready < svc.replicas
+                                ? 'text-amber-400 font-semibold'
+                                : 'text-slate-300'
+                          }
+                        >
                           {svc.ready}/{svc.replicas} Pods Ready
-                        </span>
+                        </ThresholdValue>
                         {svc.language && (
                           <LanguageBadge language={svc.language} />
                         )}
                       </div>
                     </div>
-                  </button>
+                  </div>
 
                   {/* Middle: RED Telemetry Metrics. Fixed width on md+ keeps the
                       three columns aligned across every row. */}
@@ -343,7 +360,13 @@ export const ServicesView: React.FC = () => {
                         }`}
                         title={hasMeasuredError ? undefined : NO_METRIC_HINT}
                       >
-                        {hasMeasuredError ? formatErrorRate(svc.errorRate) : 'no data'}
+                        {hasMeasuredError ? (
+                          <ThresholdValue severity={isCriticalError ? 'crit' : hasErrors ? 'warn' : 'normal'}>
+                            {formatErrorRate(svc.errorRate)}
+                          </ThresholdValue>
+                        ) : (
+                          'no data'
+                        )}
                         {hasMeasuredError && svc.errorRateSource === 'client-observed' && (
                           <span className="ml-1 text-[9px] text-slate-400">{sourceLabel(svc.errorRateSource)}</span>
                         )}
@@ -366,7 +389,13 @@ export const ServicesView: React.FC = () => {
                         }`}
                         title={hasLatency ? undefined : NO_METRIC_HINT}
                       >
-                        {hasLatency ? formatMs(svc.latencyP95 * 1000) : 'no data'}
+                        {hasLatency ? (
+                          <ThresholdValue severity={isCriticalLatency ? 'crit' : isHighLatency ? 'warn' : 'normal'}>
+                            {formatMs(svc.latencyP95 * 1000)}
+                          </ThresholdValue>
+                        ) : (
+                          'no data'
+                        )}
                         {hasLatency && svc.latencySource && (
                           <span className="ml-1 text-[9px] text-slate-400">{sourceLabel(svc.latencySource)}</span>
                         )}
@@ -377,29 +406,35 @@ export const ServicesView: React.FC = () => {
                   {/* Right: Actions */}
                   <div className="flex items-center gap-1.5 flex-wrap justify-end">
                     <button
+                      type="button"
                       onClick={() => setBaselineModalService(svc.name)}
-                      className="btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
+                      aria-label={`Baselines for ${svc.name}`}
+                      className="btn-press min-h-6 flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
                       title="View BadgerDB Historical Baselines"
                     >
-                      <Database className="w-3.5 h-3.5 text-cyan-400" />
+                      <Database className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
                       <span>Baselines</span>
                     </button>
 
                     <button
+                      type="button"
                       onClick={() => handleDrilldownTraces(svc.name)}
-                      className="btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
+                      aria-label={`Traces for ${svc.name}`}
+                      className="btn-press min-h-6 flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
                       title="Drilldown to Tempo Traces"
                     >
-                      <GitBranch className="w-3.5 h-3.5 text-cyan-400" />
+                      <GitBranch className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
                       <span>Traces</span>
                     </button>
 
                     <button
+                      type="button"
                       onClick={() => handleDrilldownLogs(svc.name)}
-                      className="btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
+                      aria-label={`Logs for ${svc.name}`}
+                      className="btn-press min-h-6 flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
                       title="Drilldown to Loki Logs"
                     >
-                      <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+                      <Terminal className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
                       <span>Logs</span>
                     </button>
                   </div>
@@ -407,7 +442,7 @@ export const ServicesView: React.FC = () => {
 
                 {/* Inline Endpoints Drilldown */}
                 {isExpanded && (
-                  <div className="p-4 bg-slate-950/60 border-t border-slate-800/80 space-y-2">
+                  <div id={epPanelId} className="p-4 bg-slate-950/60 border-t border-slate-800/80 space-y-2">
                     <div className="flex items-center justify-between text-xs text-slate-400">
                       <span className="font-semibold uppercase tracking-wider text-[11px]">
                         Service Endpoints ({expandedEndpoints[svc.name]?.length || 0})

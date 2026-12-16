@@ -1,47 +1,103 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useApp } from '../../context/useApp';
-import { CheckCircle2, AlertTriangle, XCircle, Info, X } from 'lucide-react';
+import type { ToastMessage } from '../../context/useApp';
+import { CheckCircle, XCircle, AlertTriangle, Info, X } from 'lucide-react';
+import { IconButton } from '../common/IconButton';
 
-export const ToastContainer: React.FC = () => {
-  const { toasts, removeToast } = useApp();
+const NON_ERROR_TOAST_MS = 6000;
 
-  if (toasts.length === 0) return null;
+interface ToastItemProps {
+  toast: ToastMessage;
+  persistToasts: boolean;
+  onDismiss: (id: string) => void;
+}
+
+const ToastItem: React.FC<ToastItemProps> = ({ toast, persistToasts, onDismiss }) => {
+  const [paused, setPaused] = useState(false);
+  const remainingRef = useRef(NON_ERROR_TOAST_MS);
+  const startedAtRef = useRef(0);
+
+  const autoDismiss = toast.type !== 'error' && !persistToasts;
+
+  useEffect(() => {
+    if (!autoDismiss || paused) return;
+    startedAtRef.current = Date.now();
+    const timer = window.setTimeout(() => {
+      onDismiss(toast.id);
+    }, Math.max(0, remainingRef.current));
+    return () => {
+      window.clearTimeout(timer);
+      const elapsed = Date.now() - startedAtRef.current;
+      remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+    };
+  }, [autoDismiss, paused, toast.id, onDismiss]);
 
   return (
-    <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-md w-full pointer-events-none">
-      {toasts.map((toast) => {
-        let bg = 'bg-slate-900/95 border-slate-700 text-slate-100';
-        let icon = <Info className="w-5 h-5 text-cyan-400 shrink-0" />;
-
-        if (toast.type === 'success') {
-          bg = 'bg-slate-900/95 border-emerald-500/50 text-emerald-100 shadow-emerald-950/40';
-          icon = <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />;
-        } else if (toast.type === 'error') {
-          bg = 'bg-slate-900/95 border-rose-500/50 text-rose-100 shadow-rose-950/40';
-          icon = <XCircle className="w-5 h-5 text-rose-400 shrink-0" />;
-        } else if (toast.type === 'warning') {
-          bg = 'bg-slate-900/95 border-amber-500/50 text-amber-100 shadow-amber-950/40';
-          icon = <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />;
+    <div
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setPaused(false);
         }
+      }}
+      className={`pointer-events-auto flex items-start gap-2.5 p-3 rounded-md border text-xs font-mono shadow-lg ${
+        toast.type === 'success'
+          ? 'bg-slate-900 border-emerald-500/40 text-emerald-300'
+          : toast.type === 'error'
+            ? 'bg-slate-900 border-rose-500/40 text-rose-300'
+            : toast.type === 'warning'
+              ? 'bg-slate-900 border-amber-500/40 text-amber-300'
+              : 'bg-slate-900 border-cyan-500/40 text-cyan-300'
+      }`}
+    >
+      {toast.type === 'success' && <CheckCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />}
+      {toast.type === 'error' && <XCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />}
+      {toast.type === 'warning' && <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />}
+      {toast.type === 'info' && <Info className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />}
+      <span className="flex-1 text-slate-200 leading-relaxed break-words">{toast.message}</span>
+      <IconButton
+        label="Dismiss notification"
+        onClick={() => onDismiss(toast.id)}
+        className="text-slate-400 hover:text-white shrink-0"
+      >
+        <X className="w-3.5 h-3.5" aria-hidden="true" />
+      </IconButton>
+    </div>
+  );
+};
 
-        return (
-          <div
+export const ToastContainer: React.FC = () => {
+  const { toasts, removeToast, persistToasts } = useApp();
+  const politeToasts = toasts.filter((t) => t.type !== 'error');
+  const errorToasts = toasts.filter((t) => t.type === 'error');
+
+  return (
+    <div
+      data-kv-toast-region=""
+      className="fixed bottom-5 inset-x-3 sm:left-auto sm:right-5 sm:max-w-md sm:w-full z-50 flex flex-col gap-2 pointer-events-none"
+    >
+      <div role="status" aria-live="polite" className="flex flex-col gap-2">
+        {politeToasts.map((toast) => (
+          <ToastItem
             key={toast.id}
-            role={toast.type === 'error' ? 'alert' : 'status'}
-            className={`kv-toast pointer-events-auto flex items-start gap-3 p-3.5 rounded-md border shadow-lg ${bg}`}
-          >
-            {icon}
-            <div className="flex-1 text-sm font-medium leading-relaxed">{toast.message}</div>
-            <button
-              onClick={() => removeToast(toast.id)}
-              className="btn-press text-slate-400 hover:text-slate-200 p-1 rounded-sm hover:bg-white/5"
-              aria-label="Dismiss notification"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        );
-      })}
+            toast={toast}
+            persistToasts={persistToasts}
+            onDismiss={removeToast}
+          />
+        ))}
+      </div>
+      <div role="alert" aria-live="assertive" className="flex flex-col gap-2">
+        {errorToasts.map((toast) => (
+          <ToastItem
+            key={toast.id}
+            toast={toast}
+            persistToasts={persistToasts}
+            onDismiss={removeToast}
+          />
+        ))}
+      </div>
     </div>
   );
 };

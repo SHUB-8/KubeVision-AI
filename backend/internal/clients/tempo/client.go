@@ -26,21 +26,29 @@ type TraceReader interface {
 	SampleRootTraces(ctx context.Context, maxRoots int) ([][]models.Span, error)
 }
 
+type traceFlightCall struct {
+	wg    sync.WaitGroup
+	spans []models.Span
+	err   error
+}
+
 type Client struct {
-	baseURL      string
-	client       *http.Client
-	traceCacheMu sync.Mutex
-	traceCache   map[string]cachedTrace
+	baseURL       string
+	client        *http.Client
+	traceCacheMu  sync.RWMutex
+	traceCache    map[string]cachedTrace
+	traceFlightMu sync.Mutex
+	traceFlights  map[string]*traceFlightCall
 }
 
 const (
-	traceFetchWorkers     = 8
+	traceFetchWorkers     = 16
 	traceCacheTTL         = 45 * time.Second
 	maxTraceCacheEntries  = 256
 	maxParentlessSpans    = 12
 	minSearchDuration     = "2ms"
-	traceSearchOversample = 8
-	minSearchCandidates   = 1000
+	traceSearchOversample = 6
+	minSearchCandidates   = 120
 )
 
 var bareHTTPMethod = regexp.MustCompile(`^[A-Z]{3,7}$`)
@@ -122,9 +130,10 @@ func (v attrValue) String() string {
 
 func NewClient(baseURL string) *Client {
 	return &Client{
-		baseURL:    baseURL,
-		client:     &http.Client{Timeout: 30 * time.Second},
-		traceCache: make(map[string]cachedTrace),
+		baseURL:      baseURL,
+		client:       &http.Client{Timeout: 30 * time.Second},
+		traceCache:   make(map[string]cachedTrace),
+		traceFlights: make(map[string]*traceFlightCall),
 	}
 }
 
@@ -268,14 +277,18 @@ func (c *Client) SearchTraces(ctx context.Context, namespace, serviceName string
 		}
 
 		if status == "error" {
-			errorFilter := `(status = error || span.status_code = error || span.http.status_code >= 500 || span.http.response.status_code >= 500 || span.rpc.grpc.status_code != 0 || span.rpc.grpc.status_code != "0" || span.rpc.grpc.status_code != "OK" || span.rpc.status_code != "OK" || span.rpc.status_code != 0 || span.rpc.response.status_code != "OK" || span.rpc.response.status_code != 0 || span.error = true)`
-			conditions = append(conditions, errorFilter)
+			conditions = append(conditions, traceErrorPredicate())
 		} else if status != "" {
 			conditions = append(conditions, fmt.Sprintf(`status = %s`, status))
 		}
 
 		if minDur != "" {
-			conditions = append(conditions, fmt.Sprintf(`(duration >= %s || trace:duration >= %s)`, minDur, minDur))
+			dur, err := time.ParseDuration(minDur)
+			if err != nil || dur < 0 {
+				return nil, fmt.Errorf("invalid minDuration %q", minDur)
+			}
+			safeDur := dur.String()
+			conditions = append(conditions, fmt.Sprintf(`(duration >= %s || trace:duration >= %s)`, safeDur, safeDur))
 		}
 
 		if len(conditions) > 0 {
@@ -288,7 +301,7 @@ func (c *Client) SearchTraces(ctx context.Context, namespace, serviceName string
 		}
 
 		searchResp, err := c.executeSearch(ctx, params)
-		if err != nil && params.Get("q") != "" {
+		if err != nil && params.Get("q") != "" && status == "" {
 			fallbackParams := url.Values{}
 			var tags []string
 			if namespace != "" {
@@ -352,6 +365,9 @@ func (c *Client) SearchTraces(ctx context.Context, namespace, serviceName string
 				if len(cleanSpans) == 0 {
 					continue
 				}
+				if status != "" && !traceMatchesStatus(cleanSpans, status) {
+					continue
+				}
 				earliest := &cleanSpans[0]
 				parentlessCount := 0
 				for j := range cleanSpans {
@@ -396,6 +412,43 @@ func (c *Client) SearchTraces(ctx context.Context, namespace, serviceName string
 		fallbackRes, fallbackErr = searchWithQuery("")
 	}
 	return chooseSearchResult(res, err, fallbackRes, fallbackErr)
+}
+
+func traceErrorPredicate() string {
+	// Guard numeric and string RPC status codes separately so an integer 0 does
+	// not satisfy a string != "0" check (and vice versa) as a tautology.
+	rpcCodeErr := func(attr string) string {
+		return fmt.Sprintf(`(%s > 0 || (%s =~ ".+" && %s != "0" && %s != "OK"))`, attr, attr, attr, attr)
+	}
+	return fmt.Sprintf(
+		`(status = error || span.http.status_code >= 500 || span.http.response.status_code >= 500 || %s || %s || %s || span.error = true || span.error.type != "")`,
+		rpcCodeErr("span.rpc.grpc.status_code"),
+		rpcCodeErr("span.rpc.status_code"),
+		rpcCodeErr("span.rpc.response.status_code"),
+	)
+}
+
+func traceMatchesStatus(spans []models.Span, status string) bool {
+	hasErr := false
+	hasOK := false
+	for _, s := range spans {
+		switch s.StatusCode {
+		case "STATUS_CODE_ERROR", "2":
+			hasErr = true
+		case "STATUS_CODE_OK", "1":
+			hasOK = true
+		}
+	}
+	switch status {
+	case "error":
+		return hasErr
+	case "ok":
+		return !hasErr && hasOK
+	case "unset":
+		return !hasErr && !hasOK
+	default:
+		return true
+	}
 }
 
 func candidateStartUnixNano(t tempoTrace) int64 {
@@ -468,6 +521,39 @@ func (c *Client) GetTrace(ctx context.Context, traceID string) ([]models.Span, e
 		return spans, nil
 	}
 
+	c.traceFlightMu.Lock()
+	if c.traceFlights == nil {
+		c.traceFlights = make(map[string]*traceFlightCall)
+	}
+	if fl, ok := c.traceFlights[traceID]; ok {
+		c.traceFlightMu.Unlock()
+		fl.wg.Wait()
+		if fl.err != nil {
+			return nil, fl.err
+		}
+		return cloneSpans(fl.spans), nil
+	}
+	fl := &traceFlightCall{}
+	fl.wg.Add(1)
+	c.traceFlights[traceID] = fl
+	c.traceFlightMu.Unlock()
+
+	spans, err := c.fetchTraceRemote(ctx, traceID)
+	c.traceFlightMu.Lock()
+	fl.spans = spans
+	fl.err = err
+	delete(c.traceFlights, traceID)
+	c.traceFlightMu.Unlock()
+	fl.wg.Done()
+
+	if err != nil {
+		return nil, err
+	}
+	return cloneSpans(spans), nil
+}
+
+func (c *Client) fetchTraceRemote(ctx context.Context, traceID string) ([]models.Span, error) {
+
 	u := fmt.Sprintf("%s/api/traces/%s", c.baseURL, traceID)
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
@@ -503,6 +589,7 @@ func (c *Client) GetTrace(ctx context.Context, traceID string) ([]models.Span, e
 		if nodeName == "" {
 			nodeName = resourceAttr(batch.Resource.Attributes, "host.name")
 		}
+		nsName := resourceAttr(batch.Resource.Attributes, "k8s.namespace.name")
 		containerName := resourceAttr(batch.Resource.Attributes, "k8s.container.name")
 		processPID := resourceAttr(batch.Resource.Attributes, "process.pid")
 		sdkLanguage := strings.TrimSpace(resourceAttr(batch.Resource.Attributes, "telemetry.sdk.language"))
@@ -572,6 +659,7 @@ func (c *Client) GetTrace(ctx context.Context, traceID string) ([]models.Span, e
 					StatusCode:    statusCode,
 					StatusMessage: raw.Status.Message,
 					PodName:       podName,
+					Namespace:     nsName,
 					NodeName:      nodeName,
 					Attributes:    attrs,
 				}
@@ -588,31 +676,43 @@ func (c *Client) GetTrace(ctx context.Context, traceID string) ([]models.Span, e
 	return spans, nil
 }
 
+func normalizeOTLPStatusCode(code string) string {
+	switch strings.TrimSpace(code) {
+	case "", "0", "STATUS_CODE_UNSET":
+		return "STATUS_CODE_UNSET"
+	case "1", "STATUS_CODE_OK":
+		return "STATUS_CODE_OK"
+	case "2", "STATUS_CODE_ERROR":
+		return "STATUS_CODE_ERROR"
+	default:
+		return strings.TrimSpace(code)
+	}
+}
+
 func deriveSpanStatusCode(code string, attrs map[string]string) string {
-	if code != "" && code != "0" && code != "STATUS_CODE_UNSET" {
-		return code
+	norm := normalizeOTLPStatusCode(code)
+	if norm == "STATUS_CODE_ERROR" {
+		return norm
 	}
 	if codeStr := attrs["http.response.status_code"]; codeStr != "" {
 		if c, err := strconv.Atoi(codeStr); err == nil && c >= 500 {
 			return "STATUS_CODE_ERROR"
 		}
-		return code
 	}
 	if codeStr := attrs["http.status_code"]; codeStr != "" {
 		if c, err := strconv.Atoi(codeStr); err == nil && c >= 500 {
 			return "STATUS_CODE_ERROR"
 		}
-		return code
 	}
 	for _, key := range []string{"rpc.grpc.status_code", "rpc.status_code", "rpc.response.status_code"} {
-		if v := attrs[key]; v != "" && v != "0" && v != "OK" {
+		if v := strings.TrimSpace(attrs[key]); v != "" && v != "0" && v != "OK" {
 			return "STATUS_CODE_ERROR"
 		}
 	}
 	if attrs["error"] == "true" || attrs["error.type"] != "" {
 		return "STATUS_CODE_ERROR"
 	}
-	return code
+	return norm
 }
 
 func extractServiceName(attrs []spanAttr) string {

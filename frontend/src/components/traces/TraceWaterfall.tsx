@@ -6,7 +6,8 @@ import { TraceFlameGraph } from './TraceFlameGraph';
 import { api } from '../../services/api';
 import { useApp } from '../../context/useApp';
 import { formatNs, formatAge } from '../../lib/format';
-import { serviceStep } from '../../lib/serviceColor';
+import { serviceStep, serviceBarTextClass, serviceBarSecondaryTextClass } from '../../lib/serviceColor';
+import { IconButton } from '../common/IconButton';
 import {
   traceStartNs,
   isFailingSpan,
@@ -63,7 +64,13 @@ const NEUTRAL_STEP = {
 function getServiceColor(name: string) {
   // Shared with the flame graph, so a service keeps its step across layouts.
   const step = serviceStep(name);
-  return step === 0 ? NEUTRAL_STEP : SERVICE_STEPS[step - 1];
+  const base = step === 0 ? NEUTRAL_STEP : SERVICE_STEPS[step - 1];
+  return {
+    ...base,
+    step,
+    barText: serviceBarTextClass(step),
+    barSecondaryText: serviceBarSecondaryTextClass(step),
+  };
 }
 
 /** A visible [start, end] window over the trace, as fractions of the full duration. */
@@ -127,7 +134,7 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
   } | null>(null);
 
   const copyTraceId = () => {
-    navigator.clipboard.writeText(trace.traceId);
+    navigator.clipboard?.writeText(trace.traceId)?.catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -162,6 +169,16 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
   const viewDenom = eff.end - eff.start;
   const windowMs = viewDenom * totalDurationNs / 1_000_000;
   const hasAnyBaselines = Object.keys(baselinesByService).length > 0;
+
+  // Pre-match baselines per span so panning/zooming never repeats endpoint lookups.
+  const spanBaselineMatches = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof findSpanBaseline>>();
+    if (!hasAnyBaselines) return map;
+    for (const { span } of hierarchicalSpans) {
+      map.set(span.spanId, findSpanBaseline(span, baselinesByService[span.serviceName]));
+    }
+    return map;
+  }, [hierarchicalSpans, baselinesByService, hasAnyBaselines]);
 
   // Detect >=500ms empty gaps across visible spans for optional time-axis compression.
   const rawTimeline = useMemo(
@@ -213,18 +230,72 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
     dragState.current = null;
   };
 
+  const zoomView = useCallback((factor: number) => {
+    setView((prev) => {
+      const cur = prev ?? FULL_VIEW;
+      const curSpan = cur.end - cur.start;
+      const center = (cur.start + cur.end) / 2;
+      const nextSpan = Math.min(1, Math.max(0.02, curSpan * factor));
+      if (nextSpan >= 0.999) return null;
+      let start = clamp01(center - nextSpan / 2);
+      let end = start + nextSpan;
+      if (end > 1) {
+        end = 1;
+        start = Math.max(0, 1 - nextSpan);
+      }
+      return { start, end };
+    });
+  }, []);
+
+  const panView = useCallback((dir: -1 | 1) => {
+    setView((prev) => {
+      if (!prev) return prev;
+      const span = prev.end - prev.start;
+      const step = Math.max(0.04, span * 0.25) * dir;
+      let start = clamp01(prev.start + step);
+      let end = start + span;
+      if (end > 1) {
+        end = 1;
+        start = Math.max(0, 1 - span);
+      }
+      return { start, end };
+    });
+  }, []);
+
+  const onOverviewKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        panView(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        panView(1);
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        zoomView(0.65);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        zoomView(1.5);
+      } else if (e.key === '0' || e.key === 'Home') {
+        e.preventDefault();
+        setView(null);
+      }
+    },
+    [panView, zoomView],
+  );
+
   return (
     <div className="space-y-6">
       {/* Top Navigation & Trace Overview Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 p-5 rounded-md bg-slate-900/80 border border-slate-800">
         <div className="flex items-start gap-4">
-          <button
+          <IconButton
             onClick={onBack}
-            className="p-2 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
-            title="Back to trace list"
+            label="Back to trace list"
+            className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-[var(--color-control-border)]"
           >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
+            <ArrowLeft className="w-5 h-5" aria-hidden="true" />
+          </IconButton>
 
           <div>
             <div className="flex items-center gap-2.5 flex-wrap">
@@ -241,13 +312,16 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
             <div className="flex items-center gap-2 mt-1 text-xs font-mono text-slate-400">
               <span>Trace ID:</span>
               <span className="text-slate-300 truncate max-w-xs">{trace.traceId}</span>
-              <button
+              <IconButton
                 onClick={copyTraceId}
-                className="p-1 hover:text-cyan-400 rounded hover:bg-slate-800 transition"
-                title="Copy Trace ID"
+                label="Copy trace ID"
+                className="p-1 text-slate-400 hover:text-cyan-400 hover:bg-slate-800"
               >
-                {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-              </button>
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" /> : <Copy className="w-3.5 h-3.5" aria-hidden="true" />}
+              </IconButton>
+              <span role="status" aria-live="polite" className="sr-only">
+                {copied ? 'Copied trace ID to clipboard' : ''}
+              </span>
             </div>
 
             {/* Cascade summary. Logs cannot answer "who caused this": the victim
@@ -291,10 +365,12 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
             <span className="text-base font-bold text-slate-200">{trace.spans?.length || 0}</span>
           </div>
           {/* View mode toggle: Waterfall vs Flame Graph */}
-          <div className="flex items-center rounded-md border border-slate-700 overflow-hidden">
+          <div className="flex items-center rounded-md border border-slate-700 overflow-hidden" role="group" aria-label="Trace view layout">
             <button
+              type="button"
               onClick={() => setTraceLayout('waterfall')}
-              className={`px-2.5 py-1.5 text-[11px] font-medium transition ${
+              aria-pressed={traceLayout === 'waterfall'}
+              className={`px-2.5 py-1.5 min-h-[24px] text-[11px] font-medium transition ${
                 traceLayout === 'waterfall'
                   ? 'bg-cyan-500/15 text-cyan-300'
                   : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
@@ -303,8 +379,10 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
               Waterfall
             </button>
             <button
+              type="button"
               onClick={() => setTraceLayout('flamegraph')}
-              className={`flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium transition ${
+              aria-pressed={traceLayout === 'flamegraph'}
+              className={`flex items-center gap-1 px-2.5 py-1.5 min-h-[24px] text-[11px] font-medium transition ${
                 traceLayout === 'flamegraph'
                   ? 'bg-cyan-500/15 text-cyan-300'
                   : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
@@ -316,8 +394,9 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
           </div>
 
           <button
+            type="button"
             onClick={() => setShowRelatedLogs(true)}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-300 hover:text-white transition"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[24px] rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-300 hover:text-white transition"
             title="Logs emitted by every service in this trace, around its time window"
           >
             <Terminal className="w-3.5 h-3.5 text-emerald-400" />
@@ -338,15 +417,19 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
         <div className="rounded-md border border-slate-800 bg-slate-900/60 overflow-hidden">
         {/* Sticky header: overview strip (drag to zoom / pan) + time axis */}
         <div className="sticky top-0 z-10 bg-slate-900 border-b border-slate-800">
-          {/* Overview strip — Jaeger-style: drag window to pan, edges to zoom, double-click to reset */}
+          {/* Overview strip — Jaeger-style: drag window to pan, edges to zoom, or use keyboard/buttons */}
           <div
             ref={stripRef}
+            tabIndex={0}
+            role="region"
+            aria-label="Trace timeline overview zoom and pan. Use Left and Right arrows to pan, plus and minus to zoom, 0 to reset."
+            onKeyDown={onOverviewKeyDown}
             onPointerMove={onDragMove}
             onPointerUp={endDrag}
             onPointerLeave={endDrag}
             onDoubleClick={() => setView(null)}
             className="relative h-10 mx-3 mt-2 rounded-sm bg-slate-950/60 border border-slate-800 select-none touch-none cursor-grab"
-            title="Drag the window to pan, drag its edges to zoom. Double-click to reset."
+            title="Drag the window to pan, drag its edges to zoom, or focus and use +/- and arrow keys. Double-click to reset."
           >
             {/* Full-trace density minimap */}
             {hierarchicalSpans.map(({ span, adjustedStartTime, adjustedDuration }, idx) => {
@@ -394,13 +477,9 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
             </div>
 
             {view && (
-              <button
-                onClick={() => setView(null)}
-                className="absolute -top-0.5 right-1 z-10 px-1.5 py-0.5 rounded-sm bg-slate-800 border border-slate-700 text-[9px] font-mono text-slate-300 hover:text-white"
-                title="Reset zoom"
-              >
-                reset
-              </button>
+              <span className="sr-only">
+                Showing {Math.round(eff.start * 100)}% to {Math.round(eff.end * 100)}% of trace timeline
+              </span>
             )}
           </div>
 
@@ -444,12 +523,65 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1" role="group" aria-label="Timeline zoom and pan controls">
+                <button
+                  type="button"
+                  onClick={() => panView(-1)}
+                  disabled={!view || eff.start <= 0}
+                  aria-label="Pan timeline left"
+                  title="Pan timeline left"
+                  className="min-w-[24px] min-h-[24px] px-1.5 rounded-sm border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  ‹
+                </button>
+                <button
+                  type="button"
+                  onClick={() => panView(1)}
+                  disabled={!view || eff.end >= 1}
+                  aria-label="Pan timeline right"
+                  title="Pan timeline right"
+                  className="min-w-[24px] min-h-[24px] px-1.5 rounded-sm border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  ›
+                </button>
+                <button
+                  type="button"
+                  onClick={() => zoomView(1.5)}
+                  disabled={!view}
+                  aria-label="Zoom out timeline"
+                  title="Zoom out timeline"
+                  className="min-w-[24px] min-h-[24px] px-1.5 rounded-sm border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  onClick={() => zoomView(0.65)}
+                  disabled={viewDenom <= 0.025}
+                  aria-label="Zoom in timeline"
+                  title="Zoom in timeline"
+                  className="min-w-[24px] min-h-[24px] px-1.5 rounded-sm border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  +
+                </button>
+                {view && (
+                  <button
+                    type="button"
+                    onClick={() => setView(null)}
+                    aria-label="Reset timeline zoom"
+                    className="min-h-[24px] px-2 rounded-sm border border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:text-white"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
               {hasCollapsibleGaps && (
                 <button
                   type="button"
                   onClick={() => setCompressGaps((v) => !v)}
-                  className={`px-2 py-0.5 rounded-sm border transition-colors ${
+                  aria-pressed={compressGaps}
+                  className={`px-2 py-0.5 min-h-[24px] rounded-sm border transition-colors ${
                     compressGaps
                       ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
                       : 'border-slate-700 bg-slate-800/80 text-slate-400 hover:text-slate-200'
@@ -463,7 +595,8 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                 <button
                   type="button"
                   onClick={() => setShowBaselines((v) => !v)}
-                  className={`px-2 py-0.5 rounded-sm border transition-colors ${
+                  aria-pressed={showBaselines}
+                  className={`px-2 py-0.5 min-h-[24px] rounded-sm border transition-colors ${
                     showBaselines
                       ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300'
                       : 'border-slate-700 bg-slate-800/80 text-slate-400 hover:text-slate-200'
@@ -497,7 +630,8 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                     eff.start,
                     viewDenom,
                     rawTimeline.mapNsToFrac,
-                    baselinesByService[span.serviceName]
+                    baselinesByService[span.serviceName],
+                    spanBaselineMatches.get(span.spanId) ?? null
                   )
                 : null;
               const baselineMarkerPercent = baselineOverlay?.markerPercent ?? null;
@@ -514,7 +648,11 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
               // Only the span where the failure started gets full rose; the
               // spans that inherited it stay visible but subordinate.
               const errorFill =
-                cascade.roles.get(span.spanId) === 'propagated' ? 'bg-rose-500/40' : 'bg-rose-500';
+                cascade.roles.get(span.spanId) === 'propagated'
+                  ? 'bg-rose-600/45 border border-rose-400/50'
+                  : 'bg-rose-600 kv-striped-error';
+              const insideBarTextClass = isError ? 'text-white font-medium' : sColor.barText;
+              const insideBarSecondaryClass = isError ? 'text-rose-100/90' : sColor.barSecondaryText;
               const isSelected = selectedSpan?.spanId === span.spanId;
               const nChildren = childrenCount.get(span.spanId) || 0;
               const isCollapsed = collapsedIds.has(span.spanId);
@@ -534,23 +672,22 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
               return (
                 <div
                   key={`${span.spanId || 'span'}-${idx}`}
-                  onClick={() => setSelectedSpan(span)}
-                  className={`grid grid-cols-12 gap-2 p-2.5 items-center cursor-pointer transition text-xs font-mono group ${
+                  className={`grid grid-cols-12 gap-2 p-2.5 items-center transition text-xs font-mono group ${
                     isSelected ? 'bg-slate-800/70' : 'hover:bg-slate-800/40'
                   }`}
                 >
                   {/* Left Column: Service & Operation with tree indentation */}
                   <div
-                    className="col-span-5 flex flex-wrap sm:flex-nowrap items-center gap-1.5 overflow-hidden pr-2"
+                    className="col-span-5 flex items-center gap-1.5 overflow-hidden pr-2"
                     style={{ paddingLeft: `min(${Math.min(depth * 1.15, 10)}em, 24%)` }}
                   >
                     {nChildren > 0 ? (
                       <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleCollapse(span.spanId);
-                        }}
-                        className="p-0.5 rounded-sm text-slate-400 hover:text-cyan-300 hover:bg-slate-800 shrink-0"
+                        type="button"
+                        onClick={() => toggleCollapse(span.spanId)}
+                        aria-expanded={!isCollapsed}
+                        aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${nChildren} child ${nChildren === 1 ? 'span' : 'spans'} under ${span.serviceName} ${span.operationName}`}
+                        className="min-w-[24px] min-h-[24px] inline-flex items-center justify-center rounded-sm text-slate-400 hover:text-cyan-300 hover:bg-slate-800 shrink-0"
                         title={isCollapsed ? 'Expand children' : 'Collapse children'}
                       >
                         {isCollapsed ? (
@@ -560,48 +697,63 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                         )}
                       </button>
                     ) : (
-                      <span className="w-4 shrink-0 text-center text-slate-700 select-none">·</span>
+                      <span className="w-6 shrink-0 text-center text-slate-700 select-none" aria-hidden="true">·</span>
                     )}
-                    {(span.rpcNameInferred || span.parentInferred) && (
-                      <span
-                        className="sm:hidden shrink-0 w-1.5 h-1.5 rounded-full bg-amber-400"
-                        title="Inferred by KubeVision (recovered, not observed) — open the span for details."
-                      />
-                    )}
-                    <span
-                      className={`text-[10px] px-2 py-0.5 rounded border font-semibold shrink-0 max-w-[75%] truncate sm:max-w-none ${sColor.chip}`}
-                      title={span.serviceName}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSpan(span)}
+                      aria-pressed={isSelected}
+                      aria-label={`Inspect span ${span.serviceName} ${span.operationName}, duration ${formatNs(span.duration)}${isError ? ', error' : ''}`}
+                      className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 min-w-0 flex-1 text-left rounded-sm min-h-[24px] cursor-pointer hover:text-cyan-300 focus-visible:text-cyan-300 transition"
                     >
-                      {span.serviceName}
-                    </span>
-                    <span
-                      className={`w-full sm:w-auto min-w-0 truncate font-medium text-slate-200 group-hover:text-cyan-300 transition ${
-                        isError ? 'text-rose-400 font-bold' : ''
-                      }`}
-                      title={span.operationName}
-                    >
-                      {span.operationName}
-                    </span>
-                    {span.parentInferred && (
+                      {(span.rpcNameInferred || span.parentInferred) && (
+                        <span
+                          className="sm:hidden shrink-0 w-1.5 h-1.5 rounded-full bg-amber-400"
+                          title="Inferred by KubeVision (recovered, not observed) — open the span for details."
+                        />
+                      )}
                       <span
-                        className="hidden sm:inline-block shrink-0 text-[9px] px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-400 font-semibold"
-                        title="Parent link inferred by KubeVision: the eBPF collector could not capture the in-process call-site parent (known limitation on long-lived multiplexed HTTP/2/gRPC connections). This span was re-attached to its caller's hosting span by time-window adjacency — an inference, not an observation."
+                        className={`text-[10px] px-2 py-0.5 rounded border font-semibold shrink-0 max-w-[75%] truncate sm:max-w-none ${sColor.chip}`}
+                        title={span.serviceName}
                       >
-                        link inferred
+                        {span.serviceName}
                       </span>
-                    )}
-                    {span.rpcNameInferred && (
+                      {isError && (
+                        <AlertTriangle className="w-3 h-3 shrink-0 text-rose-400" aria-hidden="true" />
+                      )}
                       <span
-                        className="hidden sm:inline-block shrink-0 text-[9px] px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-400 font-semibold"
-                        title="Method recovered by KubeVision: the eBPF collector could not decode this connection's HPACK-compressed gRPC path (the connection predates OBI, so the method never crossed the wire while OBI was attached). The method was copied from the opposite end of the same call in this trace — an inference, not an observation."
+                        className={`w-full sm:w-auto min-w-0 truncate font-medium text-slate-200 group-hover:text-cyan-300 transition ${
+                          isError ? 'text-rose-400 font-bold' : ''
+                        }`}
+                        title={span.operationName}
                       >
-                        method inferred
+                        {span.operationName}
                       </span>
-                    )}
+                      {span.parentInferred && (
+                        <span
+                          className="hidden sm:inline-block shrink-0 text-[9px] px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-400 font-semibold"
+                          title="Parent link inferred by KubeVision: the eBPF collector could not capture the in-process call-site parent (known limitation on long-lived multiplexed HTTP/2/gRPC connections). This span was re-attached to its caller's hosting span by time-window adjacency — an inference, not an observation."
+                        >
+                          link inferred
+                        </span>
+                      )}
+                      {span.rpcNameInferred && (
+                        <span
+                          className="hidden sm:inline-block shrink-0 text-[9px] px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-400 font-semibold"
+                          title="Method recovered by KubeVision: the eBPF collector could not decode this connection's HPACK-compressed gRPC path (the connection predates OBI, so the method never crossed the wire while OBI was attached). The method was copied from the opposite end of the same call in this trace — an inference, not an observation."
+                        >
+                          method inferred
+                        </span>
+                      )}
+                    </button>
                   </div>
 
                   {/* Right Column: Timeline Duration Bar */}
-                  <div className="col-span-7 relative h-7 flex items-center pr-4">
+                  <div
+                    onClick={() => setSelectedSpan(span)}
+                    aria-hidden="true"
+                    className="col-span-7 relative h-7 flex items-center pr-4 cursor-pointer"
+                  >
                     {/* Background grid guide line */}
                     <div className="absolute inset-0 flex justify-between pointer-events-none opacity-20">
                       <div className="border-r border-slate-600 h-full w-1/4" />
@@ -671,14 +823,14 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                         }
                         title={baselineDurationTitle}
                         className={`absolute flex items-center gap-1.5 text-[10px] font-mono whitespace-nowrap ${
-                          labelInside ? 'text-white font-medium' : 'text-slate-400'
+                          labelInside ? insideBarTextClass : 'text-slate-400'
                         }`}
                       >
                         <span>{formatNs(span.duration)}</span>
                         {showInlineBaseline && baselineOverlay && (
                           <span
                             className={`text-[9px] tabular-nums ${
-                              labelInside ? 'text-cyan-100/80' : 'text-cyan-300/75'
+                              labelInside ? insideBarSecondaryClass : 'text-cyan-300/75'
                             }`}
                           >
                             {baselineOverlay.isMinBucketFloor

@@ -183,7 +183,12 @@ export const api = {
     if (params.step) query.set('step', params.step);
 
     const res = await fetch(`${BASE_URL}/logs/volume?${query.toString()}`, { signal });
-    return handleResponse<LogVolumeBucket[]>(res).then((d) => d ?? []);
+    const stepHeader = Number(res.headers.get('X-Log-Volume-Step-Seconds'));
+    const buckets = await handleResponse<LogVolumeBucket[]>(res).then((d) => d ?? []);
+    if (Number.isFinite(stepHeader) && stepHeader > 0) {
+      return Object.assign(buckets, { stepSec: stepHeader });
+    }
+    return buckets;
   },
 
   async getConfig(signal?: AbortSignal): Promise<UISettings> {

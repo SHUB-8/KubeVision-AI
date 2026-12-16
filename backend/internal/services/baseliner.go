@@ -18,6 +18,10 @@ type Baseliner struct {
 	promClient prometheus.MetricsReader
 }
 
+type BaselineOptions struct {
+	Force bool
+}
+
 func NewBaseliner(store *storage.Store, promClient prometheus.MetricsReader) *Baseliner {
 	if isNilValue(promClient) {
 		promClient = nil
@@ -62,11 +66,39 @@ func quantileMetricName(q string) string {
 }
 
 func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window string) error {
+	return b.CalculateBaselinesWithOptions(ctx, namespace, window, BaselineOptions{})
+}
+
+func (b *Baseliner) CalculateBaselinesWithOptions(ctx context.Context, namespace, window string, opts BaselineOptions) error {
+	if b.promClient == nil || b.store == nil {
+		return nil
+	}
 	if window == "" {
 		window = models.DefaultWindow
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	frozenServices := make(map[string]bool)
+	existingBaselines := make(map[string]float64)
+	if !opts.Force {
+		if incidents, err := b.store.LoadNamespaceIncidents(namespace); err == nil {
+			for _, inc := range incidents {
+				if inc.Category == "red" && (inc.Status == "active" || inc.Status == "acknowledged") {
+					frozenServices[inc.Service] = true
+				}
+			}
+		}
+		if existing, err := b.store.ListBaselines(namespace, "", window); err == nil {
+			for _, bl := range existing {
+				ep := bl.Endpoint
+				if ep == "" {
+					ep = "/"
+				}
+				existingBaselines[bl.Service+"\x00"+ep+"\x00"+bl.Metric] = bl.Value
+			}
+		}
 	}
 
 	var (
@@ -93,7 +125,12 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 	}
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
+	const ewmaAlpha = 0.2
+	pending := make([]models.Baseline, 0, 64)
 	save := func(service, endpoint, metric string, value float64) error {
+		if frozenServices[service] {
+			return nil
+		}
 		v, ok := finiteMetric(value)
 		if !ok {
 			return nil
@@ -101,7 +138,12 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 		if endpoint == "" {
 			endpoint = "/"
 		}
-		return b.store.SaveBaseline(models.Baseline{
+		if !opts.Force {
+			if prev, hasPrev := existingBaselines[service+"\x00"+endpoint+"\x00"+metric]; hasPrev && prev > 0 {
+				v = ewmaAlpha*v + (1-ewmaAlpha)*prev
+			}
+		}
+		pending = append(pending, models.Baseline{
 			Namespace: namespace,
 			Service:   service,
 			Endpoint:  endpoint,
@@ -110,6 +152,7 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 			Window:    window,
 			UpdatedAt: nowStr,
 		})
+		return nil
 	}
 
 	// 1. Workload-level norms ("/") via shared WorkloadRED aggregator
@@ -204,6 +247,9 @@ func (b *Baseliner) CalculateBaselines(ctx context.Context, namespace, window st
 		}
 	}
 
+	if err := b.store.SaveBaselinesBatch(pending); err != nil {
+		return fmt.Errorf("failed to store baselines batch: %w", err)
+	}
 	return nil
 }
 

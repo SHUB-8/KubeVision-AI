@@ -5,6 +5,7 @@ interface UsePolledResourceOptions<T> {
   initialData: T;
   refreshCount: number;
   deps: readonly unknown[];
+  enabled?: boolean;
 }
 
 /**
@@ -13,10 +14,10 @@ interface UsePolledResourceOptions<T> {
  */
 export function usePolledResource<T>(
   fetcher: (signal: AbortSignal) => Promise<T>,
-  { initialData, refreshCount, deps }: UsePolledResourceOptions<T>
+  { initialData, refreshCount, deps, enabled = true }: UsePolledResourceOptions<T>
 ) {
   const [data, setData] = useState<T>(initialData);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(enabled);
   const [error, setError] = useState<string | null>(null);
 
   const requestSeq = useRef(0);
@@ -49,20 +50,25 @@ export function usePolledResource<T>(
   }, []);
 
   useEffect(() => {
+    if (!enabled) {
+      controllerRef.current?.abort();
+      return;
+    }
     void run(false);
     return () => {
       controllerRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
+  }, [...deps, enabled]);
 
   useEffect(() => {
     if (isFirstRender.current) {
       isFirstRender.current = false;
       return;
     }
+    if (!enabled) return;
     void run(true);
-  }, [refreshCount, run]);
+  }, [refreshCount, run, enabled]);
 
   const reload = useCallback(() => {
     void run(false);

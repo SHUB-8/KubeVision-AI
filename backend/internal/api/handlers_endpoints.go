@@ -66,7 +66,11 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 	}
 
 	if h.promClient != nil {
-		tel, _ := h.promClient.FetchEndpointTelemetry(c.Request.Context(), namespace, name, window, knownServices)
+		tel, promErr := h.promClient.FetchEndpointTelemetry(c.Request.Context(), namespace, name, window, knownServices)
+		if promErr != nil {
+			slog.Warn("endpoint telemetry failed", "namespace", namespace, "service", name, "window", window, "error", promErr)
+			c.Header("X-Telemetry-Warning", "metrics unavailable")
+		}
 
 		for _, r := range tel.HTTPRates {
 			ep := endpointForMetric(r)

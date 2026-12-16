@@ -22,7 +22,11 @@ function parseHash(): { tab: TabType | null; traceId: string | null } {
   if (!h) return { tab: null, traceId: null };
   const parts = h.split('/');
   if (parts[0] === 'trace' && parts[1]) {
-    return { tab: 'traces', traceId: decodeURIComponent(parts[1]) };
+    try {
+      return { tab: 'traces', traceId: decodeURIComponent(parts[1]) };
+    } catch {
+      return { tab: 'traces', traceId: null };
+    }
   }
   if ((TAB_IDS as string[]).includes(parts[0])) {
     return { tab: parts[0] as TabType, traceId: null };
@@ -40,6 +44,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [config, setConfig] = useState<UISettings | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [persistToasts, setPersistToastsState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('kubevision_toast_persist') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const setPersistToasts = useCallback((persist: boolean) => {
+    setPersistToastsState(persist);
+    try {
+      localStorage.setItem('kubevision_toast_persist', String(persist));
+    } catch {
+      // ignore storage failures
+    }
+  }, []);
   const [selectedService, setSelectedService] = useState<string | null>(null);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(() => parseHash().traceId);
   const [logSeed, setLogSeed] = useState<LogSeed | null>(null);
@@ -88,9 +107,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const addToast = useCallback((type: ToastMessage['type'], message: string) => {
     const id = Math.random().toString(36).substring(2, 9);
     setToasts((prev) => [...prev, { id, type, message }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
   }, []);
 
   const removeToast = useCallback((id: string) => {
@@ -126,7 +142,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setConfig(cfg);
         if (cfg.namespace) setActiveNamespace(cfg.namespace);
         if (cfg.timeWindow) setTimeWindow(cfg.timeWindow);
-        if (cfg.refreshInterval) setRefreshInterval(cfg.refreshInterval);
+        if (cfg.refreshInterval !== undefined) setRefreshInterval(cfg.refreshInterval);
       })
       .catch((err: any) => {
         console.warn('Failed to fetch config:', err.message);
@@ -141,11 +157,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   useEffect(() => {
     if (refreshInterval <= 0) return;
-    const interval = setInterval(() => {
+    let lastTick = Date.now();
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      lastTick = Date.now();
       triggerRefresh();
       fetchHealth();
-    }, refreshInterval * 1000);
-    return () => clearInterval(interval);
+    };
+    const interval = setInterval(tick, refreshInterval * 1000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastTick >= refreshInterval * 1000) {
+        tick();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [refreshInterval, triggerRefresh, fetchHealth]);
 
   useEffect(() => {
@@ -176,7 +205,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setConfig(newConfig);
     if (newConfig.namespace) setActiveNamespace(newConfig.namespace);
     if (newConfig.timeWindow) setTimeWindow(newConfig.timeWindow);
-    if (newConfig.refreshInterval) setRefreshInterval(newConfig.refreshInterval);
+    if (newConfig.refreshInterval !== undefined) setRefreshInterval(newConfig.refreshInterval);
   }, []);
 
   const contextValue = useMemo<AppContextType>(
@@ -213,6 +242,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       navResetCount,
       triggerNavReset,
       configReady,
+      persistToasts,
+      setPersistToasts,
     }),
     [
       activeTab,
@@ -239,6 +270,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       navResetCount,
       triggerNavReset,
       configReady,
+      persistToasts,
+      setPersistToasts,
     ]
   );
 

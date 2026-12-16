@@ -8,6 +8,9 @@ import { PodDetailModal } from './PodDetailModal';
 import { StatusBadge } from '../common/StatusBadge';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
+import { Tabs, TabPanel } from '../common/Tabs';
+import { IconButton } from '../common/IconButton';
+import { ThresholdValue } from '../common/ThresholdValue';
 import {
   Cpu,
   Search,
@@ -44,9 +47,9 @@ export const ClusterView: React.FC = () => {
 
       if (!matchesSearch) return false;
 
-      if (statusFilter === 'running') return p.status === 'Running';
+      if (statusFilter === 'running') return p.status === 'Running' && p.ready;
       if (statusFilter === 'restarted') return p.restarts > 0;
-      if (statusFilter === 'issues') return p.status !== 'Running' || p.restarts > 0;
+      if (statusFilter === 'issues') return p.status !== 'Running' || !p.ready || p.restarts > 0;
 
       return true;
     });
@@ -56,8 +59,8 @@ export const ClusterView: React.FC = () => {
     () => pods.reduce((acc, p) => acc + p.restarts, 0),
     [pods]
   );
-  const runningPods = useMemo(
-    () => pods.filter((p) => p.status === 'Running').length,
+  const readyPods = useMemo(
+    () => pods.filter((p) => p.status === 'Running' && p.ready).length,
     [pods]
   );
 
@@ -70,9 +73,9 @@ export const ClusterView: React.FC = () => {
       {/* Summary strip — cluster identity & resource usage */}
       <div className="flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2.5 rounded-md border border-slate-800 bg-slate-900/60 text-xs">
         <span className="text-slate-400">
-          Pods running
-          <span className={`ml-1.5 font-mono ${runningPods < pods.length ? 'text-amber-400' : 'text-slate-100'}`}>
-            {runningPods}/{pods.length}
+          Pods ready
+          <span className={`ml-1.5 font-mono ${readyPods < pods.length ? 'text-amber-400' : 'text-slate-100'}`}>
+            {readyPods}/{pods.length}
           </span>
         </span>
         <span className="text-slate-400">
@@ -113,38 +116,33 @@ export const ClusterView: React.FC = () => {
       </div>
 
       {/* Sub-Tabs: Pods vs Persistent Volumes */}
-      <div className="flex border-b border-slate-800 text-xs font-mono gap-1">
-        <button
-          onClick={() => setSubTab('pods')}
-          className={`flex items-center gap-2 px-4 py-2 font-medium border-b-2 transition -mb-px ${
-            subTab === 'pods'
-              ? 'border-cyan-400 text-cyan-300 bg-slate-800/40'
-              : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/20'
-          }`}
-        >
-          <Cpu className="w-3.5 h-3.5" />
-          <span>Workload Pods ({pods.length})</span>
-        </button>
-        <button
-          onClick={() => setSubTab('storage')}
-          className={`flex items-center gap-2 px-4 py-2 font-medium border-b-2 transition -mb-px ${
-            subTab === 'storage'
-              ? 'border-cyan-400 text-cyan-300 bg-slate-800/40'
-              : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/20'
-          }`}
-        >
-          <HardDrive className="w-3.5 h-3.5" />
-          <span>Persistent Storage ({clusterInfo?.pvcs?.length ?? 0})</span>
-        </button>
-      </div>
+      <Tabs
+        idBase="cluster"
+        label="Cluster resource views"
+        activeTab={subTab}
+        onChange={setSubTab}
+        className="flex border-b border-slate-800 text-xs font-mono gap-1 pb-2"
+        tabs={[
+          {
+            id: 'pods',
+            label: `Workload Pods (${pods.length})`,
+            icon: <Cpu className="w-3.5 h-3.5" aria-hidden="true" />,
+          },
+          {
+            id: 'storage',
+            label: `Persistent Storage (${clusterInfo?.pvcs?.length ?? 0})`,
+            icon: <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />,
+          },
+        ]}
+      />
 
       {/* Sub-tab view: Pods vs Storage */}
       {subTab === 'pods' ? (
-        <>
+        <TabPanel idBase="cluster" tabId="pods" className="space-y-6">
           {/* Controls Bar: Search & Status Filter */}
           <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 rounded-md bg-slate-900/60 border border-slate-800">
             <div className="relative w-full sm:w-80">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
               <input
                 id="cluster-pod-search"
                 name="clusterPodSearch"
@@ -153,17 +151,16 @@ export const ClusterView: React.FC = () => {
                 aria-label="Search pod name or IP"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
+                className="w-full pl-9 pr-9 py-2 rounded-md bg-slate-800/80 border border-[var(--color-control-border)] text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
               />
               {searchQuery && (
-                <button
-                  type="button"
+                <IconButton
                   onClick={() => setSearchQuery('')}
-                  aria-label="Clear pod search"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
+                  label="Clear pod search"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
                 >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </IconButton>
               )}
             </div>
 
@@ -177,7 +174,7 @@ export const ClusterView: React.FC = () => {
                 className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
               >
                 <option value="all">All Pods ({pods.length})</option>
-                <option value="running">Running Only</option>
+                <option value="running">Ready Only</option>
                 <option value="restarted">Restarted (&gt;0)</option>
                 <option value="issues">Degraded or Restarts</option>
               </select>
@@ -209,16 +206,16 @@ export const ClusterView: React.FC = () => {
                 <table className="w-full text-left text-xs font-mono tabular-nums">
                   <thead className="bg-slate-800/60 text-slate-400 border-b border-slate-800 text-[10px] uppercase tracking-wider">
                     <tr>
-                      <th className="p-4">Pod Name</th>
-                      <th className="p-4">Namespace</th>
-                      <th className="p-4">Status</th>
-                      <th className="p-4">CPU Usage</th>
-                      <th className="p-4">Memory</th>
-                      <th className="p-4">IP Address</th>
-                      <th className="p-4">Node</th>
-                      <th className="p-4 text-center">Restarts</th>
-                      <th className="p-4 text-right">Age</th>
-                      <th className="p-4 text-center">Actions</th>
+                      <th scope="col" className="p-4">Pod Name</th>
+                      <th scope="col" className="p-4">Namespace</th>
+                      <th scope="col" className="p-4">Status</th>
+                      <th scope="col" className="p-4">CPU Usage</th>
+                      <th scope="col" className="p-4">Memory</th>
+                      <th scope="col" className="p-4">IP Address</th>
+                      <th scope="col" className="p-4">Node</th>
+                      <th scope="col" className="p-4 text-center">Restarts</th>
+                      <th scope="col" className="p-4 text-right">Age</th>
+                      <th scope="col" className="p-4 text-center">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
@@ -232,31 +229,42 @@ export const ClusterView: React.FC = () => {
                       return (
                         <tr
                           key={p.name}
-                          tabIndex={0}
-                          aria-label={`Inspect pod ${p.name}`}
                           onClick={() => setSelectedPod(p)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setSelectedPod(p);
-                            }
-                          }}
                           className="hover:bg-slate-800/40 cursor-pointer transition-colors group"
                         >
-                          <td className="p-4 font-semibold text-slate-100 group-hover:text-cyan-300 transition">
-                            <div className="flex items-center gap-2">
+                          <td className="p-4 font-semibold text-slate-100">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedPod(p);
+                              }}
+                              aria-label={`Inspect pod ${p.name}`}
+                              className="flex items-center gap-2 text-left max-w-full rounded-sm hover:text-cyan-300 focus-visible:text-cyan-300 transition min-h-[24px]"
+                            >
                               <Cpu className="w-4 h-4 text-cyan-400 shrink-0" />
                               <span className="truncate max-w-xs">{p.name}</span>
-                            </div>
+                            </button>
                           </td>
                           <td className="p-4 text-slate-400">{p.namespace}</td>
                           <td className="p-4">
-                            <StatusBadge status={p.status} size="sm" />
+                            <div className="flex flex-col gap-1 items-start">
+                              <StatusBadge
+                                status={p.waitingReason || (!p.ready && p.status === 'Running' ? 'NotReady' : p.status)}
+                                size="sm"
+                              />
+                              {p.terminatedReason && (
+                                <span className="text-[10px] text-rose-400/90">
+                                  last: {p.terminatedReason}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="p-4 text-slate-200">
                             {hasCpu ? (
                               <span>
-                                <span
+                                <ThresholdValue
+                                  severity={cpuRatio > cpuCrit ? 'crit' : cpuRatio > cpuWarn ? 'warn' : 'normal'}
                                   className={
                                     cpuRatio > cpuCrit
                                       ? 'text-rose-400 font-semibold'
@@ -266,7 +274,7 @@ export const ClusterView: React.FC = () => {
                                   }
                                 >
                                   {formatCores(p.cpuUsageCores)}
-                                </span>
+                                </ThresholdValue>
                                 {p.cpuLimitCores ? (
                                   <span className="text-slate-400 text-[10px] ml-1">/ {formatCores(p.cpuLimitCores)}</span>
                                 ) : null}
@@ -278,7 +286,8 @@ export const ClusterView: React.FC = () => {
                           <td className="p-4 text-slate-200">
                             {hasMem ? (
                               <span>
-                                <span
+                                <ThresholdValue
+                                  severity={memRatio > memCrit ? 'crit' : memRatio > memWarn ? 'warn' : 'normal'}
                                   className={
                                     memRatio > memCrit
                                       ? 'text-rose-400 font-semibold'
@@ -288,7 +297,7 @@ export const ClusterView: React.FC = () => {
                                   }
                                 >
                                   {formatBytes(p.memoryUsageBytes)}
-                                </span>
+                                </ThresholdValue>
                                 {p.memoryLimitBytes ? (
                                   <span className="text-slate-400 text-[10px] ml-1">/ {formatBytes(p.memoryLimitBytes)}</span>
                                 ) : null}
@@ -318,11 +327,13 @@ export const ClusterView: React.FC = () => {
                           </td>
                           <td className="p-4 text-center">
                             <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleOpenPodLogs(p);
                               }}
-                              className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500 text-emerald-400 hover:text-slate-950 font-semibold border border-emerald-500/30 text-[11px]"
+                              aria-label={`Stream logs for ${p.name}`}
+                              className="btn-press inline-flex items-center gap-1 px-2.5 py-1 min-h-[24px] rounded-md bg-emerald-500/10 hover:bg-emerald-500 text-emerald-400 hover:text-slate-950 font-semibold border border-emerald-500/30 text-[11px]"
                               title="Stream Pod Logs"
                             >
                               <Terminal className="w-3.5 h-3.5" />
@@ -337,10 +348,10 @@ export const ClusterView: React.FC = () => {
               </div>
             </div>
           )}
-        </>
+        </TabPanel>
       ) : (
         /* Storage / Persistent Volume Claims View */
-        <div className="rounded-md border border-slate-800 bg-slate-900/60 overflow-hidden">
+        <TabPanel idBase="cluster" tabId="storage" className="rounded-md border border-slate-800 bg-slate-900/60 overflow-hidden">
           {(!clusterInfo?.pvcs || clusterInfo.pvcs.length === 0) ? (
             <div className="p-8 text-center text-xs text-slate-400 font-mono">
               <Database className="w-8 h-8 text-slate-600 mx-auto mb-2" />
@@ -351,14 +362,14 @@ export const ClusterView: React.FC = () => {
               <table className="w-full text-left text-xs font-mono">
                 <thead className="bg-slate-800/60 text-slate-400 border-b border-slate-800 text-[10px] uppercase tracking-wider">
                   <tr>
-                    <th className="p-4">Claim Name</th>
-                    <th className="p-4">Namespace</th>
-                    <th className="p-4">Status</th>
-                    <th className="p-4">Capacity</th>
-                    <th className="p-4">Storage Class</th>
-                    <th className="p-4">Volume</th>
-                    <th className="p-4">Access Modes</th>
-                    <th className="p-4 text-right">Age</th>
+                    <th scope="col" className="p-4">Claim Name</th>
+                    <th scope="col" className="p-4">Namespace</th>
+                    <th scope="col" className="p-4">Status</th>
+                    <th scope="col" className="p-4">Capacity</th>
+                    <th scope="col" className="p-4">Storage Class</th>
+                    <th scope="col" className="p-4">Volume</th>
+                    <th scope="col" className="p-4">Access Modes</th>
+                    <th scope="col" className="p-4 text-right">Age</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
@@ -399,7 +410,7 @@ export const ClusterView: React.FC = () => {
               </table>
             </div>
           )}
-        </div>
+        </TabPanel>
       )}
 
       {/* Pod Detail Modal */}

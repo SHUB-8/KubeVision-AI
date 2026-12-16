@@ -8,10 +8,14 @@ import { traceDurationMs, traceSpanCount, traceStartNs, traceHasError, isFailing
 import { formatMs, formatAge } from '../../lib/format';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
+import { IconButton } from '../common/IconButton';
+import { ToggleButton } from '../common/ToggleButton';
 import {
   Search,
   ChevronRight,
   AlertTriangle,
+  CheckCircle2,
+  XCircle,
   Copy,
   Check,
   X,
@@ -65,6 +69,7 @@ export const TracesView: React.FC = () => {
       initialData: [],
       refreshCount,
       deps: [debouncedService, limit, timeWindow, statusFilter, minDurMs, activeNamespace],
+      enabled: !selectedTraceId,
     }
   );
 
@@ -92,9 +97,11 @@ export const TracesView: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const copyTraceId = (traceId: string) => {
-    navigator.clipboard.writeText(traceId);
-    setCopiedId(traceId);
-    setTimeout(() => setCopiedId((current) => (current === traceId ? null : current)), 2000);
+    if (!navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(traceId).then(() => {
+      setCopiedId(traceId);
+      setTimeout(() => setCopiedId((current) => (current === traceId ? null : current)), 2000);
+    }).catch(() => {});
   };
 
   const initialNavResetRef = useRef(navResetCount);
@@ -201,14 +208,13 @@ export const TracesView: React.FC = () => {
             className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
           />
           {serviceFilter && (
-            <button
-              type="button"
+            <IconButton
               onClick={() => setServiceFilter('')}
-              aria-label="Clear service filter"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5 rounded-sm"
+              label="Clear service filter"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
             >
-              <X className="w-3.5 h-3.5" />
-            </button>
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </IconButton>
           )}
           <datalist id="trace-services">
             {serviceNames.map((name) => (
@@ -218,7 +224,8 @@ export const TracesView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-3 w-full sm:w-auto justify-end text-xs font-mono">
-          <button
+          <ToggleButton
+            pressed={errorsOnly}
             onClick={() => {
               const next = !errorsOnly;
               setErrorsOnly(next);
@@ -227,13 +234,13 @@ export const TracesView: React.FC = () => {
             className={`btn-press flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium ${
               errorsOnly
                 ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-slate-200'
+                : 'bg-slate-800/80 border-[var(--color-control-border)] text-slate-400 hover:text-slate-200'
             }`}
             title="Show only traces containing an error span"
           >
-            <AlertTriangle className="w-3.5 h-3.5" />
+            <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Errors</span>
-          </button>
+          </ToggleButton>
 
           <select
             id="traces-min-duration"
@@ -329,16 +336,16 @@ export const TracesView: React.FC = () => {
             <table className="w-full text-left text-xs font-mono">
               <thead className="bg-slate-800/60 text-slate-400 border-b border-slate-800 text-[10px] uppercase tracking-wider">
                 <tr>
-                  <th className="p-4 text-center">
+                  <th scope="col" className="p-4 text-center">
                     <span className="sr-only">Status</span>
                   </th>
-                  <th className="p-4">Time</th>
-                  <th className="p-4">Root Service</th>
-                  <th className="p-4">Operation / Endpoint</th>
-                  <th className="p-4">Trace ID</th>
-                  <th className="p-4 text-right">Duration</th>
-                  <th className="p-4 text-right">Spans</th>
-                  <th className="p-4 text-center">Action</th>
+                  <th scope="col" className="p-4">Time</th>
+                  <th scope="col" className="p-4">Root Service</th>
+                  <th scope="col" className="p-4">Operation / Endpoint</th>
+                  <th scope="col" className="p-4">Trace ID</th>
+                  <th scope="col" className="p-4 text-right">Duration</th>
+                  <th scope="col" className="p-4 text-right">Spans</th>
+                  <th scope="col" className="p-4 text-center">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
@@ -353,12 +360,19 @@ export const TracesView: React.FC = () => {
                     className="hover:bg-slate-800/40 cursor-pointer transition group"
                   >
                     <td className="p-4 text-center">
-                      <span
-                        className={`inline-block h-2 w-2 rounded-full ${hasError ? 'bg-rose-500' : 'bg-emerald-500'}`}
-                        role="img"
-                        aria-label={hasError ? 'Contains an error span' : 'No error spans'}
-                        title={hasError ? 'Contains an error span' : 'No error spans'}
-                      />
+                      {hasError ? (
+                        <XCircle
+                          className="w-4 h-4 text-rose-400 mx-auto"
+                          aria-label="Contains an error span"
+                          role="img"
+                        />
+                      ) : (
+                        <CheckCircle2
+                          className="w-4 h-4 text-emerald-400 mx-auto"
+                          aria-label="No error spans"
+                          role="img"
+                        />
+                      )}
                     </td>
                     <td
                       className="p-4 text-slate-300 whitespace-nowrap"

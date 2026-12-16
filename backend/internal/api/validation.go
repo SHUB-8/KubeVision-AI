@@ -7,8 +7,9 @@ import (
 )
 
 var (
-	windowPattern      = regexp.MustCompile(`^[1-9][0-9]*(ms|s|m|h|d|w|y)$`)
-	serviceNamePattern = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,251}[a-zA-Z0-9])?$`)
+	windowPattern       = regexp.MustCompile(`^[1-9][0-9]*(ms|s|m|h|d|w|y)$`)
+	serviceNamePattern  = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,251}[a-zA-Z0-9])?$`)
+	incidentRulePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 )
 
 func validWindow(window string) bool {
@@ -25,4 +26,8 @@ func validServiceName(name string) bool {
 
 func validPodName(pod string) bool {
 	return pod != "" && len(validation.IsDNS1123Subdomain(pod)) == 0
+}
+
+func validIncidentRule(rule string) bool {
+	return incidentRulePattern.MatchString(rule)
 }

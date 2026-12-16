@@ -3,6 +3,7 @@ import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { UISettings, ThresholdSettings, DisplaySettings } from '../../types/api';
 import { LoadingSpinner } from '../common/LoadingSpinner';
+import { Tabs, TabPanel } from '../common/Tabs';
 import {
   Save,
   Activity,
@@ -41,8 +42,11 @@ interface ThresholdControlProps {
   readout: string;
   /** Unit for the min/max bounds, so the exact-value box is unambiguous. */
   unit: string;
-  /** Explains the stored unit in the exact-value tooltip. */
+  /** Explains the stored unit visibly and in `aria-describedby`. */
   hint: string;
+  /** Marks paired inputs as invalid when warning >= critical. */
+  error?: boolean;
+  errorId?: string;
   onChange: (value: number) => void;
 }
 
@@ -61,6 +65,8 @@ const ThresholdControl: React.FC<ThresholdControlProps> = ({
   readout,
   unit,
   hint,
+  error = false,
+  errorId,
   onChange,
 }) => {
   // The exact-value box is uncontrolled on purpose: Chrome reports a partial
@@ -94,18 +100,24 @@ const ThresholdControl: React.FC<ThresholdControlProps> = ({
       ? '[&::-webkit-slider-thumb]:bg-amber-400 [&::-moz-range-thumb]:bg-amber-400'
       : '[&::-webkit-slider-thumb]:bg-rose-400 [&::-moz-range-thumb]:bg-rose-400';
   const rangeClass = [
-    'w-full h-4 cursor-pointer appearance-none bg-transparent',
-    '[&::-webkit-slider-runnable-track]:h-1 [&::-webkit-slider-runnable-track]:rounded-sm [&::-webkit-slider-runnable-track]:bg-slate-700',
-    '[&::-moz-range-track]:h-1 [&::-moz-range-track]:rounded-sm [&::-moz-range-track]:bg-slate-700',
-    '[&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:mt-[-4px] [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:border-0',
-    '[&::-moz-range-thumb]:h-3 [&::-moz-range-thumb]:w-3 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0',
+    'w-full h-6 min-h-6 cursor-pointer appearance-none bg-transparent',
+    '[&::-webkit-slider-runnable-track]:h-1 [&::-webkit-slider-runnable-track]:rounded-sm [&::-webkit-slider-runnable-track]:bg-[var(--color-track)]',
+    '[&::-moz-range-track]:h-1 [&::-moz-range-track]:rounded-sm [&::-moz-range-track]:bg-[var(--color-track)]',
+    '[&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:mt-[-6px] [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:border-0',
+    '[&::-moz-range-thumb]:h-4 [&::-moz-range-thumb]:w-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0',
     thumbClass,
   ].join(' ');
 
   const withUnit = (bound: number) => (unit ? `${bound} ${unit}` : String(bound));
+  const hintId = `${id}-hint`;
+  const describedBy = [hintId, error && errorId ? errorId : ''].filter(Boolean).join(' ') || undefined;
 
   return (
-    <div className="p-4 rounded-md bg-slate-800/40 border border-slate-700/60 space-y-2">
+    <div
+      className={`p-4 rounded-md bg-slate-800/40 border space-y-2.5 ${
+        error ? 'border-rose-500/60' : 'border-slate-700/60'
+      }`}
+    >
       <div className="flex items-center justify-between gap-3">
         <label htmlFor={id} className="text-slate-300 font-medium">
           {label}
@@ -122,11 +134,14 @@ const ThresholdControl: React.FC<ThresholdControlProps> = ({
         max={max}
         step={step}
         value={value}
+        aria-valuetext={readout}
+        aria-invalid={error || undefined}
+        aria-describedby={describedBy}
         onChange={(e) => onChange(parseFloat(e.target.value))}
         className={rangeClass}
       />
 
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-2 pt-1">
         <span className="text-[10px] font-mono text-slate-400">{withUnit(min)}</span>
         <input
           ref={exactRef}
@@ -136,21 +151,27 @@ const ThresholdControl: React.FC<ThresholdControlProps> = ({
           step={step}
           defaultValue={value}
           aria-label={`${label} exact value`}
-          title={`${label} — exact value from ${withUnit(min)} to ${withUnit(max)} (${hint})`}
+          aria-invalid={error || undefined}
+          aria-describedby={describedBy}
           onBlur={commitExact}
           onKeyDown={(e) => {
             if (e.key === 'Enter') e.currentTarget.blur();
           }}
-          className="w-24 bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-right font-mono tabular-nums text-xs text-slate-200 focus:border-cyan-500"
+          className={`w-24 bg-slate-900 border rounded-md px-2 py-1 min-h-6 text-right font-mono tabular-nums text-xs text-slate-200 focus:border-cyan-500 ${
+            error ? 'border-rose-500/70' : 'border-[var(--color-control-border)]'
+          }`}
         />
         <span className="text-[10px] font-mono text-slate-400">{withUnit(max)}</span>
       </div>
+      <p id={hintId} className="text-[11px] font-mono text-slate-400">
+        Range {withUnit(min)}–{withUnit(max)} ({hint})
+      </p>
     </div>
   );
 };
 
 export const SettingsView: React.FC = () => {
-  const { config, updateConfigState, addToast } = useApp();
+  const { config, updateConfigState, addToast, persistToasts, setPersistToasts } = useApp();
   const [activeTab, setActiveTab] = useState<'thresholds' | 'display'>('thresholds');
 
   if (!config) {
@@ -169,6 +190,8 @@ export const SettingsView: React.FC = () => {
       setActiveTab={setActiveTab}
       onSaved={updateConfigState}
       addToast={addToast}
+      persistToasts={persistToasts}
+      setPersistToasts={setPersistToasts}
     />
   );
 };
@@ -179,6 +202,8 @@ interface SettingsFormProps {
   setActiveTab: (tab: 'thresholds' | 'display') => void;
   onSaved: (cfg: UISettings) => void;
   addToast: (type: 'success' | 'error' | 'warning' | 'info', message: string) => void;
+  persistToasts: boolean;
+  setPersistToasts: (persist: boolean) => void;
 }
 
 const SettingsForm: React.FC<SettingsFormProps> = ({
@@ -187,6 +212,8 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
   setActiveTab,
   onSaved,
   addToast,
+  persistToasts,
+  setPersistToasts,
 }) => {
   const [formData, setFormData] = useState<UISettings>(savedConfig);
   const [saving, setSaving] = useState<boolean>(false);
@@ -225,19 +252,16 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
     }
   };
 
+  const errRateInvalid = formData.thresholds.errorRateWarning >= formData.thresholds.errorRateCritical;
+  const latencyInvalid = formData.thresholds.latencyWarning >= formData.thresholds.latencyCritical;
+  const cpuInvalid = formData.thresholds.cpuWarning >= formData.thresholds.cpuCritical;
+  const memInvalid = formData.thresholds.memoryWarning >= formData.thresholds.memoryCritical;
+
   const thresholdErrors: string[] = [];
-  if (formData.thresholds.errorRateWarning >= formData.thresholds.errorRateCritical) {
-    thresholdErrors.push('Error Rate Warning must be below Critical.');
-  }
-  if (formData.thresholds.latencyWarning >= formData.thresholds.latencyCritical) {
-    thresholdErrors.push('P95 Latency Warning must be below Critical.');
-  }
-  if (formData.thresholds.cpuWarning >= formData.thresholds.cpuCritical) {
-    thresholdErrors.push('CPU Limit Warning must be below Critical.');
-  }
-  if (formData.thresholds.memoryWarning >= formData.thresholds.memoryCritical) {
-    thresholdErrors.push('Memory Limit Warning must be below Critical.');
-  }
+  if (errRateInvalid) thresholdErrors.push('Error Rate Warning must be below Critical.');
+  if (latencyInvalid) thresholdErrors.push('P95 Latency Warning must be below Critical.');
+  if (cpuInvalid) thresholdErrors.push('CPU Limit Warning must be below Critical.');
+  if (memInvalid) thresholdErrors.push('Memory Limit Warning must be below Critical.');
 
   // The page h1 names the view, so no title card repeats it; the form reports
   // instead whether it still matches the persisted config.
@@ -247,35 +271,29 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
     <div className="flex min-h-full flex-col">
       <div className="p-4 lg:p-8 pb-6 max-w-5xl w-full mx-auto space-y-6 flex-1">
         {/* Tabs */}
-        <div className="flex items-center gap-2 border-b border-slate-800 pb-2 text-xs font-medium">
-          <button
-            onClick={() => setActiveTab('thresholds')}
-            className={`btn-press flex items-center gap-2 px-4 py-2 rounded-md ${
-              activeTab === 'thresholds'
-                ? 'bg-slate-800 text-cyan-400 font-semibold border border-slate-700'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Activity className="w-4 h-4" />
-            <span>Alert Thresholds</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('display')}
-            className={`btn-press flex items-center gap-2 px-4 py-2 rounded-md ${
-              activeTab === 'display'
-                ? 'bg-slate-800 text-cyan-400 font-semibold border border-slate-700'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Layers className="w-4 h-4" />
-            <span>Display</span>
-          </button>
-        </div>
+        <Tabs
+          idBase="settings"
+          label="Settings sections"
+          activeTab={activeTab}
+          onChange={setActiveTab}
+          className="flex items-center gap-2 border-b border-slate-800 pb-2 text-xs font-medium"
+          tabs={[
+            {
+              id: 'thresholds',
+              label: 'Alert Thresholds',
+              icon: <Activity className="w-4 h-4" aria-hidden="true" />,
+            },
+            {
+              id: 'display',
+              label: 'Display',
+              icon: <Layers className="w-4 h-4" aria-hidden="true" />,
+            },
+          ]}
+        />
 
         {/* Thresholds & ML Parameters Tab */}
         {activeTab === 'thresholds' && (
-          <div className="space-y-6">
+          <TabPanel idBase="settings" tabId="thresholds" className="space-y-6">
             <div className="p-6 rounded-md bg-slate-900/60 border border-slate-800 space-y-5">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
                 Golden Signals Thresholds (RED Alerts)
@@ -293,6 +311,8 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   readout={`${(formData.thresholds.errorRateWarning * 100).toFixed(1)}%`}
                   unit=""
                   hint="fraction of requests, 0.2 = 20%"
+                  error={errRateInvalid}
+                  errorId="settings-threshold-errors"
                   onChange={(val) => handleThresholdChange('errorRateWarning', val)}
                 />
 
@@ -307,6 +327,8 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   readout={`${(formData.thresholds.errorRateCritical * 100).toFixed(1)}%`}
                   unit=""
                   hint="fraction of requests, 0.5 = 50%"
+                  error={errRateInvalid}
+                  errorId="settings-threshold-errors"
                   onChange={(val) => handleThresholdChange('errorRateCritical', val)}
                 />
 
@@ -321,6 +343,8 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   readout={`${(formData.thresholds.latencyWarning * 1000).toFixed(0)} ms`}
                   unit="s"
                   hint="stored in seconds"
+                  error={latencyInvalid}
+                  errorId="settings-threshold-errors"
                   onChange={(val) => handleThresholdChange('latencyWarning', val)}
                 />
 
@@ -335,6 +359,8 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   readout={`${(formData.thresholds.latencyCritical * 1000).toFixed(0)} ms`}
                   unit="s"
                   hint="stored in seconds"
+                  error={latencyInvalid}
+                  errorId="settings-threshold-errors"
                   onChange={(val) => handleThresholdChange('latencyCritical', val)}
                 />
               </div>
@@ -357,6 +383,8 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   readout={`${(formData.thresholds.cpuWarning * 100).toFixed(0)}%`}
                   unit=""
                   hint="fraction of pod CPU limit, 0.7 = 70%"
+                  error={cpuInvalid}
+                  errorId="settings-threshold-errors"
                   onChange={(val) => handleThresholdChange('cpuWarning', val)}
                 />
 
@@ -371,6 +399,8 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   readout={`${(formData.thresholds.cpuCritical * 100).toFixed(0)}%`}
                   unit=""
                   hint="fraction of pod CPU limit, 0.9 = 90%"
+                  error={cpuInvalid}
+                  errorId="settings-threshold-errors"
                   onChange={(val) => handleThresholdChange('cpuCritical', val)}
                 />
 
@@ -385,6 +415,8 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   readout={`${(formData.thresholds.memoryWarning * 100).toFixed(0)}%`}
                   unit=""
                   hint="fraction of pod memory limit, 0.7 = 70%"
+                  error={memInvalid}
+                  errorId="settings-threshold-errors"
                   onChange={(val) => handleThresholdChange('memoryWarning', val)}
                 />
 
@@ -399,18 +431,24 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   readout={`${(formData.thresholds.memoryCritical * 100).toFixed(0)}%`}
                   unit=""
                   hint="fraction of pod memory limit, 0.9 = 90%"
+                  error={memInvalid}
+                  errorId="settings-threshold-errors"
                   onChange={(val) => handleThresholdChange('memoryCritical', val)}
                 />
               </div>
             </div>
-          </div>
+          </TabPanel>
         )}
 
         {/* Display & Overlays Tab */}
         {activeTab === 'display' && (
-          <div className="p-6 rounded-md bg-slate-900/60 border border-slate-800 space-y-4">
+          <TabPanel
+            idBase="settings"
+            tabId="display"
+            className="p-6 rounded-md bg-slate-900/60 border border-slate-800 space-y-4"
+          >
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-              UI & Telemetry Display Toggles
+              UI &amp; Telemetry Display Toggles
             </h3>
 
             <div className="space-y-3 font-mono text-xs">
@@ -425,7 +463,7 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   type="checkbox"
                   checked={formData.display.showProtocolStats}
                   onChange={(e) => handleDisplayChange('showProtocolStats', e.target.checked)}
-                  className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+                  className="w-5 h-5 accent-cyan-400 rounded cursor-pointer"
                 />
               </label>
 
@@ -440,7 +478,7 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   type="checkbox"
                   checked={formData.display.showK8sMetadata}
                   onChange={(e) => handleDisplayChange('showK8sMetadata', e.target.checked)}
-                  className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+                  className="w-5 h-5 accent-cyan-400 rounded cursor-pointer"
                 />
               </label>
 
@@ -455,11 +493,26 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
                   type="checkbox"
                   checked={formData.display.showAnnotations}
                   onChange={(e) => handleDisplayChange('showAnnotations', e.target.checked)}
-                  className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+                  className="w-5 h-5 accent-cyan-400 rounded cursor-pointer"
+                />
+              </label>
+
+              <label className="flex items-center justify-between p-3.5 rounded-md bg-slate-800/40 border border-slate-700/60 cursor-pointer hover:bg-slate-800/60 transition-colors">
+                <div>
+                  <span className="text-slate-200 font-medium block">Keep Toast Notifications Open</span>
+                  <span className="text-[11px] text-slate-400">Disable automatic dismissal for info and success toast notifications (browser preference)</span>
+                </div>
+                <input
+                  id="display-persist-toasts"
+                  name="persistToasts"
+                  type="checkbox"
+                  checked={persistToasts}
+                  onChange={(e) => setPersistToasts(e.target.checked)}
+                  className="w-5 h-5 accent-cyan-400 rounded cursor-pointer"
                 />
               </label>
             </div>
-          </div>
+          </TabPanel>
         )}
       </div>
 
@@ -467,26 +520,33 @@ const SettingsForm: React.FC<SettingsFormProps> = ({
           the dirty state and the single save action stay in reach. */}
       <div className="sticky bottom-0 z-10 mt-auto px-4 lg:px-8 py-3 bg-slate-950 border-t border-slate-800">
         <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
-          <p className="text-xs font-mono" role="status">
-            {thresholdErrors.length > 0 ? (
-              <span className="text-rose-400">{thresholdErrors[0]}</span>
-            ) : isDirty ? (
-              <span className="text-amber-400">Unsaved changes</span>
-            ) : (
-              <span className="text-slate-400">All changes saved</span>
-            )}
-          </p>
+          {thresholdErrors.length > 0 ? (
+            <ul id="settings-threshold-errors" role="alert" className="text-xs font-mono text-rose-300 space-y-0.5">
+              {thresholdErrors.map((errMsg) => (
+                <li key={errMsg}>{errMsg}</li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-xs font-mono" role="status">
+              {isDirty ? (
+                <span className="text-amber-400">Unsaved changes</span>
+              ) : (
+                <span className="text-slate-400">All changes saved</span>
+              )}
+            </p>
+          )}
 
           <button
+            type="button"
             onClick={handleSave}
             disabled={saving || !isDirty || thresholdErrors.length > 0}
-            className={`btn-press flex items-center gap-2 px-4 py-2 rounded-md font-bold text-xs ${
+            className={`btn-press flex items-center gap-2 px-4 py-2 min-h-6 rounded-md font-bold text-xs ${
               saving || !isDirty || thresholdErrors.length > 0
                 ? 'bg-slate-800 text-slate-400 cursor-not-allowed'
                 : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
             }`}
           >
-            {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+            {saving ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : <Save className="w-4 h-4" aria-hidden="true" />}
             <span>{saving ? 'Saving…' : 'Save Changes'}</span>
           </button>
         </div>

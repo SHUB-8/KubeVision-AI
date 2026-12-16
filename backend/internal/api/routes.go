@@ -97,6 +97,7 @@ func corsMiddleware(origins []string) gin.HandlerFunc {
 			c.Writer.Header().Add("Vary", "Origin")
 			c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 			c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			c.Writer.Header().Set("Access-Control-Expose-Headers", "X-Log-Volume-Step-Seconds, X-Telemetry-Warning")
 			c.Writer.Header().Set("Access-Control-Max-Age", "86400")
 		}
 		if c.Request.Method == "OPTIONS" {

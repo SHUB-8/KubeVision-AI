@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kubevision/backend/internal/clients/k8s"
@@ -81,10 +82,54 @@ func (d *Detector) ScanNamespace(ctx context.Context, namespace, window string, 
 		knownServices = prometheus.BuildServiceLookup()
 		k8sPodOK      bool
 		k8sPVCOK      bool
+
+		pods         []models.PodInfo
+		podsErr      error
+		svcProtocols map[string]string
+		svcProtoErr  error
+		pvcs         []models.PVCInfo
+		pvcsErr      error
+		existing     map[string]models.Incident
+		existingErr  error
+		podRes       prometheus.PodResources
 	)
 
+	var wave1 sync.WaitGroup
 	if d.k8sClient != nil {
-		if pods, err := d.k8sClient.GetPods(ctx, namespace); err == nil {
+		wave1.Add(3)
+		go func() {
+			defer wave1.Done()
+			pods, podsErr = d.k8sClient.GetPods(ctx, namespace)
+		}()
+		go func() {
+			defer wave1.Done()
+			svcProtocols, svcProtoErr = d.k8sClient.GetServicePortProtocols(ctx, namespace)
+		}()
+		go func() {
+			defer wave1.Done()
+			pvcs, pvcsErr = d.k8sClient.GetPersistentVolumeClaims(ctx, namespace)
+		}()
+	}
+	wave1.Add(1)
+	go func() {
+		defer wave1.Done()
+		existing, existingErr = d.store.LoadNamespaceIncidents(namespace)
+	}()
+	if d.promClient != nil {
+		wave1.Add(1)
+		go func() {
+			defer wave1.Done()
+			podRes, _ = d.promClient.FetchPodResources(ctx, namespace)
+		}()
+	}
+	wave1.Wait()
+
+	if existingErr != nil {
+		return nil, fmt.Errorf("list existing incidents: %w", existingErr)
+	}
+
+	if d.k8sClient != nil {
+		if podsErr == nil {
 			k8sPodOK = true
 			for _, pod := range pods {
 				svc := k8s.PodWorkloadName(pod)
@@ -97,12 +142,12 @@ func (d *Detector) ScanNamespace(ctx context.Context, namespace, window string, 
 				d.evaluatePodSignatures(pod, svc, putSignal)
 			}
 		}
-		if svcProtocols, err := d.k8sClient.GetServicePortProtocols(ctx, namespace); err == nil {
+		if svcProtoErr == nil {
 			for svcName := range svcProtocols {
 				prometheus.RegisterServiceLookupNames(knownServices, svcName)
 			}
 		}
-		if pvcs, err := d.k8sClient.GetPersistentVolumeClaims(ctx, namespace); err == nil {
+		if pvcsErr == nil {
 			k8sPVCOK = true
 			for _, pvc := range pvcs {
 				d.evaluatePVCSignature(pvc, putSignal)
@@ -112,17 +157,15 @@ func (d *Detector) ScanNamespace(ctx context.Context, namespace, window string, 
 
 	d.evaluateWarningEvents(namespace, now, podToWorkload, podReady, detected, putSignal)
 
-	var promRedOK, promResOK bool
+	var promRedErrorsOK, promRedLatencyOK, promResOK bool
 	if d.promClient != nil {
-		promRedOK, promResOK = d.evaluatePrometheusSignatures(ctx, namespace, window, thresholds, podToWorkload, knownServices, putSignal)
-	}
-
-	existing, err := d.store.LoadNamespaceIncidents(namespace)
-	if err != nil {
-		return nil, fmt.Errorf("list existing incidents: %w", err)
+		promRedErrorsOK, promRedLatencyOK, promResOK = d.evaluatePrometheusSignaturesWithPodResources(
+			ctx, namespace, window, thresholds, podToWorkload, knownServices, podRes, putSignal,
+		)
 	}
 
 	out := make([]models.Incident, 0, len(detected)+len(existing))
+	toSave := make([]models.Incident, 0, len(detected)+len(existing))
 	for id, sig := range detected {
 		if prev, ok := existing[id]; ok {
 			if prev.Status == "resolved" {
@@ -154,24 +197,24 @@ func (d *Detector) ScanNamespace(ctx context.Context, namespace, window string, 
 			}
 			sig.Occurrences = 1
 		}
-		if err := d.store.SaveIncident(sig); err != nil {
-			return nil, fmt.Errorf("persist incident %s: %w", id, err)
-		}
+		toSave = append(toSave, sig)
 		out = append(out, sig)
 	}
 
-	for id, prev := range existing {
-		if _, stillActive := detected[id]; stillActive {
+	for _, prev := range existing {
+		if _, stillActive := detected[prev.ID]; stillActive {
 			continue
 		}
-		if prev.Status != "resolved" && canAutoResolve(prev, k8sPodOK, k8sPVCOK, promRedOK, promResOK) {
+		if prev.Status != "resolved" && d.canAutoResolve(prev, k8sPodOK, k8sPVCOK, promRedErrorsOK, promRedLatencyOK, promResOK) {
 			prev.Status = "resolved"
 			prev.ResolvedAt = nowStr
-			if err := d.store.SaveIncident(prev); err != nil {
-				return nil, fmt.Errorf("resolve incident %s: %w", id, err)
-			}
+			toSave = append(toSave, prev)
 		}
 		out = append(out, prev)
+	}
+
+	if err := d.store.SaveIncidentsBatch(toSave); err != nil {
+		return nil, fmt.Errorf("persist incidents batch: %w", err)
 	}
 
 	sortIncidents(out)
@@ -230,13 +273,21 @@ func (d *Detector) UpdateIncidentStatus(id, nextStatus string) (*models.Incident
 	return &inc, nil
 }
 
-func canAutoResolve(inc models.Incident, k8sPodOK, k8sPVCOK, promRedOK, promResOK bool) bool {
+func (d *Detector) canAutoResolve(inc models.Incident, k8sPodOK, k8sPVCOK, promRedErrorsOK, promRedLatencyOK, promResOK bool) bool {
 	if inc.Evidence.Source == "k8s-event" {
-		return true
+		// Only auto-resolve K8s event incidents when the K8s API is healthy (or unconfigured in unit tests).
+		return d.k8sClient == nil || k8sPodOK
 	}
 	switch inc.Category {
 	case "red":
-		return promRedOK
+		switch inc.Rule {
+		case "error_rate", "error_regression":
+			return promRedErrorsOK
+		case "latency_p95", "latency_regression":
+			return promRedLatencyOK
+		default:
+			return promRedErrorsOK && promRedLatencyOK
+		}
 	case "resource":
 		return promResOK
 	case "pod":

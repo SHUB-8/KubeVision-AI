@@ -1,8 +1,9 @@
 import React, { memo } from 'react';
 import { Handle, Position, NodeProps } from '@xyflow/react';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
 import type { MetricSource } from '../../types/api';
 import { formatBytesRate, formatErrorRate, languageLabel } from '../../lib/format';
+import { ThresholdValue } from '../common/ThresholdValue';
 
 interface ServiceNodeData {
   label: string;
@@ -166,16 +167,23 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
           </span>
         ) : nodeData.replicas !== undefined ? (
           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-sm border border-slate-700/80 bg-slate-800/80 text-slate-300 font-medium flex items-center gap-1 shrink-0">
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                (nodeData.ready ?? 0) === 0 && nodeData.replicas > 0
-                  ? 'bg-rose-400'
-                  : (nodeData.ready ?? 0) < nodeData.replicas
-                    ? 'bg-amber-400'
-                    : 'bg-emerald-400'
-              }`}
-            />
-            {nodeData.ready ?? 0}/{nodeData.replicas}
+            {(nodeData.ready ?? 0) === 0 && nodeData.replicas > 0 ? (
+              <XCircle className="w-3 h-3 text-rose-400 shrink-0" aria-hidden="true" />
+            ) : (nodeData.ready ?? 0) < nodeData.replicas ? (
+              <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" aria-hidden="true" />
+            )}
+            <span>
+              {nodeData.ready ?? 0}/{nodeData.replicas}
+            </span>
+            <span className="sr-only">
+              {(nodeData.ready ?? 0) === 0 && nodeData.replicas > 0
+                ? ' pods ready, critical'
+                : (nodeData.ready ?? 0) < nodeData.replicas
+                  ? ' pods ready, degraded'
+                  : ' pods ready'}
+            </span>
           </span>
         ) : (
           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-sm border border-slate-700/80 bg-slate-800/80 text-slate-400 font-medium shrink-0">
@@ -212,7 +220,13 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
               !hasLatency ? 'text-slate-400' : isHighLatency ? 'text-amber-400' : 'text-slate-200'
             }`}
           >
-            {hasLatency ? `${(nodeData.latencyP95! * 1000).toFixed(2)} ms` : 'no data'}
+            {hasLatency ? (
+              <ThresholdValue severity={isHighLatency ? 'warn' : 'normal'}>
+                {(nodeData.latencyP95! * 1000).toFixed(2)} ms
+              </ThresholdValue>
+            ) : (
+              'no data'
+            )}
             {hasLatency && sourceTag(nodeData.latencySource) && (
               <span className="ml-1 text-[9px] font-normal text-slate-400">{sourceTag(nodeData.latencySource)}</span>
             )}

@@ -41,11 +41,35 @@ func parseTraceWindow(w string) (time.Duration, error) {
 	if w == "" {
 		return 0, nil
 	}
-	d, err := time.ParseDuration(w)
-	if err != nil || d < time.Minute || d > 24*time.Hour {
-		return 0, fmt.Errorf("window must be a duration between 1m and 24h (e.g. 5m, 1h)")
+	// Parse Prometheus durations including day ("1d") and week ("1w") units.
+	if dur, ok := parsePromDuration(w); ok {
+		if dur < time.Minute || dur > 24*time.Hour {
+			return 0, fmt.Errorf("window must be a duration between 1m and 24h (e.g. 5m, 1h)")
+		}
+		return dur, nil
 	}
-	return d, nil
+	return 0, fmt.Errorf("window must be a duration between 1m and 24h (e.g. 5m, 1h)")
+}
+
+func parsePromDuration(raw string) (time.Duration, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		return d, true
+	}
+	if strings.HasSuffix(raw, "d") {
+		if n, err := strconv.ParseInt(strings.TrimSuffix(raw, "d"), 10, 64); err == nil && n > 0 {
+			return time.Duration(n) * 24 * time.Hour, true
+		}
+	}
+	if strings.HasSuffix(raw, "w") {
+		if n, err := strconv.ParseInt(strings.TrimSuffix(raw, "w"), 10, 64); err == nil && n > 0 {
+			return time.Duration(n) * 7 * 24 * time.Hour, true
+		}
+	}
+	return 0, false
 }
 
 func (h *Handlers) SearchTraces(c *gin.Context) {
@@ -98,13 +122,21 @@ func (h *Handlers) SearchTraces(c *gin.Context) {
 		endSec = time.Now().Unix()
 		startSec = endSec - int64(win.Seconds())
 	}
-	minDuration := c.Query("minDuration")
-	if minDuration == "" {
-		if minDurMs := c.Query("minDurationMs"); minDurMs != "" {
-			if ms, err := strconv.Atoi(minDurMs); err == nil && ms > 0 {
-				minDuration = fmt.Sprintf("%dms", ms)
-			}
+	minDuration := strings.TrimSpace(c.Query("minDuration"))
+	if minDuration != "" {
+		dur, err := time.ParseDuration(minDuration)
+		if err != nil || dur <= 0 || dur > 24*time.Hour {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "minDuration must be a positive duration up to 24h"})
+			return
 		}
+		minDuration = dur.String()
+	} else if minDurMs := strings.TrimSpace(c.Query("minDurationMs")); minDurMs != "" {
+		ms, err := strconv.Atoi(minDurMs)
+		if err != nil || ms <= 0 || ms > 86400000 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "minDurationMs must be an integer between 1 and 86400000"})
+			return
+		}
+		minDuration = fmt.Sprintf("%dms", ms)
 	}
 	traces, err := h.tempoClient.SearchTraces(c.Request.Context(), namespace, serviceName, limit, startSec, endSec, status, minDuration)
 	if err != nil {
@@ -142,8 +174,21 @@ func (h *Handlers) GetTraceLogs(c *gin.Context) {
 		return
 	}
 
+	const traceLogLimit = 300
+
 	var minStart, maxEnd int64
 	serviceSet := make(map[string]struct{})
+	podsByNS := make(map[string]map[string]struct{})
+	missingServicesByNS := make(map[string]map[string]struct{})
+	addPod := func(ns, podName string) {
+		if ns == "" || podName == "" {
+			return
+		}
+		if podsByNS[ns] == nil {
+			podsByNS[ns] = make(map[string]struct{})
+		}
+		podsByNS[ns][podName] = struct{}{}
+	}
 	for _, span := range spans {
 		if span.StartTime > 0 && (minStart == 0 || span.StartTime < minStart) {
 			minStart = span.StartTime
@@ -151,8 +196,20 @@ func (h *Handlers) GetTraceLogs(c *gin.Context) {
 		if end := span.StartTime + span.Duration; end > maxEnd {
 			maxEnd = end
 		}
+		spanNS := namespace
+		if span.Namespace != "" && h.namespaceAllowed(span.Namespace) {
+			spanNS = span.Namespace
+		}
 		if span.ServiceName != "" && span.ServiceName != "unknown" {
 			serviceSet[span.ServiceName] = struct{}{}
+		}
+		if span.PodName != "" {
+			addPod(spanNS, span.PodName)
+		} else if span.ServiceName != "" && span.ServiceName != "unknown" {
+			if missingServicesByNS[spanNS] == nil {
+				missingServicesByNS[spanNS] = make(map[string]struct{})
+			}
+			missingServicesByNS[spanNS][span.ServiceName] = struct{}{}
 		}
 	}
 	if minStart == 0 {
@@ -166,28 +223,138 @@ func (h *Handlers) GetTraceLogs(c *gin.Context) {
 	}
 	sort.Strings(services)
 
-	// Logs are timestamped by the collector on receipt, so pad the trace window
-	// instead of requiring exact overlap.
+	workloadByPod := make(map[string]string)
+	podsByWorkloadByNS := make(map[string]map[string][]string)
+	if h.k8sClient != nil {
+		nsToFetch := make(map[string]struct{})
+		nsToFetch[namespace] = struct{}{}
+		for ns := range missingServicesByNS {
+			nsToFetch[ns] = struct{}{}
+		}
+		for ns := range podsByNS {
+			nsToFetch[ns] = struct{}{}
+		}
+		for ns := range nsToFetch {
+			if pods, err := h.k8sClient.GetPods(c.Request.Context(), ns); err == nil {
+				wlMap := make(map[string][]string)
+				for _, pod := range pods {
+					workloadByPod[pod.Name] = pod.WorkloadName
+					if pod.WorkloadName != "" {
+						wlMap[pod.WorkloadName] = append(wlMap[pod.WorkloadName], pod.Name)
+					}
+				}
+				podsByWorkloadByNS[ns] = wlMap
+			}
+		}
+	}
+
+	// Resolve exact pods for spans lacking PodName; retain service names only for fallback.
+	fallbackServicesByNS := make(map[string][]string)
+	for ns, svcMap := range missingServicesByNS {
+		wlMap := podsByWorkloadByNS[ns]
+		for svc := range svcMap {
+			if matched := wlMap[svc]; len(matched) > 0 {
+				for _, p := range matched {
+					addPod(ns, p)
+				}
+			} else {
+				fallbackServicesByNS[ns] = append(fallbackServicesByNS[ns], svc)
+			}
+		}
+	}
+
+	// Logs are timestamped by the collector on receipt, so pad the trace window.
+	// Query the core [minStart, maxEnd] window forward first so post-trace traffic
+	// in the +3s tail cannot displace in-trace logs.
 	startNS := minStart - int64(2*time.Second)
 	if startNS < 0 {
 		startNS = 0
 	}
 	endNS := maxEnd + int64(3*time.Second)
+	if endNS <= minStart {
+		endNS = minStart + int64(3*time.Second)
+	}
 
-	logQL := loki.BuildLogQLForServices(namespace, services, "")
-	entries, err := h.lokiClient.QueryRange(c.Request.Context(), logQL,
-		strconv.FormatInt(startNS, 10), strconv.FormatInt(endNS, 10), 300)
+	queryNamespaces := make(map[string]struct{})
+	for ns := range podsByNS {
+		queryNamespaces[ns] = struct{}{}
+	}
+	for ns := range fallbackServicesByNS {
+		queryNamespaces[ns] = struct{}{}
+	}
+	if len(queryNamespaces) == 0 {
+		queryNamespaces[namespace] = struct{}{}
+	}
+
+	queryWindowForward := func(wStart, wEnd int64, budget int) ([]models.LogEntry, bool, error) {
+		if wEnd <= wStart || budget <= 0 {
+			return nil, false, nil
+		}
+		var combined []models.LogEntry
+		truncated := false
+		for ns := range queryNamespaces {
+			var exactPods []string
+			for p := range podsByNS[ns] {
+				exactPods = append(exactPods, p)
+			}
+			var logQL string
+			if len(exactPods) > 0 {
+				logQL = loki.BuildLogQLForPods(ns, exactPods, "")
+			} else {
+				svcs := fallbackServicesByNS[ns]
+				if len(svcs) == 0 {
+					svcs = services
+				}
+				logQL = loki.BuildLogQLForServices(ns, svcs, "")
+			}
+			batch, err := h.lokiClient.QueryRangeWithDirection(
+				c.Request.Context(),
+				logQL,
+				strconv.FormatInt(wStart, 10),
+				strconv.FormatInt(wEnd, 10),
+				budget+1,
+				"forward",
+			)
+			if err != nil {
+				return nil, false, err
+			}
+			if len(batch) > budget {
+				truncated = true
+				batch = batch[:budget]
+			}
+			combined = append(combined, batch...)
+		}
+		if len(combined) > budget {
+			truncated = true
+			combined = combined[:budget]
+		}
+		return combined, truncated, nil
+	}
+
+	coreEnd := maxEnd
+	if coreEnd <= minStart {
+		coreEnd = minStart + 1
+	}
+	entries, truncated, err := queryWindowForward(minStart, coreEnd, traceLogLimit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-
-	// Attribute each line to its workload (pod name -> owning workload).
-	workloadByPod := make(map[string]string)
-	if h.k8sClient != nil {
-		if pods, err := h.k8sClient.GetPods(c.Request.Context(), namespace); err == nil {
-			for _, pod := range pods {
-				workloadByPod[pod.Name] = pod.WorkloadName
+	if len(entries) < traceLogLimit {
+		rem := traceLogLimit - len(entries)
+		if startNS < minStart {
+			pre, preTrunc, preErr := queryWindowForward(startNS, minStart-1, rem)
+			if preErr == nil {
+				entries = append(entries, pre...)
+				truncated = truncated || preTrunc
+			}
+		}
+		if len(entries) < traceLogLimit && endNS > coreEnd {
+			rem = traceLogLimit - len(entries)
+			post, postTrunc, postErr := queryWindowForward(coreEnd+1, endNS, rem)
+			if postErr == nil {
+				entries = append(entries, post...)
+				truncated = truncated || postTrunc
 			}
 		}
 	}
@@ -207,14 +374,37 @@ func (h *Handlers) GetTraceLogs(c *gin.Context) {
 		return v
 	}
 	sort.SliceStable(out, func(i, j int) bool { return nanos(out[i].Timestamp) < nanos(out[j].Timestamp) })
+	if len(out) > traceLogLimit {
+		out = out[:traceLogLimit]
+		truncated = true
+	}
 
 	c.JSON(http.StatusOK, models.TraceLogs{
-		TraceID:  traceID,
-		Services: services,
-		StartNS:  startNS,
-		EndNS:    endNS,
-		Entries:  out,
+		TraceID:   traceID,
+		Services:  services,
+		StartNS:   startNS,
+		EndNS:     endNS,
+		Truncated: truncated,
+		Limit:     traceLogLimit,
+		Entries:   out,
 	})
+}
+
+func (h *Handlers) resolveWorkloadPods(c *gin.Context, namespace, target string) []string {
+	if target == "" || h.k8sClient == nil {
+		return nil
+	}
+	pods, err := h.k8sClient.GetPods(c.Request.Context(), namespace)
+	if err != nil {
+		return nil
+	}
+	var exact []string
+	for _, p := range pods {
+		if p.Name == target || p.WorkloadName == target {
+			exact = append(exact, p.Name)
+		}
+	}
+	return exact
 }
 
 func (h *Handlers) GetLogs(c *gin.Context) {
@@ -248,7 +438,12 @@ func (h *Handlers) GetLogs(c *gin.Context) {
 		limit = parsed
 	}
 
-	logQL := loki.BuildLogQL(namespace, pod, filter)
+	var logQL string
+	if exactPods := h.resolveWorkloadPods(c, namespace, pod); len(exactPods) > 0 {
+		logQL = loki.BuildLogQLForPods(namespace, exactPods, filter)
+	} else {
+		logQL = loki.BuildLogQL(namespace, pod, filter)
+	}
 	now := time.Now()
 	start := fmt.Sprintf("%d", now.Add(-1*time.Hour).UnixNano())
 	end := fmt.Sprintf("%d", now.UnixNano())
@@ -262,6 +457,11 @@ func (h *Handlers) GetLogs(c *gin.Context) {
 	endValue, endErr := strconv.ParseInt(end, 10, 64)
 	if startErr != nil || endErr != nil || startValue <= 0 || endValue <= startValue {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "start and end must be valid increasing Unix nanosecond timestamps"})
+		return
+	}
+
+	if h.lokiClient == nil {
+		c.JSON(http.StatusOK, []models.LogEntry{})
 		return
 	}
 
@@ -284,36 +484,72 @@ func (h *Handlers) GetLogVolume(c *gin.Context) {
 	}
 	pod := strings.TrimSpace(c.Query("pod"))
 	service := strings.TrimSpace(c.Query("service"))
+	if pod != "" && !validPodName(pod) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "pod must be a valid Kubernetes name"})
+		return
+	}
+	if service != "" && !validServiceName(service) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "service must be a valid Kubernetes service name"})
+		return
+	}
 	target := pod
 	if target == "" {
 		target = service
 	}
 	step := strings.TrimSpace(c.Query("step"))
+	if step != "" {
+		dur, ok := parsePromDuration(step)
+		if !ok || dur < time.Second || dur > 24*time.Hour {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "step must be a duration between 1s and 24h"})
+			return
+		}
+		step = dur.String()
+	}
 
 	now := time.Now()
 	start := now.Add(-15 * time.Minute)
 	end := now
 
-	if s := c.Query("start"); s != "" {
-		if sec, err := strconv.ParseInt(s, 10, 64); err == nil && sec > 0 {
-			start = time.Unix(sec, 0)
+	if s := strings.TrimSpace(c.Query("start")); s != "" {
+		sec, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || sec <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "start must be a positive Unix timestamp in seconds"})
+			return
 		}
+		start = time.Unix(sec, 0)
 	}
-	if e := c.Query("end"); e != "" {
-		if sec, err := strconv.ParseInt(e, 10, 64); err == nil && sec > 0 {
-			end = time.Unix(sec, 0)
+	if e := strings.TrimSpace(c.Query("end")); e != "" {
+		sec, err := strconv.ParseInt(e, 10, 64)
+		if err != nil || sec <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "end must be a positive Unix timestamp in seconds"})
+			return
 		}
+		end = time.Unix(sec, 0)
 	}
-	if window := c.Query("window"); window != "" {
-		if dur, err := time.ParseDuration(window); err == nil && dur > 0 {
-			start = end.Add(-dur)
+	if window := strings.TrimSpace(c.Query("window")); window != "" {
+		dur, ok := parsePromDuration(window)
+		if !ok || dur <= 0 || dur > 7*24*time.Hour {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "window must be a positive duration up to 7d"})
+			return
 		}
+		start = end.Add(-dur)
+	}
+	if !end.After(start) || end.Sub(start) > 7*24*time.Hour {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "log volume time range must be positive and at most 7 days"})
+		return
 	}
 
-	buckets, err := h.lokiClient.GetLogVolume(c.Request.Context(), namespace, target, start.Unix(), end.Unix(), step)
+	resolvedStep, stepSec, err := loki.ResolveLogVolumeStep(start.Unix(), end.Unix(), step)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	exactPods := h.resolveWorkloadPods(c, namespace, target)
+	buckets, err := h.lokiClient.GetLogVolumeWithPods(c.Request.Context(), namespace, target, exactPods, start.Unix(), end.Unix(), resolvedStep)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	c.Header("X-Log-Volume-Step-Seconds", strconv.FormatInt(stepSec, 10))
 	c.JSON(http.StatusOK, buckets)
 }

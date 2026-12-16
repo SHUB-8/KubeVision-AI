@@ -63,6 +63,8 @@ export interface AppContextType {
   navResetCount: number;
   triggerNavReset: () => void;
   configReady: boolean;
+  persistToasts: boolean;
+  setPersistToasts: (persist: boolean) => void;
 }
 
 export const AppContext = createContext<AppContextType | undefined>(undefined);

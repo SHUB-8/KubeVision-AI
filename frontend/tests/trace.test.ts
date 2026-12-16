@@ -261,3 +261,37 @@ describe('span baseline matching, 5ms min-bucket detection, and timeline bounds'
     assert.ok(Math.abs(slowOverlay.ratio - 3.6) < 0.001);
   });
 });
+
+describe('isFailingSpan OTLP codes and flame self time interval merging', () => {
+  it('treats numeric OTLP OK ("1") as healthy and evaluates RPC status attributes independently', () => {
+    assert.equal(isFailingSpan(makeSpan({ spanId: 'ok-num', statusCode: '1' })), false);
+    assert.equal(isFailingSpan(makeSpan({ spanId: 'err-num', statusCode: '2' })), true);
+    assert.equal(
+      isFailingSpan(
+        makeSpan({
+          spanId: 'rpc-mixed',
+          statusCode: 'STATUS_CODE_OK',
+          attributes: { 'rpc.grpc.status_code': '0', 'rpc.response.status_code': 'UNAVAILABLE' },
+        })
+      ),
+      true
+    );
+  });
+
+  it('merges overlapping parallel child spans and sets selfTimeNs=0 for zero-duration spans', () => {
+    const trace: Trace = {
+      traceId: 't-flame',
+      spans: [
+        makeSpan({ spanId: 'root', startTime: 1_000_000_000, duration: 100_000_000 }),
+        makeSpan({ spanId: 'c1', parentSpanId: 'root', startTime: 1_010_000_000, duration: 50_000_000 }),
+        makeSpan({ spanId: 'c2', parentSpanId: 'root', startTime: 1_020_000_000, duration: 70_000_000 }),
+        makeSpan({ spanId: 'zero', parentSpanId: 'root', startTime: 1_090_000_000, duration: 0 }),
+      ],
+    };
+    const flame = buildFlameRows(trace, null);
+    // Children cover [10ms..90ms] (merged = 80ms) -> root selfTimeNs = 20ms (not 0!).
+    assert.equal(flame.nodeMap.get('root')!.selfTimeNs, 20_000_000);
+    // Zero-duration span must report selfTimeNs = 0, not the 250_000ns visual bar floor.
+    assert.equal(flame.nodeMap.get('zero')!.selfTimeNs, 0);
+  });
+});

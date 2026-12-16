@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { X, Terminal } from 'lucide-react';
 import { api } from '../../services/api';
 import { useApp } from '../../context/useApp';
 import { TraceLogs } from '../../types/api';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { unwrapLogLine } from '../../lib/logs';
+import { useDialogFocus } from '../../hooks/useDialogFocus';
 
 interface TraceLogsPanelProps {
   traceId: string;
@@ -27,6 +28,8 @@ const SUSPICIOUS = /(\berror\b|\bfail(ed|ure)?\b|\bexception\b|\bpanic\b|\bdenie
 
 export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose }) => {
   const { activeNamespace } = useApp();
+  const dialogRef = useDialogFocus(onClose);
+  const titleId = useId();
   const [data, setData] = useState<TraceLogs | null>(null);
   const [loadedTraceId, setLoadedTraceId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -78,25 +81,36 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
       onClick={onClose}
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
     >
       <div
-        className="w-full max-w-4xl max-h-[80vh] flex flex-col rounded-md border border-slate-700 bg-slate-900 shadow-xl"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="w-full max-w-4xl max-h-[80vh] flex flex-col rounded-md border border-slate-700 bg-slate-900 shadow-xl focus:outline-none"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3 p-4 border-b border-slate-800">
           <div className="min-w-0">
-            <h3 className="flex items-center gap-2 text-sm font-bold text-slate-100">
+            <h3 id={titleId} className="flex items-center gap-2 text-sm font-bold text-slate-100">
               <Terminal className="w-4 h-4 text-emerald-400" />
               Logs around this trace
             </h3>
             <p className="mt-1 text-[11px] font-mono text-slate-400 truncate">
               every service in the trace · {windowSeconds}s window · {data?.entries.length ?? 0} lines
+              {data?.truncated ? ` (capped at ${data.limit ?? data.entries.length})` : ''}
             </p>
+            {data?.truncated && (
+              <p className="mt-1 text-[11px] font-mono text-amber-300" role="status">
+                Truncated to the first {data.limit ?? data.entries.length} lines in chronological order.
+              </p>
+            )}
             {data && data.entries.length > 0 && (
-              <div className="mt-2 flex items-center gap-1.5">
+              <div className="mt-2 flex items-center gap-1.5" role="group" aria-label="Filter trace log lines">
                 <button
+                  type="button"
+                  aria-pressed={onlySuspicious}
                   onClick={() => setOnlySuspicious(true)}
-                  className={`px-2 py-0.5 rounded border text-[10px] font-mono transition ${
+                  className={`px-2 py-0.5 min-h-[24px] rounded border text-[10px] font-mono transition ${
                     onlySuspicious
                       ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
                       : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
@@ -106,8 +120,10 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
                   suspicious {suspiciousCount}
                 </button>
                 <button
+                  type="button"
+                  aria-pressed={!onlySuspicious}
                   onClick={() => setOnlySuspicious(false)}
-                  className={`px-2 py-0.5 rounded border text-[10px] font-mono transition ${
+                  className={`px-2 py-0.5 min-h-[24px] rounded border text-[10px] font-mono transition ${
                     !onlySuspicious
                       ? 'bg-slate-700 border-slate-600 text-slate-200'
                       : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
@@ -132,8 +148,10 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
             )}
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-1.5 rounded-md text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition shrink-0"
+            aria-label="Close related logs"
+            className="min-w-[24px] min-h-[24px] p-1.5 rounded-md text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition shrink-0"
             title="Close"
           >
             <X className="w-4 h-4" />

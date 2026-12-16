@@ -127,6 +127,7 @@ type Span struct {
 	// a failing callee may log it to stderr while the caller logs nothing.
 	StatusMessage   string            `json:"statusMessage,omitempty"`
 	PodName         string            `json:"podName,omitempty"`
+	Namespace       string            `json:"namespace,omitempty"`
 	NodeName        string            `json:"nodeName,omitempty"`
 	Attributes      map[string]string `json:"attributes,omitempty"`
 }
@@ -150,11 +151,13 @@ type TraceLogEntry struct {
 // TraceLogs are the log lines every service participating in a trace emitted
 // around that trace's time window.
 type TraceLogs struct {
-	TraceID  string          `json:"traceId"`
-	Services []string        `json:"services"`
-	StartNS  int64           `json:"startNs"`
-	EndNS    int64           `json:"endNs"`
-	Entries  []TraceLogEntry `json:"entries"`
+	TraceID   string          `json:"traceId"`
+	Services  []string        `json:"services"`
+	StartNS   int64           `json:"startNs"`
+	EndNS     int64           `json:"endNs"`
+	Truncated bool            `json:"truncated,omitempty"`
+	Limit     int             `json:"limit,omitempty"`
+	Entries   []TraceLogEntry `json:"entries"`
 }
 
 type LogEntry struct {
@@ -184,7 +187,7 @@ type PodInfo struct {
 	Name             string  `json:"name"`
 	Namespace        string  `json:"namespace"`
 	Status           string  `json:"status"`
-	Ready            bool    `json:"ready,omitempty"`
+	Ready            bool    `json:"ready"`
 	Node             string  `json:"node"`
 	IP               string  `json:"ip"`
 	Restart          int32   `json:"restarts"`

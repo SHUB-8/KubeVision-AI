@@ -149,6 +149,8 @@ export interface TraceLogs {
   services: string[];
   startNs: number;
   endNs: number;
+  truncated?: boolean;
+  limit?: number;
   entries: TraceLogEntry[];
 }
 
@@ -172,6 +174,7 @@ export interface PodInfo {
   name: string;
   namespace: string;
   status: string;
+  ready: boolean;
   node: string;
   ip: string;
   restarts: number;

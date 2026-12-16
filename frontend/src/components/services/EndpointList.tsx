@@ -1,6 +1,8 @@
 import React from 'react';
 import { Endpoint } from '../../types/api';
 import { formatErrorRate, formatMs, formatRate } from '../../lib/format';
+import { ThresholdValue } from '../common/ThresholdValue';
+import { StatusBanner } from '../common/StatusBanner';
 
 interface EndpointListProps {
   endpoints: Endpoint[];
@@ -21,9 +23,9 @@ export const EndpointList: React.FC<EndpointListProps> = ({
 }) => {
   if (loading) {
     return (
-      <div className="py-6 text-center text-xs text-slate-400 font-mono">
+      <StatusBanner className="py-6 text-center text-xs text-slate-400 font-mono">
         Querying endpoint metrics…
-      </div>
+      </StatusBanner>
     );
   }
 
@@ -40,13 +42,13 @@ export const EndpointList: React.FC<EndpointListProps> = ({
       <table className="w-full text-left text-xs font-mono tabular-nums">
         <thead className="bg-slate-900/80 text-slate-400 border-b border-slate-800 text-[10px] uppercase tracking-wider">
           <tr>
-            <th className="p-3">Endpoint Route</th>
-            <th className="p-3">Method</th>
-            <th className="p-3 text-right">Req Rate</th>
-            <th className="p-3 text-right">Error Rate</th>
-            <th className="p-3 text-right">P50</th>
-            <th className="p-3 text-right">P95</th>
-            <th className="p-3 text-right">P99</th>
+            <th scope="col" className="p-3">Endpoint Route</th>
+            <th scope="col" className="p-3">Method</th>
+            <th scope="col" className="p-3 text-right">Req Rate</th>
+            <th scope="col" className="p-3 text-right">Error Rate</th>
+            <th scope="col" className="p-3 text-right">P50</th>
+            <th scope="col" className="p-3 text-right">P95</th>
+            <th scope="col" className="p-3 text-right">P99</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-800/60">
@@ -74,7 +76,13 @@ export const EndpointList: React.FC<EndpointListProps> = ({
                   )}
                 </td>
                 <td className={`p-3 text-right font-semibold ${ep.rate > 0 && isCritError ? 'text-rose-400' : ep.rate > 0 && hasErrors ? 'text-amber-400' : 'text-slate-400'}`}>
-                  {ep.rate > 0 ? formatErrorRate(ep.errorRate) : 'not measured'}
+                  {ep.rate > 0 ? (
+                    <ThresholdValue severity={isCritError ? 'crit' : hasErrors ? 'warn' : 'normal'}>
+                      {formatErrorRate(ep.errorRate)}
+                    </ThresholdValue>
+                  ) : (
+                    'not measured'
+                  )}
                   {ep.rate > 0 && ep.errorRateSource && ep.errorRateSource !== 'metrics' && (
                     <span className="ml-1 text-[9px] font-normal text-slate-400">{ep.errorRateSource}</span>
                   )}
@@ -88,7 +96,9 @@ export const EndpointList: React.FC<EndpointListProps> = ({
                 </td>
                 <td className={`p-3 text-right font-semibold ${isCritP95 ? 'text-rose-400' : isSlowP95 ? 'text-amber-400' : 'text-slate-200'}`}>
                   {ep.latencyP95 > 0 ? (
-                    formatMs(ep.latencyP95 * 1000)
+                    <ThresholdValue severity={isCritP95 ? 'crit' : isSlowP95 ? 'warn' : 'normal'}>
+                      {formatMs(ep.latencyP95 * 1000)}
+                    </ThresholdValue>
                   ) : (
                     <span className="text-slate-400">not measured</span>
                   )}

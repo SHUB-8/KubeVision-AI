@@ -13,21 +13,26 @@ type cachedTrace struct {
 
 func (c *Client) cachedTrace(traceID string) ([]models.Span, bool) {
 	now := time.Now()
-	c.traceCacheMu.Lock()
-	defer c.traceCacheMu.Unlock()
-
+	c.traceCacheMu.RLock()
 	entry, ok := c.traceCache[traceID]
+	c.traceCacheMu.RUnlock()
 	if !ok {
 		return nil, false
 	}
 	if !now.Before(entry.expiresAt) {
-		delete(c.traceCache, traceID)
+		c.traceCacheMu.Lock()
+		if cur, exists := c.traceCache[traceID]; exists && !now.Before(cur.expiresAt) {
+			delete(c.traceCache, traceID)
+		}
+		c.traceCacheMu.Unlock()
 		return nil, false
 	}
 	return cloneSpans(entry.spans), true
 }
 
 func (c *Client) cacheTrace(traceID string, spans []models.Span) {
+	// Clone outside the cache lock so concurrent readers/workers are never blocked.
+	copied := cloneSpans(spans)
 	now := time.Now()
 	c.traceCacheMu.Lock()
 	defer c.traceCacheMu.Unlock()
@@ -52,7 +57,7 @@ func (c *Client) cacheTrace(traceID string, spans []models.Span) {
 		delete(c.traceCache, oldestID)
 	}
 	c.traceCache[traceID] = cachedTrace{
-		spans:     cloneSpans(spans),
+		spans:     copied,
 		expiresAt: now.Add(traceCacheTTL),
 	}
 }

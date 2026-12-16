@@ -74,6 +74,7 @@ type edgeBuilder struct {
 	rpcSeriesRates  map[string]float64
 	edgeErrNum      map[string]float64
 	edgeFallbackErr map[string]float64
+	seenFlows       map[string]struct{}
 }
 
 func newEdgeBuilder(
@@ -102,6 +103,7 @@ func newEdgeBuilder(
 		rpcSeriesRates:  make(map[string]float64),
 		edgeErrNum:      make(map[string]float64),
 		edgeFallbackErr: make(map[string]float64),
+		seenFlows:       make(map[string]struct{}),
 	}
 }
 
@@ -196,8 +198,12 @@ func (b *edgeBuilder) addClientLatencies(entries []rawMetricEntry, source string
 		}
 		if e, exists := b.lookupEdge(src, target, b.namespace, targetNS); exists {
 			if lat := r.FloatValue(); lat > 0 {
-				e.latencyP95 = lat
-				e.latencySource = source
+				if e.latencyP95 == 0 ||
+					(e.latencyP95 >= histogramPegBoundary && lat < histogramPegBoundary) ||
+					((lat < histogramPegBoundary || e.latencyP95 >= histogramPegBoundary) && lat > e.latencyP95) {
+					e.latencyP95 = lat
+					e.latencySource = source
+				}
 			}
 		}
 	}
@@ -266,15 +272,23 @@ func (b *edgeBuilder) applyServerLatencyFallback(entries []rawMetricEntry) {
 
 func (b *edgeBuilder) buildServerRateMap(entries []rawMetricEntry) map[string]float64 {
 	srvRateMap := make(map[string]float64)
+	measured := make(map[string]bool)
 	for _, r := range entries {
 		if svc := prometheus.MetricServiceName(r.Metric); svc != "" {
-			srvRateMap[b.nodeKey(svc, b.namespace)] = r.FloatValue()
+			key := b.nodeKey(svc, b.namespace)
+			if !measured[key] {
+				srvRateMap[key] = r.FloatValue()
+				measured[key] = true
+			}
 		}
 	}
 	// For polyglot services without native Go server metrics, accumulate inbound call rates from callers.
 	for _, e := range b.edgeMap {
 		if e.rate > 0 {
-			srvRateMap[b.nodeKey(e.target, e.targetNamespace)] += e.rate
+			key := b.nodeKey(e.target, e.targetNamespace)
+			if !measured[key] {
+				srvRateMap[key] += e.rate
+			}
 		}
 	}
 	return srvRateMap

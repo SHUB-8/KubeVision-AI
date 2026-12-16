@@ -121,7 +121,7 @@ func TestTopologyAndDetectorWorkOverSubstitutableSeams(t *testing.T) {
 				{Metric: map[string]string{"k8s_owner_name": "frontend", "server_address": "cartservice"}, Value: []any{1, "4.0"}},
 			},
 		},
-		redSnap: prometheus.WorkloadREDSnapshot{ErrorsOK: true},
+		redSnap: prometheus.WorkloadREDSnapshot{ErrorsOK: true, LatencyOK: true},
 		podRes:  prometheus.PodResources{OK: true},
 	}
 
@@ -143,5 +143,37 @@ func TestTopologyAndDetectorWorkOverSubstitutableSeams(t *testing.T) {
 	}
 	if len(incidents) != 1 || incidents[0].Rule != "pod_crash" || incidents[0].Service != "cartservice" {
 		t.Fatalf("expected pod_crash incident for cartservice, got %+v", incidents)
+	}
+}
+
+func TestAggregateWorkloadREDDeduplicatesAndWeightsErrorRate(t *testing.T) {
+	snap := prometheus.WorkloadREDSnapshot{
+		ServerRates: []prometheus.VectorResult{
+			{Metric: map[string]string{"k8s_owner_name": "api"}, Value: []any{1, "101.0"}},
+			{Metric: map[string]string{"service_name": "api"}, Value: []any{1, "101.0"}},
+		},
+		HTTPServerRates: []prometheus.VectorResult{
+			{Metric: map[string]string{"service_name": "api"}, Value: []any{1, "100.0"}},
+		},
+		RPCServerRates: []prometheus.VectorResult{
+			{Metric: map[string]string{"service_name": "api"}, Value: []any{1, "1.0"}},
+		},
+		HTTPServerErrors: []prometheus.VectorResult{
+			{Metric: map[string]string{"service_name": "api"}, Value: []any{1, "0.0"}},
+		},
+		RPCServerErrors: []prometheus.VectorResult{
+			{Metric: map[string]string{"service_name": "api"}, Value: []any{1, "1.0"}},
+			{Metric: map[string]string{"k8s_owner_name": "api"}, Value: []any{1, "1.0"}},
+		},
+	}
+
+	got := AggregateWorkloadRED(snap)
+	w := got["api"]
+	if w.Rate != 101.0 {
+		t.Fatalf("api Rate = %v, want 101.0 (no double-counting)", w.Rate)
+	}
+	wantErr := 1.0 / 101.0
+	if w.ErrorRate < wantErr-1e-6 || w.ErrorRate > wantErr+1e-6 {
+		t.Fatalf("api ErrorRate = %v, want volume-weighted %v", w.ErrorRate, wantErr)
 	}
 }

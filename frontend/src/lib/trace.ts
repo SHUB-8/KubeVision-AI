@@ -35,11 +35,14 @@ export function traceSpanCount(trace: Trace): number {
  * error dot and by cascade attribution, so both agree on what "failing" means.
  */
 export function isFailingSpan(span: Span): boolean {
+  const code = (span.statusCode || '').trim();
   if (
-    span.statusCode &&
-    span.statusCode !== 'STATUS_CODE_UNSET' &&
-    span.statusCode !== '0' &&
-    !span.statusCode.includes('OK')
+    code &&
+    code !== 'STATUS_CODE_UNSET' &&
+    code !== '0' &&
+    code !== '1' &&
+    code !== 'STATUS_CODE_OK' &&
+    !code.includes('OK')
   ) {
     return true;
   }
@@ -47,8 +50,10 @@ export function isFailingSpan(span: Span): boolean {
   if (attrs['error'] === 'true' || attrs['error.type']) return true;
   const httpStatus = parseInt(attrs['http.status_code'] || attrs['http.response.status_code'] || '0', 10);
   if (httpStatus >= 500) return true;
-  const grpcCode = attrs['rpc.grpc.status_code'] || attrs['rpc.status_code'] || attrs['rpc.response.status_code'];
-  if (grpcCode && grpcCode !== '0' && grpcCode !== 'OK') return true;
+  for (const key of ['rpc.grpc.status_code', 'rpc.status_code', 'rpc.response.status_code']) {
+    const val = (attrs[key] || '').trim();
+    if (val && val !== '0' && val !== 'OK') return true;
+  }
   return false;
 }
 
@@ -307,32 +312,55 @@ export function buildFlameRows(trace: Trace, zoomRootId: string | null): FlameLa
     if (visited.has(span.spanId) || depth > 40) return null;
     visited.add(span.spanId);
 
-    const dur = span.duration > 0 ? span.duration : 250_000;
+    const actualDur = Math.max(0, span.duration);
+    const visualDur = actualDur > 0 ? actualDur : 250_000;
     const start = clampSpanStartNs(span.startTime, parentStart);
+    const parentEnd = start + actualDur;
     const leftPct = clamp(((start - windowStart) / windowNs) * 100, 0, 100);
-    const widthPct = clamp((dur / windowNs) * 100, 0.2, 100 - leftPct);
+    const widthPct = clamp((visualDur / windowNs) * 100, 0.2, 100 - leftPct);
 
     const node: FlameNode = {
       span,
       depth,
       leftPct,
       widthPct,
-      selfTimeNs: dur,
+      selfTimeNs: actualDur,
       lane: 0,
       children: [],
       parent,
     };
     nodeMap.set(span.spanId, node);
 
-    let childTotal = 0;
+    const childIntervals: { start: number; end: number }[] = [];
     for (const child of childrenMap.get(span.spanId) ?? []) {
       const childNode = build(child, depth + 1, node, start);
       if (childNode) {
-        childTotal += child.duration;
         node.children.push(childNode);
+        const cStart = Math.max(start, clampSpanStartNs(child.startTime, start));
+        const cEnd = Math.min(parentEnd, cStart + Math.max(0, child.duration));
+        if (cEnd > cStart) {
+          childIntervals.push({ start: cStart, end: cEnd });
+        }
       }
     }
-    node.selfTimeNs = Math.max(0, dur - childTotal);
+    let mergedChildNs = 0;
+    if (childIntervals.length > 0 && actualDur > 0) {
+      childIntervals.sort((a, b) => a.start - b.start);
+      let curStart = childIntervals[0].start;
+      let curEnd = childIntervals[0].end;
+      for (let i = 1; i < childIntervals.length; i++) {
+        const iv = childIntervals[i];
+        if (iv.start > curEnd) {
+          mergedChildNs += curEnd - curStart;
+          curStart = iv.start;
+          curEnd = iv.end;
+        } else if (iv.end > curEnd) {
+          curEnd = iv.end;
+        }
+      }
+      mergedChildNs += curEnd - curStart;
+    }
+    node.selfTimeNs = Math.max(0, actualDur - mergedChildNs);
     if (isFailingSpan(span)) errorCount += 1;
     if (span.parentInferred || span.rpcNameInferred) inferredCount += 1;
 
@@ -556,22 +584,37 @@ export interface SpanBaselineMatch {
   minBucketCeilingNs?: number;
 }
 
-export function findSpanBaseline(span: Span, serviceBaselines: Baseline[] | undefined): SpanBaselineMatch | null {
-  if (!serviceBaselines || serviceBaselines.length === 0) return null;
+interface BaselineEntry {
+  rawEndpoint: string;
+  p95Sec?: number;
+  p50Sec?: number;
+  match: SpanBaselineMatch | null;
+}
 
-  const kind = normalizeSpanKind(span);
-  // Internal spans (e.g. Go queue/processing wrappers) do not map to HTTP/RPC endpoint baselines.
-  if (kind === 'internal') return null;
-  // Client/producer spans must not fall back to the caller service's inbound "/" server baseline.
-  const allowServiceRootFallback = kind === '' || kind === 'server' || kind === 'consumer';
+interface IndexedTemplateEntry {
+  entry: BaselineEntry;
+  sig: { method: string; segments: string[]; wildcardCount: number };
+}
 
-  const byEndpoint = new Map<string, { rawEndpoint: string; p95Sec?: number; p50Sec?: number }>();
+interface IndexedServiceBaselines {
+  byEndpoint: Map<string, BaselineEntry>;
+  templatesByMethodAndLen: Map<string, IndexedTemplateEntry[]>;
+  rootMatch: SpanBaselineMatch | null;
+}
+
+const baselineIndexCache = new WeakMap<Baseline[], IndexedServiceBaselines>();
+
+function getIndexedServiceBaselines(serviceBaselines: Baseline[]): IndexedServiceBaselines {
+  const cached = baselineIndexCache.get(serviceBaselines);
+  if (cached) return cached;
+
+  const byEndpoint = new Map<string, BaselineEntry>();
   for (const bl of serviceBaselines) {
     const rawEndpoint = bl.endpoint || '/';
     const key = rawEndpoint.trim().toLowerCase();
     let group = byEndpoint.get(key);
     if (!group) {
-      group = { rawEndpoint };
+      group = { rawEndpoint, match: null };
       byEndpoint.set(key, group);
     }
     if (bl.metric === 'latency_p95' && bl.value > 0) {
@@ -582,43 +625,72 @@ export function findSpanBaseline(span: Span, serviceBaselines: Baseline[] | unde
     }
   }
 
-  const toMatch = (entry: { rawEndpoint: string; p95Sec?: number; p50Sec?: number } | undefined): SpanBaselineMatch | null => {
-    if (!entry || (entry.p95Sec === undefined && entry.p50Sec === undefined)) return null;
-    const floor = isMinBucketQuantileFloor(entry.p95Sec, entry.p50Sec);
-    return {
-      p95Ns: entry.p95Sec !== undefined ? entry.p95Sec * 1_000_000_000 : undefined,
-      p50Ns: entry.p50Sec !== undefined ? entry.p50Sec * 1_000_000_000 : undefined,
-      endpoint: entry.rawEndpoint,
-      isMinBucketFloor: floor,
-      minBucketCeilingNs: floor ? PROM_MIN_HISTOGRAM_BUCKET_NS : undefined,
-    };
-  };
+  const templatesByMethodAndLen = new Map<string, IndexedTemplateEntry[]>();
+  for (const [epKey, entry] of byEndpoint) {
+    if (entry.p95Sec !== undefined || entry.p50Sec !== undefined) {
+      const floor = isMinBucketQuantileFloor(entry.p95Sec, entry.p50Sec);
+      entry.match = {
+        p95Ns: entry.p95Sec !== undefined ? entry.p95Sec * 1_000_000_000 : undefined,
+        p50Ns: entry.p50Sec !== undefined ? entry.p50Sec * 1_000_000_000 : undefined,
+        endpoint: entry.rawEndpoint,
+        isMinBucketFloor: floor,
+        minBucketCeilingNs: floor ? PROM_MIN_HISTOGRAM_BUCKET_NS : undefined,
+      };
+    }
+    if (epKey === '/' || !entry.match) continue;
+    const epSig = parseEndpointSignature(epKey);
+    if (epSig.wildcardCount === 0) continue;
+    if (epSig.segments.length === 1 && epSig.segments[0] === '*') continue;
+    const bucketKey = `${epSig.method}:${epSig.segments.length}`;
+    let bucket = templatesByMethodAndLen.get(bucketKey);
+    if (!bucket) {
+      bucket = [];
+      templatesByMethodAndLen.set(bucketKey, bucket);
+    }
+    bucket.push({ entry, sig: epSig });
+  }
 
+  const indexed: IndexedServiceBaselines = {
+    byEndpoint,
+    templatesByMethodAndLen,
+    rootMatch: byEndpoint.get('/')?.match ?? null,
+  };
+  baselineIndexCache.set(serviceBaselines, indexed);
+  return indexed;
+}
+
+export function findSpanBaseline(span: Span, serviceBaselines: Baseline[] | undefined): SpanBaselineMatch | null {
+  if (!serviceBaselines || serviceBaselines.length === 0) return null;
+
+  const kind = normalizeSpanKind(span);
+  // Internal spans (e.g. Go queue/processing wrappers) do not map to HTTP/RPC endpoint baselines.
+  if (kind === 'internal') return null;
+  // Client/producer spans must not fall back to the caller service's inbound "/" server baseline.
+  const allowServiceRootFallback = kind === '' || kind === 'server' || kind === 'consumer';
+
+  const indexed = getIndexedServiceBaselines(serviceBaselines);
   const candidates = spanOperationCandidates(span);
   for (const cand of candidates) {
     const op = cand.toLowerCase();
-    for (const [epKey, entry] of byEndpoint) {
-      if (epKey !== '/' && (epKey === op || epKey === `/${op}` || op === `/${epKey}`)) {
-        const match = toMatch(entry);
-        if (match) return match;
-      }
+    const direct =
+      indexed.byEndpoint.get(op) ??
+      indexed.byEndpoint.get(`/${op}`) ??
+      (op.startsWith('/') ? indexed.byEndpoint.get(op.slice(1)) : undefined);
+    if (direct && direct.rawEndpoint !== '/' && direct.match) {
+      return direct.match;
     }
   }
 
   // Template match parameterized HTTP routes such as "GET /product/{id}" vs "GET /product/LS4PSXUNUM".
   for (const cand of candidates) {
     const opSig = parseEndpointSignature(cand);
-    let bestEntry: { rawEndpoint: string; p95Sec?: number; p50Sec?: number } | undefined;
+    const bucket = indexed.templatesByMethodAndLen.get(`${opSig.method}:${opSig.segments.length}`);
+    if (!bucket) continue;
+
+    let bestEntry: BaselineEntry | undefined;
     let bestWildcards = Number.POSITIVE_INFINITY;
 
-    for (const [epKey, entry] of byEndpoint) {
-      if (epKey === '/') continue;
-      const epSig = parseEndpointSignature(epKey);
-      if (epSig.wildcardCount === 0) continue;
-      if (epSig.segments.length === 1 && epSig.segments[0] === '*') continue;
-      if (epSig.method !== opSig.method) continue;
-      if (epSig.segments.length !== opSig.segments.length) continue;
-
+    for (const { entry, sig: epSig } of bucket) {
       let matches = true;
       for (let i = 0; i < epSig.segments.length; i += 1) {
         const epSeg = epSig.segments[i];
@@ -628,17 +700,17 @@ export function findSpanBaseline(span: Span, serviceBaselines: Baseline[] | unde
           break;
         }
       }
-      if (matches && epSig.wildcardCount < bestWildcards && (entry.p95Sec !== undefined || entry.p50Sec !== undefined)) {
+      if (matches && epSig.wildcardCount < bestWildcards && entry.match) {
         bestWildcards = epSig.wildcardCount;
         bestEntry = entry;
       }
     }
-    if (bestEntry) {
-      return toMatch(bestEntry);
+    if (bestEntry?.match) {
+      return bestEntry.match;
     }
   }
 
-  return allowServiceRootFallback ? toMatch(byEndpoint.get('/')) : null;
+  return allowServiceRootFallback ? indexed.rootMatch : null;
 }
 
 export interface SpanBaselineOverlay {
@@ -663,9 +735,10 @@ export function computeSpanBaselineOverlay(
   effStart: number,
   viewDenom: number,
   mapNsToFrac: (ns: number) => number,
-  serviceBaselines: Baseline[] | undefined
+  serviceBaselines: Baseline[] | undefined,
+  precomputedMatch?: SpanBaselineMatch | null
 ): SpanBaselineOverlay | null {
-  const match = findSpanBaseline(span, serviceBaselines);
+  const match = precomputedMatch !== undefined ? precomputedMatch : findSpanBaseline(span, serviceBaselines);
   if (!match?.p95Ns || match.p95Ns <= 0) return null;
 
   const isMinBucketFloor = Boolean(match.isMinBucketFloor);

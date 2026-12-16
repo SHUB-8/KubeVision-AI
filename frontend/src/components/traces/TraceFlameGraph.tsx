@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Trace, Span } from '../../types/api';
 import { formatNs } from '../../lib/format';
-import { serviceStep } from '../../lib/serviceColor';
-import { isFailingSpan, buildFlameRows, type FlameNode } from '../../lib/trace';
+import { serviceStep, serviceBarTextClass } from '../../lib/serviceColor';
+import { isFailingSpan, buildFlameRows, type FlameNode, type FlameRow } from '../../lib/trace';
 import type { CascadeInfo } from '../../lib/cascade';
 import { Search, RotateCcw, ChevronRight, X, AlertTriangle } from 'lucide-react';
+import { IconButton } from '../common/IconButton';
 
 interface TraceFlameGraphProps {
   trace: Trace;
@@ -24,14 +25,14 @@ const BAR_H = 22;
  * three lightest steps so every label clears AA contrast.
  */
 const STEP_STYLES = [
-  { bg: 'bg-seq-1', border: 'border-seq-1/70', text: 'text-slate-950' },
-  { bg: 'bg-seq-2', border: 'border-seq-2/70', text: 'text-slate-950' },
-  { bg: 'bg-seq-3', border: 'border-seq-3/70', text: 'text-slate-950' },
-  { bg: 'bg-seq-4', border: 'border-seq-4/70', text: 'text-white' },
-  { bg: 'bg-seq-5', border: 'border-seq-5/70', text: 'text-white' },
-  { bg: 'bg-seq-6', border: 'border-seq-6/70', text: 'text-white' },
-  { bg: 'bg-seq-7', border: 'border-seq-7/70', text: 'text-white' },
-  { bg: 'bg-seq-8', border: 'border-seq-8/70', text: 'text-white' },
+  { bg: 'bg-seq-1', border: 'border-seq-1/70', text: serviceBarTextClass(1) },
+  { bg: 'bg-seq-2', border: 'border-seq-2/70', text: serviceBarTextClass(2) },
+  { bg: 'bg-seq-3', border: 'border-seq-3/70', text: serviceBarTextClass(3) },
+  { bg: 'bg-seq-4', border: 'border-seq-4/70', text: serviceBarTextClass(4) },
+  { bg: 'bg-seq-5', border: 'border-seq-5/70', text: serviceBarTextClass(5) },
+  { bg: 'bg-seq-6', border: 'border-seq-6/70', text: serviceBarTextClass(6) },
+  { bg: 'bg-seq-7', border: 'border-seq-7/70', text: serviceBarTextClass(7) },
+  { bg: 'bg-seq-8', border: 'border-seq-8/70', text: serviceBarTextClass(8) },
 ];
 
 // Status outranks identity: an error span must never look like a healthy one.
@@ -55,6 +56,120 @@ const clamp = (value: number, min: number, max: number) => Math.min(max, Math.ma
 /** Zero is exactly zero; everything else keeps the sub-millisecond precision. */
 const axisLabel = (ns: number) => (ns <= 0 ? '0' : formatNs(ns));
 
+const FlameBars = memo(function FlameBars({
+  flameRows,
+  highlightedId,
+  searchTermLower,
+  cascade,
+  onEnterNode,
+  onLeaveNode,
+  onPinNode,
+  onZoomNode,
+}: {
+  flameRows: FlameRow[];
+  highlightedId: string | null;
+  searchTermLower: string;
+  cascade?: CascadeInfo;
+  onEnterNode: (node: FlameNode, anchorEl: HTMLElement | null) => void;
+  onLeaveNode: () => void;
+  onPinNode: (spanId: string) => void;
+  onZoomNode: (spanId: string) => void;
+}) {
+  return (
+    <div className="relative">
+      {flameRows.map((row, depth) => (
+        <div key={depth} className="relative" style={{ height: row.lanes * ROW_H }}>
+          {row.nodes.map((node, nodeIdx) => {
+            const isPinned = highlightedId === node.span.spanId;
+            const isError = isFailingSpan(node.span);
+            const errorRole = cascade?.roles.get(node.span.spanId);
+            const isMatch =
+              searchTermLower !== '' &&
+              (node.span.serviceName.toLowerCase().includes(searchTermLower) ||
+                node.span.operationName.toLowerCase().includes(searchTermLower));
+            const dimmed = searchTermLower !== '' && !isMatch;
+            const style = isError
+              ? errorRole === 'propagated'
+                ? ERROR_INHERITED_STYLE
+                : ERROR_STYLE
+              : styleFor(node.span.serviceName);
+
+            const isInferred = Boolean(node.span.parentInferred || node.span.rpcNameInferred);
+            const labelParts = [
+              `${node.span.serviceName}: ${node.span.operationName}`,
+              formatNs(node.span.duration),
+              isError ? (errorRole === 'propagated' ? 'inherited failure' : 'failure origin') : null,
+              node.span.parentInferred ? 'link inferred' : null,
+              node.span.rpcNameInferred ? 'method inferred' : null,
+            ].filter(Boolean);
+
+            return (
+              <button
+                key={`${node.span.spanId}-${nodeIdx}`}
+                type="button"
+                aria-pressed={isPinned}
+                aria-label={labelParts.join(', ')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPinNode(node.span.spanId);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  onZoomNode(node.span.spanId);
+                }}
+                onMouseEnter={(e) => onEnterNode(node, e.currentTarget)}
+                onMouseLeave={onLeaveNode}
+                onFocus={(e) => onEnterNode(node, e.currentTarget)}
+                onBlur={onLeaveNode}
+                style={{
+                  left: `${node.leftPct}%`,
+                  width: `${node.widthPct}%`,
+                  top: node.lane * ROW_H,
+                  height: BAR_H,
+                }}
+                className={`absolute flex items-center gap-1 overflow-hidden rounded-[2px] border px-1.5 text-left text-[10px] cursor-pointer transition-[filter,box-shadow] duration-150 hover:brightness-110 ${style.bg} ${style.border} ${style.text} ${
+                  isPinned ? 'ring-2 ring-white ring-offset-1 ring-offset-slate-950 z-20' : 'z-10'
+                } ${dimmed ? 'opacity-25' : ''} ${
+                  isMatch ? 'outline outline-1 outline-slate-100/80 z-20' : ''
+                }`}
+              >
+                {isError && node.widthPct >= 3 && (
+                  <AlertTriangle className="w-2.5 h-2.5 shrink-0 text-white" aria-hidden="true" />
+                )}
+                {isInferred && (
+                  <span
+                    className="shrink-0 w-1.5 h-1.5 rounded-full bg-amber-400 ring-1 ring-slate-950/60"
+                    title="Inferred link or RPC method (recovered, not directly observed)"
+                  />
+                )}
+                {node.widthPct >= 4 && (
+                  <span className="truncate font-medium">
+                    {node.widthPct >= 12 ? (
+                      <>
+                        <span className="font-semibold">{node.span.serviceName}</span>
+                        <span className="opacity-75">: {node.span.operationName}</span>
+                      </>
+                    ) : node.widthPct >= 7 ? (
+                      node.span.operationName
+                    ) : (
+                      node.span.serviceName
+                    )}
+                  </span>
+                )}
+                {node.widthPct >= 16 && (
+                  <span className="ml-auto shrink-0 text-[9px] font-semibold tabular-nums opacity-85">
+                    {formatNs(node.span.duration)}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  );
+});
+
 export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
   trace,
   cascade,
@@ -63,9 +178,13 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [hoveredNode, setHoveredNode] = useState<FlameNode | null>(null);
-  const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null);
   const [pinnedId, setPinnedId] = useState<string | null>(null);
   const [zoomRootId, setZoomRootId] = useState<string | null>(null);
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  const pointerPosRef = useRef<{ x: number; y: number } | null>(null);
+  const anchorPosRef = useRef<{ x: number; y: number } | null>(null);
+  const closeTooltipTimerRef = useRef<number>(0);
+  const rafRef = useRef<number>(0);
 
   const { flameRows, windowNs, traceNs, nodeMap, errorCount, inferredCount } = useMemo(
     () => buildFlameRows(trace, zoomRootId),
@@ -73,34 +192,76 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
   );
 
   useEffect(() => {
-    if (!pinnedId && !zoomRootId) return;
+    if (!pinnedId && !zoomRootId && !hoveredNode) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
-      if (pinnedId) setPinnedId(null);
+      if (hoveredNode) setHoveredNode(null);
+      else if (pinnedId) setPinnedId(null);
       else if (zoomRootId) setZoomRootId(null);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pinnedId, zoomRootId]);
+  }, [pinnedId, zoomRootId, hoveredNode]);
 
-  const searchActive = searchTerm.trim() !== '';
+  useEffect(() => () => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    if (closeTooltipTimerRef.current) window.clearTimeout(closeTooltipTimerRef.current);
+  }, []);
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTooltipTimerRef.current) {
+      window.clearTimeout(closeTooltipTimerRef.current);
+      closeTooltipTimerRef.current = 0;
+    }
+  }, []);
+
+  const positionTooltip = useCallback((coords: { x: number; y: number }) => {
+    if (!tooltipRef.current || typeof window === 'undefined') return;
+    tooltipRef.current.style.left = `${clamp(coords.x + 14, 8, window.innerWidth - 290)}px`;
+    tooltipRef.current.style.top = `${clamp(coords.y + 18, 8, window.innerHeight - 170)}px`;
+  }, []);
+
+  const handleEnterNode = useCallback(
+    (node: FlameNode, anchorEl: HTMLElement | null) => {
+      clearCloseTimer();
+      if (anchorEl) {
+        const rect = anchorEl.getBoundingClientRect();
+        anchorPosRef.current = { x: rect.left, y: rect.bottom };
+      }
+      setHoveredNode(node);
+      window.requestAnimationFrame(() => {
+        const target = pointerPosRef.current ?? anchorPosRef.current;
+        if (target) positionTooltip(target);
+      });
+    },
+    [clearCloseTimer, positionTooltip],
+  );
+
+  const scheduleCloseTooltip = useCallback(() => {
+    clearCloseTimer();
+    closeTooltipTimerRef.current = window.setTimeout(() => {
+      setHoveredNode(null);
+    }, 140);
+  }, [clearCloseTimer]);
+
+  const searchTermLower = searchTerm.trim().toLowerCase();
+  const searchActive = searchTermLower !== '';
 
   const matchCount = useMemo(() => {
-    const term = searchTerm.trim().toLowerCase();
-    if (!term) return 0;
+    if (!searchTermLower) return 0;
     let count = 0;
     for (const row of flameRows) {
       for (const node of row.nodes) {
         if (
-          node.span.serviceName.toLowerCase().includes(term) ||
-          node.span.operationName.toLowerCase().includes(term)
+          node.span.serviceName.toLowerCase().includes(searchTermLower) ||
+          node.span.operationName.toLowerCase().includes(searchTermLower)
         ) {
           count += 1;
         }
       }
     }
     return count;
-  }, [flameRows, searchTerm]);
+  }, [flameRows, searchTermLower]);
 
   const breadcrumbs = useMemo(() => {
     if (!zoomRootId) return [] as FlameNode[];
@@ -113,8 +274,30 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
     return crumbs;
   }, [zoomRootId, nodeMap]);
 
+  const applyTooltipPosition = useCallback(() => {
+    const el = tooltipRef.current;
+    const pt = pointerPosRef.current;
+    if (!el || !pt) return;
+    el.style.left = `${clamp(pt.x + 14, 8, window.innerWidth - 300)}px`;
+    el.style.top = `${clamp(pt.y + 14, 8, window.innerHeight - 190)}px`;
+  }, []);
+
   const handlePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    setPointer({ x: event.clientX, y: event.clientY });
+    pointerPosRef.current = { x: event.clientX, y: event.clientY };
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = 0;
+      applyTooltipPosition();
+    });
+  }, [applyTooltipPosition]);
+
+  useEffect(() => {
+    if (hoveredNode) applyTooltipPosition();
+  }, [hoveredNode, applyTooltipPosition]);
+
+  const handleZoomNode = useCallback((spanId: string) => {
+    setZoomRootId(spanId);
+    setPinnedId(null);
   }, []);
 
   const pinnedNode = pinnedId ? nodeMap.get(pinnedId) ?? null : null;
@@ -141,23 +324,26 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             aria-label="Search spans by service or operation"
-            className="w-full pl-8 pr-14 py-1.5 rounded-md bg-slate-800/80 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500"
+            className="w-full pl-8 pr-16 py-1.5 rounded-md bg-slate-800/80 border border-[var(--color-control-border)] text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500"
           />
           {searchActive && (
             <>
               <span
-                className="absolute right-7 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 tabular-nums"
+                role="status"
+                aria-live="polite"
+                className="absolute right-8 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 tabular-nums"
                 title={`${matchCount} matching span${matchCount === 1 ? '' : 's'}`}
               >
                 {matchCount}
+                <span className="sr-only"> matching spans</span>
               </span>
-              <button
+              <IconButton
                 onClick={() => setSearchTerm('')}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded-sm text-slate-400 hover:text-slate-200"
-                aria-label="Clear search"
+                className="absolute right-1 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                label="Clear search"
               >
-                <X className="w-3 h-3" />
-              </button>
+                <X className="w-3 h-3" aria-hidden="true" />
+              </IconButton>
             </>
           )}
         </div>
@@ -225,8 +411,8 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
         onClick={() => setPinnedId(null)}
         onPointerMove={handlePointerMove}
         onPointerLeave={() => {
-          setHoveredNode(null);
-          setPointer(null);
+          pointerPosRef.current = null;
+          scheduleCloseTooltip();
         }}
         role="group"
         aria-label="Flame graph of trace spans"
@@ -261,88 +447,16 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
               />
             ))}
 
-            <div className="relative">
-              {flameRows.map((row, depth) => (
-                <div key={depth} className="relative" style={{ height: row.lanes * ROW_H }}>
-                  {row.nodes.map((node, nodeIdx) => {
-                    const isPinned = highlightedId === node.span.spanId;
-                    const isError = isFailingSpan(node.span);
-                    const errorRole = cascade?.roles.get(node.span.spanId);
-                    const term = searchTerm.trim().toLowerCase();
-                    const isMatch =
-                      term !== '' &&
-                      (node.span.serviceName.toLowerCase().includes(term) ||
-                        node.span.operationName.toLowerCase().includes(term));
-                    const dimmed = term !== '' && !isMatch;
-                    const style = isError
-                      ? errorRole === 'propagated'
-                        ? ERROR_INHERITED_STYLE
-                        : ERROR_STYLE
-                      : styleFor(node.span.serviceName);
-
-                    const isInferred = Boolean(node.span.parentInferred || node.span.rpcNameInferred);
-
-                    return (
-                      <button
-                        key={`${node.span.spanId}-${nodeIdx}`}
-                        type="button"
-                        aria-pressed={isPinned}
-                        aria-label={`${node.span.serviceName}: ${node.span.operationName} — ${formatNs(node.span.duration)}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setPinnedId(node.span.spanId);
-                        }}
-                        onDoubleClick={(e) => {
-                          e.stopPropagation();
-                          setZoomRootId(node.span.spanId);
-                          setPinnedId(null);
-                        }}
-                        onMouseEnter={() => setHoveredNode(node)}
-                        style={{
-                          left: `${node.leftPct}%`,
-                          width: `${node.widthPct}%`,
-                          top: node.lane * ROW_H,
-                          height: BAR_H,
-                        }}
-                        className={`absolute flex items-center gap-1 overflow-hidden rounded-[2px] border px-1.5 text-left text-[10px] cursor-pointer transition-[filter,box-shadow] duration-150 hover:brightness-110 ${style.bg} ${style.border} ${style.text} ${
-                          isPinned ? 'ring-2 ring-white ring-offset-1 ring-offset-slate-950 z-20' : 'z-10'
-                        } ${dimmed ? 'opacity-25' : ''} ${
-                          isMatch ? 'outline outline-1 outline-slate-100/80 z-20' : ''
-                        }`}
-                      >
-                        {isInferred && (
-                          <span
-                            className="shrink-0 w-1.5 h-1.5 rounded-full bg-amber-400 ring-1 ring-slate-950/60"
-                            title="Inferred link or RPC method (recovered, not directly observed)"
-                          />
-                        )}
-                        {/* Label steps down with the bar instead of truncating
-                            everything to the same useless fragment. */}
-                        {node.widthPct >= 4 && (
-                          <span className="truncate font-medium">
-                            {node.widthPct >= 12 ? (
-                              <>
-                                <span className="font-semibold">{node.span.serviceName}</span>
-                                <span className="opacity-75">: {node.span.operationName}</span>
-                              </>
-                            ) : node.widthPct >= 7 ? (
-                              node.span.operationName
-                            ) : (
-                              node.span.serviceName
-                            )}
-                          </span>
-                        )}
-                        {node.widthPct >= 16 && (
-                          <span className="ml-auto shrink-0 text-[9px] font-semibold tabular-nums opacity-85">
-                            {formatNs(node.span.duration)}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
+            <FlameBars
+              flameRows={flameRows}
+              highlightedId={highlightedId}
+              searchTermLower={searchTermLower}
+              cascade={cascade}
+              onEnterNode={handleEnterNode}
+              onLeaveNode={scheduleCloseTooltip}
+              onPinNode={setPinnedId}
+              onZoomNode={handleZoomNode}
+            />
           </div>
         </div>
 
@@ -353,14 +467,14 @@ export const TraceFlameGraph: React.FC<TraceFlameGraphProps> = ({
         )}
 
         {/* Cursor tooltip. Fixed positioning keeps it clear of the horizontal
-            scroll container; it is clamped so it never leaves the viewport. */}
-        {hoveredNode && pointer && (
+            scroll container; coordinates update directly via tooltipRef + rAF. */}
+        {hoveredNode && (
           <div
-            className="pointer-events-none fixed z-50 max-w-xs rounded-md border border-slate-700 bg-slate-900 p-2.5 text-xs text-slate-100"
-            style={{
-              left: clamp(pointer.x + 14, 8, window.innerWidth - 300),
-              top: clamp(pointer.y + 14, 8, window.innerHeight - 190),
-            }}
+            ref={tooltipRef}
+            onMouseEnter={clearCloseTimer}
+            onMouseLeave={scheduleCloseTooltip}
+            className="pointer-events-auto fixed z-50 max-w-xs rounded-md border border-[var(--color-control-border)] bg-slate-900 p-2.5 text-xs text-slate-100 shadow-xl"
+            style={{ left: 16, top: 16 }}
           >
             <div className="flex items-center justify-between gap-3 border-b border-slate-800 pb-1.5 mb-1.5">
               <span className="font-semibold text-cyan-300 truncate">

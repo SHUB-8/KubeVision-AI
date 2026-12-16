@@ -20,3 +20,18 @@ export function serviceStep(name: string): number {
   }
   return (Math.abs(hash) % STEP_COUNT) + 1;
 }
+
+/**
+ * Returns a WCAG 2.2 AA (>= 4.5:1) foreground text class for a given `--color-seq-*`
+ * step or neutral bar surface. Steps 1..5 use light cyan tones paired with dark
+ * ink (`text-slate-950`); steps 6..8 and step 0 use deeper fills with `text-white`.
+ */
+export function serviceBarTextClass(step: number): string {
+  return step >= 1 && step <= 5 ? 'text-slate-950 font-semibold' : 'text-white font-medium';
+}
+
+/** Secondary metadata ink inside a service trace bar, tuned per step polarity. */
+export function serviceBarSecondaryTextClass(step: number): string {
+  return step >= 1 && step <= 5 ? 'text-slate-900/85' : 'text-slate-100/85';
+}
+

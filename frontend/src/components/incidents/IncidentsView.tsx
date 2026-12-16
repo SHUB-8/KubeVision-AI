@@ -16,6 +16,8 @@ import { api } from '../../services/api';
 import { usePolledResource } from '../../hooks/usePolledResource';
 import { formatAge, formatErrorRate, formatMs } from '../../lib/format';
 import type { Incident } from '../../types/api';
+import { IconButton } from '../common/IconButton';
+import { ToggleButton, ToggleGroup } from '../common/ToggleButton';
 
 function formatMeasurement(value?: number, unit?: string): string {
   if (value === undefined || value === null || !Number.isFinite(value)) return '—';
@@ -248,23 +250,25 @@ export const IncidentsView: React.FC = () => {
             className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-900/80 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
           />
           {searchQuery && (
-            <button
-              type="button"
+            <IconButton
               onClick={() => setSearchQuery('')}
-              aria-label="Clear incident search"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+              label="Clear incident search"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
             >
-              <X className="w-3.5 h-3.5" />
-            </button>
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </IconButton>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-          <div className="flex items-center rounded-md border border-slate-800 bg-slate-900 p-0.5">
+          <ToggleGroup
+            label="Filter incidents by status"
+            className="flex items-center gap-0.5 rounded-md border border-[var(--color-control-border)] bg-slate-900 p-0.5"
+          >
             {(['all', 'active', 'acknowledged', 'resolved'] as const).map((status) => (
-              <button
+              <ToggleButton
                 key={status}
-                type="button"
+                pressed={statusFilter === status}
                 onClick={() => setStatusFilter(status)}
                 className={`px-2.5 py-1 rounded-sm capitalize transition-colors ${
                   statusFilter === status
@@ -273,15 +277,15 @@ export const IncidentsView: React.FC = () => {
                 }`}
               >
                 {status}
-              </button>
+              </ToggleButton>
             ))}
-          </div>
+          </ToggleGroup>
 
           <select
             value={severityFilter}
             onChange={(e) => setSeverityFilter(e.target.value as 'all' | 'critical' | 'warning')}
             aria-label="Severity filter"
-            className="bg-slate-900 border border-slate-800 rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
+            className="min-h-6 bg-slate-900 border border-[var(--color-control-border)] rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
           >
             <option value="all">All severities</option>
             <option value="critical">Critical only</option>
@@ -474,7 +478,7 @@ export const IncidentsView: React.FC = () => {
         </div>
       )}
 
-      <div className="text-[11px] font-mono text-slate-500 pt-1">
+      <div className="text-[11px] font-mono text-[var(--color-text-muted)] pt-1">
         Detector: Go Hub statistical signatures (thresholds configured in Settings). ML screening (Isolation Forest / LSTM) and LangGraph RCA agents are not wired yet.
       </div>
     </div>

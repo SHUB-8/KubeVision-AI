@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { LogEntry } from '../../types/api';
 import { unwrapLogLine } from '../../lib/logs';
 import { Copy, Check } from 'lucide-react';
+import { IconButton } from '../common/IconButton';
 
 interface LogEntryRowProps {
   entry: LogEntry;
@@ -30,9 +31,11 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({
   const [copied, setCopied] = useState(false);
 
   const copyLine = () => {
-    navigator.clipboard.writeText(entry.line);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (!navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(entry.line).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
   };
 
   // Detect log level
@@ -111,20 +114,24 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({
       {/* Log message */}
       <div
         className={`flex-1 break-all leading-relaxed overflow-hidden ${
-          isEmptyLine ? 'text-slate-500 italic' : 'text-slate-200'
+          isEmptyLine ? 'text-[var(--color-text-muted)] italic' : 'text-slate-200'
         }`}
       >
         {displayMessage}
       </div>
 
-      {/* Copy button */}
-      <button
+      {/* Copy button — always reachable by keyboard Tab (`focus:opacity-100`) */}
+      <IconButton
+        label="Copy log line"
+        revealOnHoverOrFocus
         onClick={copyLine}
-        className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-cyan-400 rounded transition shrink-0"
-        title="Copy log line"
+        className="text-slate-400 hover:text-cyan-400 shrink-0"
       >
-        {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-      </button>
+        {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" /> : <Copy className="w-3.5 h-3.5" aria-hidden="true" />}
+      </IconButton>
+      <span role="status" aria-live="polite" className="sr-only">
+        {copied ? 'Copied log line to clipboard' : ''}
+      </span>
     </div>
   );
 };

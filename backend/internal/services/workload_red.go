@@ -57,38 +57,83 @@ func AggregateWorkloadRED(snap prometheus.WorkloadREDSnapshot) map[string]*Workl
 		return w
 	}
 
+	seenRate := make(map[string]bool)
 	for _, r := range snap.ServerRates {
 		svc := prometheus.MetricServiceName(r.Metric)
-		if svc == "" {
+		if svc == "" || seenRate[svc] {
 			continue
 		}
+		seenRate[svc] = true
 		if v := r.FloatValue(); v > 0 {
 			w := getOrCreate(svc)
-			w.Rate += v
+			w.Rate = v
 			w.RateSource = models.SourceMetrics
 		} else {
 			getOrCreate(svc)
 		}
 	}
 
+	httpRates := make(map[string]float64)
+	for _, r := range snap.HTTPServerRates {
+		if svc := prometheus.MetricServiceName(r.Metric); svc != "" {
+			if _, exists := httpRates[svc]; !exists {
+				httpRates[svc] = r.FloatValue()
+			}
+		}
+	}
+	rpcRates := make(map[string]float64)
+	for _, r := range snap.RPCServerRates {
+		if svc := prometheus.MetricServiceName(r.Metric); svc != "" {
+			if _, exists := rpcRates[svc]; !exists {
+				rpcRates[svc] = r.FloatValue()
+			}
+		}
+	}
+
+	httpErrs := make(map[string]float64)
 	for _, r := range snap.HTTPServerErrors {
 		svc := prometheus.MetricServiceName(r.Metric)
 		if svc == "" {
 			continue
 		}
-		v := r.FloatValue()
-		w := getOrCreate(svc)
-		w.ErrorRate = v
-		w.ErrorRateSource = models.SourceMetrics
+		if _, exists := httpErrs[svc]; !exists {
+			httpErrs[svc] = r.FloatValue()
+		}
 	}
+	rpcErrs := make(map[string]float64)
 	for _, r := range snap.RPCServerErrors {
 		svc := prometheus.MetricServiceName(r.Metric)
 		if svc == "" {
 			continue
 		}
-		v := r.FloatValue()
+		if _, exists := rpcErrs[svc]; !exists {
+			rpcErrs[svc] = r.FloatValue()
+		}
+	}
+
+	errServices := make(map[string]struct{})
+	for svc := range httpErrs {
+		errServices[svc] = struct{}{}
+	}
+	for svc := range rpcErrs {
+		errServices[svc] = struct{}{}
+	}
+	for svc := range errServices {
 		w := getOrCreate(svc)
-		w.ErrorRate += v
+		hErr, hasHTTP := httpErrs[svc]
+		rErr, hasRPC := rpcErrs[svc]
+		hTot := httpRates[svc]
+		rTot := rpcRates[svc]
+		switch {
+		case hasHTTP && hasRPC && (hTot > 0 || rTot > 0):
+			w.ErrorRate = min(1.0, (hErr*hTot+rErr*rTot)/(hTot+rTot))
+		case hasHTTP && hasRPC:
+			w.ErrorRate = min(1.0, max(hErr, rErr))
+		case hasHTTP:
+			w.ErrorRate = min(1.0, hErr)
+		case hasRPC:
+			w.ErrorRate = min(1.0, rErr)
+		}
 		w.ErrorRateSource = models.SourceMetrics
 	}
 	for _, r := range snap.ClientServerErrors {

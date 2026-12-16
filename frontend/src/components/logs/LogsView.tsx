@@ -6,6 +6,9 @@ import { LogEntryRow } from './LogEntryRow';
 import { FilterCombobox, ComboboxOption } from './FilterCombobox';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
+import { ToggleButton, ToggleGroup } from '../common/ToggleButton';
+import { IconButton } from '../common/IconButton';
+import { StatusBanner } from '../common/StatusBanner';
 import { formatErrorRate } from '../../lib/format';
 import { windowDurationMs, toUnixNanos } from '../../lib/logs';
 import {
@@ -55,7 +58,8 @@ export const LogsView: React.FC = () => {
   const showK8sMetadata = config?.display.showK8sMetadata ?? true;
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [logVolume, setLogVolume] = useState<LogVolumeBucket[]>([]);
+  const [logVolume, setLogVolume] = useState<(LogVolumeBucket[] & { stepSec?: number })>([]);
+  const [volumeError, setVolumeError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -166,6 +170,7 @@ export const LogsView: React.FC = () => {
       // bucket so the user can see which bar is active, keep seeing error spikes,
       // and click another bar or jump back at any time.
       if (!seededRange?.bucketTs) {
+        setVolumeError(null);
         api.getLogVolume(
           {
             namespace: activeNamespace,
@@ -180,7 +185,11 @@ export const LogsView: React.FC = () => {
           controller.signal
         ).then((vol) => {
           if (seq === requestSeq.current && !controller.signal.aborted) setLogVolume(vol);
-        }).catch(() => {});
+        }).catch((err: unknown) => {
+          if (seq === requestSeq.current && !controller.signal.aborted && !isAbortError(err)) {
+            setVolumeError(err instanceof Error ? err.message : 'Failed to load log volume');
+          }
+        });
       }
 
       const data = await api.getLogs(
@@ -361,11 +370,15 @@ export const LogsView: React.FC = () => {
   const totalVolumeErrors = useMemo(() => logVolume.reduce((acc, b) => acc + b.errors, 0), [logVolume]);
   const maxBucketTotal = useMemo(() => Math.max(1, ...logVolume.map((b) => b.total)), [logVolume]);
   const bucketStepSec = useMemo(() => {
-    if (logVolume.length >= 2) {
-      const diff = logVolume[1].timestamp - logVolume[0].timestamp;
-      if (diff > 0) return diff;
+    if (typeof logVolume.stepSec === 'number' && logVolume.stepSec > 0) {
+      return logVolume.stepSec;
     }
-    return 60;
+    let minDiff = Number.POSITIVE_INFINITY;
+    for (let i = 1; i < logVolume.length; i++) {
+      const diff = logVolume[i].timestamp - logVolume[i - 1].timestamp;
+      if (diff > 0 && diff < minDiff) minDiff = diff;
+    }
+    return Number.isFinite(minDiff) ? minDiff : 60;
   }, [logVolume]);
 
   // "By pod" grouping: one section per pod, most recently active pod first.
@@ -470,8 +483,12 @@ export const LogsView: React.FC = () => {
           </select>
 
           {/* View mode: merged timeline vs one section per pod */}
-          <div className="flex items-center rounded-md border border-slate-700 overflow-hidden">
-            <button
+          <ToggleGroup
+            label="Log stream grouping"
+            className="flex items-center rounded-md border border-[var(--color-control-border)] overflow-hidden"
+          >
+            <ToggleButton
+              pressed={viewMode === 'interleaved'}
               onClick={() => setViewMode('interleaved')}
               className={`whitespace-nowrap px-2.5 py-1.5 text-[11px] font-medium transition ${
                 viewMode === 'interleaved'
@@ -481,8 +498,9 @@ export const LogsView: React.FC = () => {
               title="Single merged timeline, newest first"
             >
               Interleaved
-            </button>
-            <button
+            </ToggleButton>
+            <ToggleButton
+              pressed={viewMode === 'byPod'}
               onClick={() => setViewMode('byPod')}
               className={`whitespace-nowrap px-2.5 py-1.5 text-[11px] font-medium transition ${
                 viewMode === 'byPod'
@@ -492,53 +510,66 @@ export const LogsView: React.FC = () => {
               title="One section per pod, most recently active first"
             >
               By pod
-            </button>
-          </div>
+            </ToggleButton>
+          </ToggleGroup>
 
-          <button
+          <ToggleButton
+            pressed={rawMode}
             onClick={() => setRawMode(!rawMode)}
             className={`btn-press flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium ${
               rawMode
                 ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
-                : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-slate-200'
+                : 'bg-slate-800/80 border-[var(--color-control-border)] text-slate-400 hover:text-slate-200'
             }`}
             title="Toggle Raw JSON format"
           >
-            <Code2 className="w-3.5 h-3.5" />
+            <Code2 className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Raw</span>
-          </button>
+          </ToggleButton>
 
-          <button
+          <IconButton
+            label="Refresh logs"
             onClick={() => fetchLogs()}
-            className="btn-press p-2 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700"
+            className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-[var(--color-control-border)]"
             title="Refresh Logs Now"
-            aria-label="Refresh logs"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
+            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+          </IconButton>
         </div>
       </div>
 
       {filterFallback && (
-        <div className="flex items-start justify-between gap-3 px-3 py-2 rounded-md border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-200">
+        <StatusBanner
+          variant="warning"
+          className="flex items-start justify-between gap-3 px-3 py-2 rounded-md border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-200"
+        >
           <span>
             No log lines match “{filterFallback.keyword}” — showing the latest {filterFallback.count} lines
             for this service. Errors counted in metrics or traces can be transport-level (status
             codes) that the application never writes to its logs.
           </span>
           <button
+            type="button"
             onClick={() => {
               setFilterText('');
               setFilterFallback(null);
             }}
-            className="shrink-0 font-semibold text-amber-300 hover:text-amber-100 transition"
+            className="min-h-6 px-1.5 shrink-0 font-semibold text-amber-300 hover:text-amber-100 transition"
           >
             Clear filter
           </button>
-        </div>
+        </StatusBanner>
       )}
 
       {/* Log Volume & Error Spikes Timeline */}
+      {volumeError && (
+        <div
+          role="alert"
+          className="px-3 py-2 rounded-md border border-rose-500/40 bg-rose-500/10 text-[11px] font-mono text-rose-200"
+        >
+          Log volume unavailable: {volumeError}
+        </div>
+      )}
       {logVolume.length > 0 && (
         <div className="p-3.5 rounded-md border border-slate-800 bg-slate-900/60 font-mono text-xs space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
@@ -641,7 +672,7 @@ export const LogsView: React.FC = () => {
                     {bucket.errors > 0 && (
                       <div
                         style={{ height: `${Math.max(25, errorPct)}%` }}
-                        className="w-full bg-rose-500"
+                        className="w-full bg-rose-600 kv-striped-error border-b border-rose-200/40"
                       />
                     )}
                   </div>
@@ -663,13 +694,13 @@ export const LogsView: React.FC = () => {
           <div className="flex items-center gap-3 text-[11px]">
             <span>{logs.length} entries</span>
             {logs.length > 0 && (
-              <button
+              <IconButton
+                label="Clear current log view"
                 onClick={() => setLogs([])}
-                className="hover:text-rose-400 transition"
-                title="Clear current log view"
+                className="text-slate-400 hover:text-rose-400"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              </IconButton>
             )}
           </div>
         </div>

@@ -60,6 +60,15 @@ func (h *Handlers) GetIncidents(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	if namespace == "" && !h.dynamicNamespaces && len(h.observedNamespaces) > 0 {
+		filtered := make([]models.Incident, 0, len(incidents))
+		for _, inc := range incidents {
+			if h.namespaceAllowed(inc.Namespace) {
+				filtered = append(filtered, inc)
+			}
+		}
+		incidents = filtered
+	}
 	c.JSON(http.StatusOK, incidents)
 }
 
@@ -93,8 +102,8 @@ func (h *Handlers) ResolveIncident(c *gin.Context) {
 
 func (h *Handlers) transitionIncident(c *gin.Context, targetStatus string) {
 	id := c.Param("id")
-	ns, svc, _, ok := storage.ParseIncidentID(id)
-	if !ok || !validNamespace(ns) || !validServiceName(svc) {
+	ns, svc, rule, ok := storage.ParseIncidentID(id)
+	if !ok || !validNamespace(ns) || !validServiceName(svc) || !validIncidentRule(rule) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid incident id"})
 		return
 	}

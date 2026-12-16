@@ -1,14 +1,18 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/kubevision/backend/internal/clients/k8s"
+	"github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/internal/storage"
 	"github.com/kubevision/backend/models"
 )
@@ -169,4 +173,166 @@ func TestIncidentsEndpointsLifecycle(t *testing.T) {
 	if recMissing.Code != http.StatusNotFound {
 		t.Fatalf("missing incident status = %d, want 404", recMissing.Code)
 	}
+}
+
+type stubInventory struct {
+	inv        k8s.NamespaceInventory
+	clusterErr error
+}
+
+func (s *stubInventory) GetClusterInfo(context.Context) (*models.ClusterInfo, error) {
+	if s.clusterErr != nil {
+		return nil, s.clusterErr
+	}
+	return &models.ClusterInfo{Name: "test-cluster", Version: "v1.30.0", Status: "Ready"}, nil
+}
+func (s *stubInventory) GetNamespaces(context.Context) ([]string, error) { return []string{"boutique"}, nil }
+func (s *stubInventory) GetPods(context.Context, string) ([]models.PodInfo, error) {
+	return s.inv.Pods, nil
+}
+func (s *stubInventory) GetPersistentVolumeClaims(context.Context, string) ([]models.PVCInfo, error) {
+	return nil, nil
+}
+func (s *stubInventory) GetServicePortProtocols(context.Context, string) (map[string]string, error) {
+	return s.inv.ServiceProtocols, nil
+}
+func (s *stubInventory) GetDeclaredServiceEndpoints(context.Context, string, string) ([]models.Endpoint, error) {
+	return nil, nil
+}
+func (s *stubInventory) GetNamespaceInventory(context.Context, string) (k8s.NamespaceInventory, error) {
+	return s.inv, nil
+}
+
+func TestGetServicesUsesPodReadyAndExcludesSucceededJobs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	responseCache = &ttlResponseCache{entries: make(map[string]cachedResponseEntry)}
+
+	inv := &stubInventory{
+		inv: k8s.NamespaceInventory{
+			Pods: []models.PodInfo{
+				{Name: "cart-abc-1", Namespace: "boutique", WorkloadName: "cart", Status: "Running", Ready: false},
+				{Name: "cart-abc-2", Namespace: "boutique", WorkloadName: "cart", Status: "Running", Ready: true},
+				{Name: "cart-migrate-job", Namespace: "boutique", WorkloadName: "cart", Status: "Succeeded", Ready: false},
+				{Name: "checkout-abc-1", Namespace: "boutique", WorkloadName: "checkout", Status: "Running", Ready: true},
+			},
+		},
+	}
+
+	h := NewHandlers(nil, inv, nil, nil, nil, "boutique", []string{"boutique"}, false)
+	r := gin.New()
+	r.GET("/api/v1/services", h.GetServices)
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/services?namespace=boutique&window=5m", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GetServices status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	var svcs []models.Service
+	if err := json.Unmarshal(rec.Body.Bytes(), &svcs); err != nil {
+		t.Fatalf("unmarshal services: %v", err)
+	}
+	byName := make(map[string]models.Service, len(svcs))
+	for _, s := range svcs {
+		byName[s.Name] = s
+	}
+	cart := byName["cart"]
+	if cart.Replicas != 2 || cart.Ready != 1 || cart.Status != "Degraded" {
+		t.Fatalf("cart = %+v, want replicas=2 ready=1 status=Degraded", cart)
+	}
+	checkout := byName["checkout"]
+	if checkout.Replicas != 1 || checkout.Ready != 1 || checkout.Status != "Running" {
+		t.Fatalf("checkout = %+v, want replicas=1 ready=1 status=Running", checkout)
+	}
+
+	podBytes, err := json.Marshal(models.PodInfo{Name: "p1", Status: "Running", Ready: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(podBytes), `"ready":false`) {
+		t.Fatalf("expected ready:false in PodInfo JSON, got %s", string(podBytes))
+	}
+}
+
+func TestHandlersValidationNilGuardsAndHealthProbe(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := storage.NewMemoryStore()
+	defer store.Close()
+
+	// Seed incidents in two namespaces; strict allowlist only allows "boutique".
+	_ = store.SaveIncident(models.Incident{ID: "boutique:api:error_rate", Namespace: "boutique", Service: "api", Rule: "error_rate", Status: "active", Severity: "warning"})
+	_ = store.SaveIncident(models.Incident{ID: "secret-ns:db:error_rate", Namespace: "secret-ns", Service: "db", Rule: "error_rate", Status: "active", Severity: "critical"})
+
+	inv := &stubInventory{clusterErr: fmt.Errorf("k8s unreachable")}
+	h := NewHandlers(store, inv, nil, nil, nil, "boutique", []string{"boutique"}, false)
+	r := gin.New()
+	r.GET("/api/v1/logs", h.GetLogs)
+	r.GET("/api/v1/logs/volume", h.GetLogVolume)
+	r.GET("/api/v1/traces", h.SearchTraces)
+	r.PUT("/api/v1/config", h.UpdateConfig)
+	r.GET("/api/v1/incidents", h.GetIncidents)
+	r.POST("/api/v1/incidents/:id/acknowledge", h.AcknowledgeIncident)
+	r.GET("/api/v1/health", h.GetHealth)
+
+	// GetLogs with nil lokiClient must return 200 [] instead of panicking.
+	recLogs := httptest.NewRecorder()
+	r.ServeHTTP(recLogs, httptest.NewRequest(http.MethodGet, "/api/v1/logs?namespace=boutique", nil))
+	if recLogs.Code != http.StatusOK || recLogs.Body.String() != "[]" {
+		t.Fatalf("GetLogs nil client = (%d, %q), want (200, [])", recLogs.Code, recLogs.Body.String())
+	}
+
+	// GetLogVolume with non-nil lokiClient? Even with nil client it returns early, so test validation with a dummy prom/loki or check SearchTraces?
+	// Test SearchTraces minDuration validation (handler rejects before touching tempoClient).
+	recTrace := httptest.NewRecorder()
+	r.ServeHTTP(recTrace, httptest.NewRequest(http.MethodGet, "/api/v1/traces?namespace=boutique&minDuration=10ms%20||%20true", nil))
+	if recTrace.Code != http.StatusBadRequest {
+		t.Fatalf("SearchTraces invalid minDuration = %d, want 400", recTrace.Code)
+	}
+
+	// UpdateConfig rejects invalid theme, negative refresh, and inverted thresholds; allows refreshInterval=0.
+	badCfg := `{"theme":"neon","refreshInterval":15,"timeWindow":"5m","namespace":"boutique","thresholds":{"errorRateWarning":0.01,"errorRateCritical":0.05,"latencyWarning":0.5,"latencyCritical":1.0,"cpuWarning":0.7,"cpuCritical":0.9,"memoryWarning":0.7,"memoryCritical":0.9}}`
+	recBadTheme := httptest.NewRecorder()
+	r.ServeHTTP(recBadTheme, httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(badCfg)))
+	if recBadTheme.Code != http.StatusBadRequest {
+		t.Fatalf("invalid theme status = %d, want 400", recBadTheme.Code)
+	}
+
+	goodZeroRefresh := `{"theme":"dark","refreshInterval":0,"timeWindow":"5m","namespace":"boutique","thresholds":{"errorRateWarning":0.01,"errorRateCritical":0.05,"latencyWarning":0.5,"latencyCritical":1.0,"cpuWarning":0.7,"cpuCritical":0.9,"memoryWarning":0.7,"memoryCritical":0.9}}`
+	recZero := httptest.NewRecorder()
+	r.ServeHTTP(recZero, httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(goodZeroRefresh)))
+	if recZero.Code != http.StatusOK {
+		t.Fatalf("valid zero refresh config status = %d, body=%s", recZero.Code, recZero.Body.String())
+	}
+
+	// GetIncidents?namespace=all respects observedNamespaces allowlist.
+	recInc := httptest.NewRecorder()
+	r.ServeHTTP(recInc, httptest.NewRequest(http.MethodGet, "/api/v1/incidents?namespace=all", nil))
+	if recInc.Code != http.StatusOK {
+		t.Fatalf("GetIncidents status = %d", recInc.Code)
+	}
+	if strings.Contains(recInc.Body.String(), "secret-ns") {
+		t.Fatalf("GetIncidents?namespace=all leaked disallowed namespace: %s", recInc.Body.String())
+	}
+
+	// Invalid rule segment in incident ID is rejected.
+	recBadRule := httptest.NewRecorder()
+	r.ServeHTTP(recBadRule, httptest.NewRequest(http.MethodPost, "/api/v1/incidents/boutique:api:bad$rule/acknowledge", nil))
+	if recBadRule.Code != http.StatusBadRequest {
+		t.Fatalf("invalid rule segment status = %d, want 400", recBadRule.Code)
+	}
+
+	// Health returns 200 by default and 503 on ?probe=readiness when degraded.
+	recLive := httptest.NewRecorder()
+	r.ServeHTTP(recLive, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if recLive.Code != http.StatusOK || !strings.Contains(recLive.Body.String(), `"status":"degraded"`) {
+		t.Fatalf("GetHealth live = (%d, %s)", recLive.Code, recLive.Body.String())
+	}
+	recReady := httptest.NewRecorder()
+	r.ServeHTTP(recReady, httptest.NewRequest(http.MethodGet, "/api/v1/health?probe=readiness", nil))
+	if recReady.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GetHealth readiness = %d, want 503", recReady.Code)
+	}
+
+	// Ensure prometheus import stays used if needed in future or check Endpoints nil-safe.
+	_ = prometheus.WorkloadREDSnapshot{}
 }

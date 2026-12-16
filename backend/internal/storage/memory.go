@@ -46,6 +46,26 @@ func (m *memoryBackend) set(key string, val []byte, ttl time.Duration) error {
 	return nil
 }
 
+func (m *memoryBackend) setBatch(items []batchEntry) error {
+	if len(items) == 0 {
+		return nil
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, it := range items {
+		var exp time.Time
+		if it.ttl > 0 {
+			exp = now.Add(it.ttl)
+		}
+		m.entries[it.key] = memEntry{
+			data:      append([]byte(nil), it.val...),
+			expiresAt: exp,
+		}
+	}
+	return nil
+}
+
 func (m *memoryBackend) get(key string) ([]byte, error) {
 	m.mu.RLock()
 	e, ok := m.entries[key]

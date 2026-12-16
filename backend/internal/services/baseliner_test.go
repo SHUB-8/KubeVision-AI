@@ -9,6 +9,7 @@ import (
 
 	"github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/internal/storage"
+	"github.com/kubevision/backend/models"
 )
 
 func TestBaselinerNamespacesAreIsolated(t *testing.T) {
@@ -188,6 +189,64 @@ func TestBaselinerRecordsEndpointAndErrorRateBaselines(t *testing.T) {
 	}
 	if !foundSvcErr || !foundEpLat || !foundEpErr {
 		t.Fatalf("missing expected baselines: svcErr=%v epLat=%v epErr=%v (got=%+v)", foundSvcErr, foundEpLat, foundEpErr, gotFrontend)
+	}
+}
+
+func TestBaselinerNilPromClientDoesNotPanic(t *testing.T) {
+	store := storage.NewMemoryStore()
+	defer store.Close()
+
+	b := NewBaseliner(store, nil)
+	if err := b.CalculateBaselines(context.Background(), "boutique", "5m"); err != nil {
+		t.Fatalf("expected nil error when promClient is nil, got %v", err)
+	}
+}
+
+func TestBaselinerFreezesServicesWithActiveRedIncidents(t *testing.T) {
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		val := "0.50" // elevated 500ms latency
+		if !containsSubstr(q, "histogram_quantile") {
+			val = "5.0"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data": map[string]any{
+				"resultType": "vector",
+				"result": []map[string]any{{
+					"metric": map[string]string{"service_name": "checkout"},
+					"value":  []any{1700000000, val},
+				}},
+			},
+		})
+	}))
+	defer promSrv.Close()
+
+	store := storage.NewMemoryStore()
+	defer store.Close()
+	if err := store.SaveBaseline(models.Baseline{
+		Namespace: "boutique", Service: "checkout", Endpoint: "/", Metric: "latency_p95", Value: 0.05, Window: "5m",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveIncident(models.Incident{
+		ID: "boutique:checkout:latency_regression", Namespace: "boutique", Service: "checkout",
+		Rule: "latency_regression", Category: "red", Status: "active", Severity: "critical",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewBaseliner(store, prometheus.NewClient(promSrv.URL))
+	if err := b.CalculateBaselines(context.Background(), "boutique", "5m"); err != nil {
+		t.Fatalf("CalculateBaselines: %v", err)
+	}
+	got, err := store.GetBaselineValue("boutique", "checkout", "latency_p95", "5m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 0.05 {
+		t.Fatalf("expected baseline frozen at 0.05 during active incident, got %v", got)
 	}
 }
 

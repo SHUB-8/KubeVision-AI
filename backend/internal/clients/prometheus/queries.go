@@ -26,7 +26,10 @@ type LatencyQuantileSeries struct {
 type WorkloadREDSnapshot struct {
 	RatesOK            bool
 	ErrorsOK           bool
+	LatencyOK          bool
 	ServerRates        []VectorResult
+	HTTPServerRates    []VectorResult
+	RPCServerRates     []VectorResult
 	HTTPServerErrors   []VectorResult
 	RPCServerErrors    []VectorResult
 	ClientServerErrors []VectorResult
@@ -181,16 +184,33 @@ func resolveClientAddressTarget(serverAddress, rpcMethod string, knownServices m
 	return ResolveRPCTarget(clean, rpcMethod, knownServices)
 }
 
+func normalizeServiceNamePromQL(inner string) string {
+	return fmt.Sprintf(`label_replace(%s, "service_name", "$1", "k8s_owner_name", "(.+)")`, inner)
+}
+
 func serviceRatesQuery(namespace, window string) string {
-	return fmt.Sprintf(`sum(rate({__name__=~"http_server_request_duration_seconds_count|rpc_server_call_duration_seconds_count|db_server_operation_duration_seconds_count",k8s_namespace_name=%q}[%s])) by (k8s_owner_name) or sum(rate({__name__=~"http_server_request_duration_seconds_count|rpc_server_call_duration_seconds_count|db_server_operation_duration_seconds_count",k8s_namespace_name=%q}[%s])) by (service_name)`, namespace, window, namespace, window)
+	rateExpr := fmt.Sprintf(`rate({__name__=~"http_server_request_duration_seconds_count|rpc_server_call_duration_seconds_count|db_server_operation_duration_seconds_count",k8s_namespace_name=%q}[%s])`, namespace, window)
+	return fmt.Sprintf(`sum(%s) by (service_name)`, normalizeServiceNamePromQL(rateExpr))
+}
+
+func httpServerRatesQuery(namespace, window string) string {
+	rateExpr := fmt.Sprintf(`rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])`, namespace, window)
+	return fmt.Sprintf(`sum(%s) by (service_name)`, normalizeServiceNamePromQL(rateExpr))
+}
+
+func rpcServerRatesQuery(namespace, window string) string {
+	rateExpr := fmt.Sprintf(`rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])`, namespace, window)
+	return fmt.Sprintf(`sum(%s) by (service_name)`, normalizeServiceNamePromQL(rateExpr))
 }
 
 func serviceHTTPLatencyQuery(namespace, window, quantile string) string {
-	return fmt.Sprintf(`histogram_quantile(%s, sum(rate(http_server_request_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, k8s_owner_name)) or histogram_quantile(%s, sum(rate(http_server_request_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name))`, quantile, namespace, window, quantile, namespace, window)
+	rateExpr := fmt.Sprintf(`rate(http_server_request_duration_seconds_bucket{k8s_namespace_name=%q}[%s])`, namespace, window)
+	return fmt.Sprintf(`histogram_quantile(%s, sum(%s) by (le, service_name))`, quantile, normalizeServiceNamePromQL(rateExpr))
 }
 
 func serviceRPCLatencyQuery(namespace, window, quantile string) string {
-	return fmt.Sprintf(`histogram_quantile(%s, sum(rate(rpc_server_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, k8s_owner_name)) or histogram_quantile(%s, sum(rate(rpc_server_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name))`, quantile, namespace, window, quantile, namespace, window)
+	rateExpr := fmt.Sprintf(`rate(rpc_server_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])`, namespace, window)
+	return fmt.Sprintf(`histogram_quantile(%s, sum(%s) by (le, service_name))`, quantile, normalizeServiceNamePromQL(rateExpr))
 }
 
 func clientLatencyByServerQuery(namespace, window, quantile string) string {
@@ -198,14 +218,16 @@ func clientLatencyByServerQuery(namespace, window, quantile string) string {
 }
 
 func serviceHTTPErrorsQuery(namespace, window string) string {
-	total := fmt.Sprintf(`sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name) or sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name)`, namespace, window, namespace, window)
-	errors := fmt.Sprintf(`sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q,http_response_status_code=~"5.."}[%s])) by (k8s_owner_name) or sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q,http_response_status_code=~"5.."}[%s])) by (service_name)`, namespace, window, namespace, window)
+	total := httpServerRatesQuery(namespace, window)
+	errExpr := fmt.Sprintf(`rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q,http_response_status_code=~"5.."}[%s])`, namespace, window)
+	errors := fmt.Sprintf(`sum(%s) by (service_name)`, normalizeServiceNamePromQL(errExpr))
 	return fmt.Sprintf(`(%s) / (%s)`, errors, total)
 }
 
 func serviceRPCErrorsQuery(namespace, window string) string {
-	total := fmt.Sprintf(`sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name) or sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name)`, namespace, window, namespace, window)
-	errors := fmt.Sprintf(`sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])) by (k8s_owner_name) or sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])) by (service_name)`, namespace, window, namespace, window)
+	total := rpcServerRatesQuery(namespace, window)
+	errExpr := fmt.Sprintf(`rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])`, namespace, window)
+	errors := fmt.Sprintf(`sum(%s) by (service_name)`, normalizeServiceNamePromQL(errExpr))
 	return fmt.Sprintf(`(%s) / (%s)`, errors, total)
 }
 
@@ -225,6 +247,8 @@ func (c *Client) FetchWorkloadRED(ctx context.Context, namespace, window string,
 		func() (json.RawMessage, error) { return c.Query(ctx, serviceRatesQuery(namespace, window)) },
 		func() (json.RawMessage, error) { return c.Query(ctx, serviceHTTPErrorsQuery(namespace, window)) },
 		func() (json.RawMessage, error) { return c.Query(ctx, serviceRPCErrorsQuery(namespace, window)) },
+		func() (json.RawMessage, error) { return c.Query(ctx, httpServerRatesQuery(namespace, window)) },
+		func() (json.RawMessage, error) { return c.Query(ctx, rpcServerRatesQuery(namespace, window)) },
 	}
 	for _, q := range quantiles {
 		qVal := q
@@ -262,17 +286,29 @@ func (c *Client) FetchWorkloadRED(ctx context.Context, namespace, window string,
 	}()
 	wg.Wait()
 
+	latencyOK := errs[0] == nil
+	for i := range quantiles {
+		base := 5 + i*3
+		if errs[base] != nil || errs[base+1] != nil || errs[base+2] != nil {
+			latencyOK = false
+			break
+		}
+	}
+
 	snap := WorkloadREDSnapshot{
 		RatesOK:            errs[0] == nil,
-		ErrorsOK:           errs[0] == nil && (errs[1] == nil || errs[2] == nil || clientErrFail == nil),
+		ErrorsOK:           errs[0] == nil && errs[1] == nil && errs[2] == nil && clientErrFail == nil,
+		LatencyOK:          latencyOK,
 		ServerRates:        ParseMetricEntries(raws[0]),
+		HTTPServerRates:    ParseMetricEntries(raws[3]),
+		RPCServerRates:     ParseMetricEntries(raws[4]),
 		HTTPServerErrors:   ParseMetricEntries(raws[1]),
 		RPCServerErrors:    ParseMetricEntries(raws[2]),
 		ClientServerErrors: clientErrs,
 		Latencies:          make(map[string]LatencyQuantileSeries, len(quantiles)),
 	}
 	for i, q := range quantiles {
-		base := 3 + i*3
+		base := 5 + i*3
 		snap.Latencies[q] = LatencyQuantileSeries{
 			HTTPServer: ParseMetricEntries(raws[base]),
 			RPCServer:  ParseMetricEntries(raws[base+1]),
@@ -297,7 +333,7 @@ func (c *Client) fetchClientErrorsByServer(ctx context.Context, namespace, windo
 		{"messaging_client_operation_duration_seconds_count", `error_type!=""`, nonRPCBy},
 	}
 
-	rawTotals := FetchParallel(
+	rawTotals, totalErrs := fetchParallelWithErrors(
 		func() (json.RawMessage, error) {
 			return c.Query(ctx, fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q}[%s]))%s`, namespace, window, rpcBy))
 		},
@@ -305,6 +341,11 @@ func (c *Client) fetchClientErrorsByServer(ctx context.Context, namespace, windo
 			return c.Query(ctx, fmt.Sprintf(`sum(rate({__name__=~"db_client_operation_duration_seconds_count|messaging_client_operation_duration_seconds_count",k8s_namespace_name=%q}[%s]))%s`, namespace, window, nonRPCBy))
 		},
 	)
+	for _, err := range totalErrs {
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	targetTotals := make(map[string]float64)
 	targetMeta := make(map[string]map[string]string)
@@ -365,7 +406,7 @@ func (c *Client) FetchEdgeTelemetry(ctx context.Context, namespace, window strin
 	httpCliQ := fmt.Sprintf(`sum(rate(http_client_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, http_route, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
 	rpcCliQ := fmt.Sprintf(`sum(rate(rpc_client_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name, rpc_method)`, namespace, window)
 	inFlowQ := fmt.Sprintf(`sum(rate(obi_network_flow_bytes_total{k8s_dst_namespace=%q}[%s])) by (k8s_src_owner_name, k8s_dst_owner_name, k8s_src_namespace, k8s_dst_namespace, direction)`, namespace, window)
-	outFlowQ := fmt.Sprintf(`sum(rate(obi_network_flow_bytes_total{k8s_src_namespace=%q}[%s])) by (k8s_src_owner_name, k8s_dst_owner_name, k8s_src_namespace, k8s_dst_namespace, direction)`, namespace, window)
+	outFlowQ := fmt.Sprintf(`sum(rate(obi_network_flow_bytes_total{k8s_src_namespace=%q,k8s_dst_namespace!=%q}[%s])) by (k8s_src_owner_name, k8s_dst_owner_name, k8s_src_namespace, k8s_dst_namespace, direction)`, namespace, namespace, window)
 	dbRateQ := fmt.Sprintf(`sum(rate(db_client_operation_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
 	dbLatQ := fmt.Sprintf(`histogram_quantile(0.95, sum(rate(db_client_operation_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name))`, namespace, window)
 	rpcEdgeLatQ := fmt.Sprintf(`histogram_quantile(0.95, sum(rate(rpc_client_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name, rpc_method))`, namespace, window)
@@ -432,12 +473,13 @@ func (c *Client) FetchEndpointTelemetry(ctx context.Context, namespace, service,
 
 	var (
 		results  []json.RawMessage
+		errs     []error
 		rpcRates map[string]float64
 		rpcErrs  map[string]float64
 		wg       sync.WaitGroup
 	)
 	wg.Add(3)
-	go func() { defer wg.Done(); results = FetchParallel(queries...) }()
+	go func() { defer wg.Done(); results, errs = fetchParallelWithErrors(queries...) }()
 	go func() { defer wg.Done(); rpcRates = c.fetchEndpointRPCRates(ctx, namespace, service, window, knownServices) }()
 	go func() { defer wg.Done(); rpcErrs = c.fetchEndpointRPCErrors(ctx, namespace, service, window, knownServices) }()
 	wg.Wait()
@@ -458,6 +500,11 @@ func (c *Client) FetchEndpointTelemetry(ctx context.Context, namespace, service,
 			HTTP:     ParseMetricEntries(results[base]),
 			RPC:      ParseMetricEntries(results[base+1]),
 			DB:       ParseMetricEntries(results[base+2]),
+		}
+	}
+	for _, err := range errs {
+		if err != nil {
+			return out, err
 		}
 	}
 	return out, nil
@@ -582,25 +629,30 @@ func mergeEndpointRPCErrorRatios(srvTotRaw, srvErrRaw, cliTotRaw, cliErrRaw json
 }
 
 func (c *Client) FetchNamespaceEndpointMetrics(ctx context.Context, namespace, window string) (NamespaceEndpointTelemetry, error) {
-	httpRateQ := fmt.Sprintf(`sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name, http_route, http_request_method) or sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, http_route, http_request_method)`, namespace, window, namespace, window)
-	httpErrTot := fmt.Sprintf(`(sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name, http_route, http_request_method) or sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, http_route, http_request_method))`, namespace, window, namespace, window)
-	httpErrNum := fmt.Sprintf(`(sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q,http_response_status_code=~"5.."}[%s])) by (k8s_owner_name, http_route, http_request_method) or sum(rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q,http_response_status_code=~"5.."}[%s])) by (service_name, http_route, http_request_method))`, namespace, window, namespace, window)
-	rpcRateQ := fmt.Sprintf(`sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name, rpc_method) or sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, rpc_method)`, namespace, window, namespace, window)
-	rpcErrTot := fmt.Sprintf(`(sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (k8s_owner_name, rpc_method) or sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, rpc_method))`, namespace, window, namespace, window)
-	rpcErrNum := fmt.Sprintf(`(sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])) by (k8s_owner_name, rpc_method) or sum(rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])) by (service_name, rpc_method))`, namespace, window, namespace, window)
+	httpRateExpr := fmt.Sprintf(`rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q}[%s])`, namespace, window)
+	httpErrExpr := fmt.Sprintf(`rate(http_server_request_duration_seconds_count{k8s_namespace_name=%q,http_response_status_code=~"5.."}[%s])`, namespace, window)
+	rpcRateExpr := fmt.Sprintf(`rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q}[%s])`, namespace, window)
+	rpcErrExpr := fmt.Sprintf(`rate(rpc_server_call_duration_seconds_count{k8s_namespace_name=%q,rpc_response_status_code!="OK"}[%s])`, namespace, window)
+
+	httpRateQ := fmt.Sprintf(`sum(%s) by (service_name, http_route, http_request_method)`, normalizeServiceNamePromQL(httpRateExpr))
+	httpErrNum := fmt.Sprintf(`sum(%s) by (service_name, http_route, http_request_method)`, normalizeServiceNamePromQL(httpErrExpr))
+	rpcRateQ := fmt.Sprintf(`sum(%s) by (service_name, rpc_method)`, normalizeServiceNamePromQL(rpcRateExpr))
+	rpcErrNum := fmt.Sprintf(`sum(%s) by (service_name, rpc_method)`, normalizeServiceNamePromQL(rpcErrExpr))
 
 	quantiles := []string{"0.5", "0.95", "0.99"}
 	queries := make([]func() (json.RawMessage, error), 0, 4+len(quantiles)*2)
 	queries = append(queries,
 		func() (json.RawMessage, error) { return c.Query(ctx, httpRateQ) },
-		func() (json.RawMessage, error) { return c.Query(ctx, fmt.Sprintf(`(%s) / (%s)`, httpErrNum, httpErrTot)) },
+		func() (json.RawMessage, error) { return c.Query(ctx, fmt.Sprintf(`(%s) / (%s)`, httpErrNum, httpRateQ)) },
 		func() (json.RawMessage, error) { return c.Query(ctx, rpcRateQ) },
-		func() (json.RawMessage, error) { return c.Query(ctx, fmt.Sprintf(`(%s) / (%s)`, rpcErrNum, rpcErrTot)) },
+		func() (json.RawMessage, error) { return c.Query(ctx, fmt.Sprintf(`(%s) / (%s)`, rpcErrNum, rpcRateQ)) },
 	)
 	for _, q := range quantiles {
 		qVal := q
-		httpLatQ := fmt.Sprintf(`histogram_quantile(%s, sum(rate(http_server_request_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, k8s_owner_name, http_route, http_request_method)) or histogram_quantile(%s, sum(rate(http_server_request_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name, http_route, http_request_method))`, qVal, namespace, window, qVal, namespace, window)
-		rpcLatQ := fmt.Sprintf(`histogram_quantile(%s, sum(rate(rpc_server_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, k8s_owner_name, rpc_method)) or histogram_quantile(%s, sum(rate(rpc_server_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])) by (le, service_name, rpc_method))`, qVal, namespace, window, qVal, namespace, window)
+		httpBucket := fmt.Sprintf(`rate(http_server_request_duration_seconds_bucket{k8s_namespace_name=%q}[%s])`, namespace, window)
+		rpcBucket := fmt.Sprintf(`rate(rpc_server_call_duration_seconds_bucket{k8s_namespace_name=%q}[%s])`, namespace, window)
+		httpLatQ := fmt.Sprintf(`histogram_quantile(%s, sum(%s) by (le, service_name, http_route, http_request_method))`, qVal, normalizeServiceNamePromQL(httpBucket))
+		rpcLatQ := fmt.Sprintf(`histogram_quantile(%s, sum(%s) by (le, service_name, rpc_method))`, qVal, normalizeServiceNamePromQL(rpcBucket))
 		queries = append(queries,
 			func() (json.RawMessage, error) { return c.Query(ctx, httpLatQ) },
 			func() (json.RawMessage, error) { return c.Query(ctx, rpcLatQ) },
@@ -670,7 +722,9 @@ func (c *Client) FetchPodResources(ctx context.Context, namespace string) (PodRe
 func (c *Client) FetchClusterResources(ctx context.Context) (ClusterResources, error) {
 	results, errs := fetchParallelWithErrors(
 		func() (json.RawMessage, error) { return c.Query(ctx, `sum(rate(node_cpu_seconds_total{mode!="idle"}[2m]))`) },
-		func() (json.RawMessage, error) { return c.Query(ctx, `count(count by (cpu) (node_cpu_seconds_total))`) },
+		func() (json.RawMessage, error) {
+			return c.Query(ctx, `count(count by (instance, cpu) (node_cpu_seconds_total))`)
+		},
 		func() (json.RawMessage, error) { return c.Query(ctx, `sum(node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes)`) },
 		func() (json.RawMessage, error) { return c.Query(ctx, `sum(node_memory_MemTotal_bytes)`) },
 	)

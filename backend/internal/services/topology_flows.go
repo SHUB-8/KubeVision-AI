@@ -11,6 +11,13 @@ func (b *edgeBuilder) processFlows(entries []rawMetricEntry) {
 		if srcRaw == "" || dstRaw == "" || (srcRaw == dstRaw && (targetNS == "" || sourceNS == targetNS)) {
 			continue
 		}
+		if b.seenFlows != nil {
+			flowKey := srcRaw + "|" + dstRaw + "|" + r.Metric["k8s_src_namespace"] + "|" + r.Metric["k8s_dst_namespace"] + "|" + dir
+			if _, seen := b.seenFlows[flowKey]; seen {
+				continue
+			}
+			b.seenFlows[flowKey] = struct{}{}
+		}
 
 		// Filter out infrastructure agents outside the user's workload scope
 		if isSystemWorkload(srcRaw) && r.Metric["k8s_src_namespace"] != b.namespace {

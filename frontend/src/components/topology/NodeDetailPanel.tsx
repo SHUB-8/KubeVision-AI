@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { Endpoint } from '../../types/api';
@@ -13,6 +13,7 @@ import {
   Globe,
 } from 'lucide-react';
 import { LoadingSpinner } from '../common/LoadingSpinner';
+import { StatusBanner } from '../common/StatusBanner';
 import { formatBytesRate, formatErrorRate, formatMs, formatRate, languageLabel } from '../../lib/format';
 
 interface NodeDetailPanelProps {
@@ -60,6 +61,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   } = useApp();
   const [endpoints, setEndpoints] = useState<Endpoint[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const drawerRef = useRef<HTMLElement>(null);
 
   const isExternal = nodeType === 'external' || serviceName.includes('outgoing') || serviceName.startsWith('external:');
   const isCrossNamespace = nodeType === 'cross-namespace';
@@ -68,6 +70,24 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const currentKey = `${serviceName}:${targetNamespace}:${timeWindow}`;
   const loading = !skipEndpoints && loadedKey !== currentKey;
+
+  useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const drawer = drawerRef.current;
+    drawer?.focus();
+
+    return () => {
+      const active = document.activeElement;
+      if (
+        previouslyFocused &&
+        previouslyFocused.isConnected &&
+        (!active || active === document.body || (drawer && drawer.contains(active)))
+      ) {
+        previouslyFocused.focus();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -124,8 +144,10 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
 
   return (
     <aside
+      ref={drawerRef}
+      tabIndex={-1}
       aria-label={`Service details for ${serviceName}`}
-      className="kv-drawer-right absolute top-4 right-4 bottom-4 w-96 max-w-[calc(100vw-2rem)] bg-slate-900/95 border border-slate-700/80 rounded-md flex flex-col z-30 overflow-hidden"
+      className="kv-drawer-right absolute top-4 right-4 bottom-4 w-96 max-w-[calc(100vw-2rem)] bg-slate-900/95 border border-slate-700/80 rounded-md flex flex-col z-30 overflow-hidden focus:outline-none"
     >
       {/* Header */}
       <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-800/40">
@@ -151,9 +173,10 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
           </div>
         </div>
         <button
+          type="button"
           onClick={onClose}
           aria-label="Close service panel"
-          className="btn-press p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800"
+          className="btn-press min-w-[24px] min-h-[24px] p-1.5 text-slate-400 hover:text-slate-200 rounded-md hover:bg-slate-800"
         >
           <X className="w-4 h-4" />
         </button>
@@ -163,22 +186,28 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
       {!skipEndpoints && (
         <div className="grid grid-cols-3 gap-1 p-2 bg-slate-950/40 border-b border-slate-800/80 text-[11px] font-medium">
           <button
+            type="button"
             onClick={goToServices}
-            className="btn-press flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50"
+            aria-label={`Metrics for ${serviceName}`}
+            className="btn-press min-h-[24px] flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50"
           >
             <Activity className="w-3 h-3 text-cyan-400" />
             <span>Metrics</span>
           </button>
           <button
+            type="button"
             onClick={goToTraces}
-            className="btn-press flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50"
+            aria-label={`Traces for ${serviceName}`}
+            className="btn-press min-h-[24px] flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50"
           >
             <GitBranch className="w-3 h-3 text-cyan-400" />
             <span>Traces</span>
           </button>
           <button
+            type="button"
             onClick={goToLogs}
-            className="btn-press flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50"
+            aria-label={`Logs for ${serviceName}`}
+            className="btn-press min-h-[24px] flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-slate-800/70 hover:bg-cyan-500/15 text-slate-300 hover:text-cyan-300 border border-slate-700/50"
           >
             <Terminal className="w-3 h-3 text-cyan-400" />
             <span>Logs</span>
@@ -341,9 +370,12 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
             {loading ? (
               <LoadingSpinner message="Loading endpoints…" size="sm" />
             ) : error ? (
-              <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs">
+              <StatusBanner
+                variant="error"
+                className="p-3 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs"
+              >
                 {error}
-              </div>
+              </StatusBanner>
             ) : endpoints.length === 0 ? (
               <p className="text-xs text-slate-400 italic py-2">
                 {directionRole === 'client'
