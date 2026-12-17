@@ -7,10 +7,18 @@ import {
   Clock,
   ChevronDown,
   MoreHorizontal,
+  Calendar,
 } from 'lucide-react';
 import { HealthIndicator } from '../common/HealthIndicator';
 import { AccessibleCombobox } from '../common/AccessibleCombobox';
 import { IconButton } from '../common/IconButton';
+import {
+  MAX_CUSTOM_RANGE_MS,
+  formatDateTimeLocalInput,
+  parseDateTimeLocalInput,
+  shiftTimeRange,
+} from '../../lib/urlState';
+import { windowDurationMs } from '../../lib/logs';
 
 const TIME_WINDOWS = ['1m', '5m', '15m', '30m', '1h', '6h', '24h'];
 const REFRESH_INTERVALS = [
@@ -45,6 +53,8 @@ export const Header: React.FC = () => {
     setActiveNamespace,
     timeWindow,
     setTimeWindow,
+    customRange,
+    setCustomRange,
     refreshInterval,
     setRefreshInterval,
     refreshCount,
@@ -56,6 +66,14 @@ export const Header: React.FC = () => {
   const windowApplies = TIME_SCOPED_TABS.has(activeTab);
 
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [customBarOpen, setCustomBarOpen] = useState(false);
+  const [draftFrom, setDraftFrom] = useState(() =>
+    formatDateTimeLocalInput(customRange?.startMs ?? Date.now() - 3_600_000),
+  );
+  const [draftTo, setDraftTo] = useState(() =>
+    formatDateTimeLocalInput(customRange?.endMs ?? Date.now()),
+  );
+  const [rangeError, setRangeError] = useState<string | null>(null);
   const [nsInput, setNsInput] = useState('');
   const [nsError, setNsError] = useState<string | null>(null);
   const [showNsDropdown, setShowNsDropdown] = useState(false);
@@ -159,10 +177,62 @@ export const Header: React.FC = () => {
     nsTriggerRef.current?.focus();
   };
 
+  const openCustomBar = () => {
+    if (!windowApplies) return;
+    if (customRange === null && !customBarOpen) {
+      const now = Date.now();
+      const span = windowDurationMs(timeWindow);
+      setDraftFrom(formatDateTimeLocalInput(now - span));
+      setDraftTo(formatDateTimeLocalInput(now));
+      setRangeError(null);
+      setCustomBarOpen(true);
+      return;
+    }
+    if (customRange === null) {
+      setCustomBarOpen(false);
+      setRangeError(null);
+    } else {
+      setDraftFrom(formatDateTimeLocalInput(customRange.startMs));
+      setDraftTo(formatDateTimeLocalInput(customRange.endMs));
+      setCustomBarOpen((o) => !o);
+    }
+  };
+
+  const applyDraftRange = () => {
+    const startMs = parseDateTimeLocalInput(draftFrom);
+    const endMs = parseDateTimeLocalInput(draftTo);
+    if (startMs === null || endMs === null) {
+      setRangeError('Enter valid From and To timestamps.');
+      return;
+    }
+    if (endMs <= startMs) {
+      setRangeError('From must be earlier than To.');
+      return;
+    }
+    if (endMs - startMs > MAX_CUSTOM_RANGE_MS) {
+      setRangeError('Custom range cannot exceed 30 days.');
+      return;
+    }
+    setRangeError(null);
+    setCustomRange({ startMs, endMs });
+    setCustomBarOpen(true);
+  };
+
+  const shiftCustomOrDraft = (deltaMs: number) => {
+    const baseStart = customRange?.startMs ?? parseDateTimeLocalInput(draftFrom) ?? Date.now() - 3_600_000;
+    const baseEnd = customRange?.endMs ?? parseDateTimeLocalInput(draftTo) ?? Date.now();
+    const shifted = shiftTimeRange(baseStart, baseEnd, deltaMs);
+    setDraftFrom(formatDateTimeLocalInput(shifted.startMs));
+    setDraftTo(formatDateTimeLocalInput(shifted.endMs));
+    setRangeError(null);
+    setCustomRange(shifted);
+  };
+
   const k8sStatus = health?.k8s ? health.k8s.split(' ')[0] : undefined;
 
   return (
-    <header className="sticky top-0 z-40 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-slate-950 px-3 sm:px-4">
+    <div className="sticky top-0 z-40 shrink-0">
+    <header className="flex h-12 items-center justify-between gap-2 border-b border-slate-800 bg-slate-950 px-3 sm:px-4">
       {/* Telemetry store health */}
       <div className="hidden lg:flex items-center gap-4">
         <HealthIndicator name="Prometheus" status={health?.prometheus} compact />
@@ -263,13 +333,17 @@ export const Header: React.FC = () => {
             <button
               key={w}
               type="button"
-              onClick={() => setTimeWindow(w)}
+              onClick={() => {
+                setTimeWindow(w);
+                setCustomBarOpen(false);
+                setRangeError(null);
+              }}
               disabled={!windowApplies}
-              aria-pressed={timeWindow === w}
+              aria-pressed={customRange === null && timeWindow === w}
               className={`min-h-6 min-w-6 inline-flex items-center justify-center px-1.5 rounded-sm font-mono text-[11px] transition-colors ${
                 windowApplies ? 'cursor-pointer' : 'cursor-not-allowed'
               } ${
-                timeWindow === w
+                customRange === null && timeWindow === w
                   ? 'bg-slate-800 text-slate-100 font-medium ring-1 ring-inset ring-slate-600'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
@@ -277,6 +351,24 @@ export const Header: React.FC = () => {
               {w}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={openCustomBar}
+            disabled={!windowApplies}
+            aria-expanded={windowApplies && (customRange !== null || customBarOpen)}
+            aria-pressed={customRange !== null}
+            title="Pick a custom Start/End range"
+            className={`min-h-6 inline-flex items-center gap-1 px-1.5 rounded-sm font-mono text-[11px] transition-colors ${
+              windowApplies ? 'cursor-pointer' : 'cursor-not-allowed'
+            } ${
+              customRange !== null || (windowApplies && customBarOpen)
+                ? 'bg-cyan-500/15 text-cyan-200 font-medium ring-1 ring-inset ring-cyan-500/40'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Calendar className="w-3 h-3" aria-hidden="true" />
+            <span>Custom</span>
+          </button>
           {!windowApplies && (
             <span className="sr-only">
               Time window unavailable: this view shows live cluster state and has no time range.
@@ -351,13 +443,14 @@ export const Header: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setTimeWindow(w);
+                        setCustomBarOpen(false);
                         setShowCompactDrawer(false);
                         compactTriggerRef.current?.focus();
                       }}
                       disabled={!windowApplies}
-                      aria-pressed={timeWindow === w}
+                      aria-pressed={customRange === null && timeWindow === w}
                       className={`min-h-6 min-w-7 px-2 rounded-sm font-mono text-[11px] border ${
-                        timeWindow === w
+                        customRange === null && timeWindow === w
                           ? 'bg-slate-800 border-cyan-500/50 text-cyan-300 font-semibold'
                           : 'border-slate-700 text-slate-300 hover:text-white'
                       } disabled:opacity-40`}
@@ -381,6 +474,87 @@ export const Header: React.FC = () => {
         </span>
       </div>
     </header>
+
+    {windowApplies && (customRange !== null || customBarOpen) && (
+      <div
+        role="region"
+        aria-label="Custom time range controls"
+        className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/95 px-3 sm:px-4 py-1.5 text-xs font-mono"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-1.5 text-slate-400">
+            <span>From</span>
+            <input
+              type="datetime-local"
+              value={draftFrom}
+              onChange={(e) => {
+                setDraftFrom(e.target.value);
+                setRangeError(null);
+              }}
+              className="h-6 rounded border border-slate-700 bg-slate-950 px-2 text-[11px] text-slate-200 focus:border-cyan-500"
+            />
+          </label>
+          <label className="flex items-center gap-1.5 text-slate-400">
+            <span>To</span>
+            <input
+              type="datetime-local"
+              value={draftTo}
+              onChange={(e) => {
+                setDraftTo(e.target.value);
+                setRangeError(null);
+              }}
+              className="h-6 rounded border border-slate-700 bg-slate-950 px-2 text-[11px] text-slate-200 focus:border-cyan-500"
+            />
+          </label>
+          <div className="flex items-center gap-1" role="group" aria-label="Shift time range">
+            {[
+              { label: '-1h', delta: -3_600_000 },
+              { label: '-15m', delta: -900_000 },
+              { label: '+15m', delta: 900_000 },
+              { label: '+1h', delta: 3_600_000 },
+            ].map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => shiftCustomOrDraft(item.delta)}
+                className="min-h-6 px-2 rounded border border-slate-700 bg-slate-950 text-[11px] text-slate-300 hover:border-slate-500 hover:text-white cursor-pointer"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={applyDraftRange}
+            className="min-h-6 px-2.5 rounded border border-cyan-500/50 bg-cyan-500/15 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
+          >
+            Apply
+          </button>
+          {rangeError && (
+            <span className="text-[11px] text-rose-400">{rangeError}</span>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          {customRange !== null && (
+            <span className="text-[11px] text-amber-300">
+              Auto-refresh paused (custom range)
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setCustomRange(null);
+              setCustomBarOpen(false);
+              setRangeError(null);
+            }}
+            className="min-h-6 px-2 rounded border border-slate-700 bg-slate-950 text-[11px] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-200 cursor-pointer"
+          >
+            Return to live
+          </button>
+        </div>
+      </div>
+    )}
+    </div>
   );
 };
 

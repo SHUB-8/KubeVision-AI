@@ -44,3 +44,28 @@ func TestNoRouteServesSPAButNotAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveTelemetryEndpoints(t *testing.T) {
+	prom, loki, tempo, err := resolveTelemetryEndpoints("development", func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("development defaults failed: %v", err)
+	}
+	if prom != "http://localhost:9090" || loki != "http://localhost:3100" || tempo != "http://localhost:3200" {
+		t.Fatalf("unexpected development defaults: prom=%q loki=%q tempo=%q", prom, loki, tempo)
+	}
+
+	if _, _, _, err := resolveTelemetryEndpoints("production", func(string) string { return "" }); err == nil {
+		t.Fatal("expected error in production when telemetry URLs are missing")
+	}
+
+	prom, loki, tempo, err = resolveTelemetryEndpoints("production", func(k string) string {
+		return map[string]string{
+			"PROMETHEUS_URL": "http://prom.monitoring:9090",
+			"LOKI_URL":       "http://loki.monitoring:3100",
+			"TEMPO_URL":      "http://tempo.monitoring:3200",
+		}[k]
+	})
+	if err != nil || prom != "http://prom.monitoring:9090" {
+		t.Fatalf("explicit production endpoints failed: err=%v prom=%q", err, prom)
+	}
+}

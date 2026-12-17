@@ -7,6 +7,7 @@ import { StatusBadge } from '../common/StatusBadge';
 import { IconButton } from '../common/IconButton';
 import { ThresholdValue } from '../common/ThresholdValue';
 import { formatAge, formatCores, formatBytes } from '../../lib/format';
+import { classifyRatio, resolveThresholds, severityBarClass } from '../../lib/thresholds';
 
 interface PodDetailModalProps {
   pod: PodInfo;
@@ -15,10 +16,14 @@ interface PodDetailModalProps {
 
 export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) => {
   const { config, openLogs } = useApp();
-  const cpuWarn = config?.thresholds.cpuWarning ?? 0.7;
-  const cpuCrit = config?.thresholds.cpuCritical ?? 0.9;
-  const memWarn = config?.thresholds.memoryWarning ?? 0.7;
-  const memCrit = config?.thresholds.memoryCritical ?? 0.9;
+  const {
+    cpuWarning: cpuWarn,
+    cpuCritical: cpuCrit,
+    memoryWarning: memWarn,
+    memoryCritical: memCrit,
+  } = resolveThresholds(config?.thresholds);
+  const cpuSeverity = classifyRatio(pod.cpuUsageCores, pod.cpuLimitCores, cpuWarn, cpuCrit);
+  const memSeverity = classifyRatio(pod.memoryUsageBytes, pod.memoryLimitBytes, memWarn, memCrit);
   const dialogRef = useDialogFocus(onClose);
 
   const handleOpenLogs = () => {
@@ -130,15 +135,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
               <div className="flex justify-between items-center mb-1">
                 <span className="text-slate-400 text-[10px]">CPU Usage</span>
                 <ThresholdValue
-                  severity={
-                    pod.cpuLimitCores && pod.cpuUsageCores
-                      ? pod.cpuUsageCores / pod.cpuLimitCores > cpuCrit
-                        ? 'crit'
-                        : pod.cpuUsageCores / pod.cpuLimitCores > cpuWarn
-                          ? 'warn'
-                          : 'normal'
-                      : 'normal'
-                  }
+                  severity={cpuSeverity}
                   className="text-slate-200"
                 >
                   {formatCores(pod.cpuUsageCores)}
@@ -157,13 +154,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
                   className="w-full bg-slate-700/50 h-1.5 rounded-full overflow-hidden"
                 >
                   <div
-                    className={`h-full rounded-full transition-[width,background-color] duration-200 ease-[var(--ease-out)] ${
-                      pod.cpuUsageCores / pod.cpuLimitCores > cpuCrit
-                        ? 'bg-rose-500 kv-striped-error'
-                        : pod.cpuUsageCores / pod.cpuLimitCores > cpuWarn
-                          ? 'bg-amber-400'
-                          : 'bg-cyan-400'
-                    }`}
+                    className={`h-full rounded-full transition-[width,background-color] duration-200 ease-[var(--ease-out)] ${severityBarClass(cpuSeverity)}`}
                     style={{ width: `${Math.min(100, (pod.cpuUsageCores / pod.cpuLimitCores) * 100)}%` }}
                   />
                 </div>
@@ -174,15 +165,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
               <div className="flex justify-between items-center mb-1">
                 <span className="text-slate-400 text-[10px]">Memory (Working Set)</span>
                 <ThresholdValue
-                  severity={
-                    pod.memoryLimitBytes && pod.memoryUsageBytes
-                      ? pod.memoryUsageBytes / pod.memoryLimitBytes > memCrit
-                        ? 'crit'
-                        : pod.memoryUsageBytes / pod.memoryLimitBytes > memWarn
-                          ? 'warn'
-                          : 'normal'
-                      : 'normal'
-                  }
+                  severity={memSeverity}
                   className="text-slate-200"
                 >
                   {formatBytes(pod.memoryUsageBytes)}
@@ -201,13 +184,7 @@ export const PodDetailModal: React.FC<PodDetailModalProps> = ({ pod, onClose }) 
                   className="w-full bg-slate-700/50 h-1.5 rounded-full overflow-hidden"
                 >
                   <div
-                    className={`h-full rounded-full transition-[width,background-color] duration-200 ease-[var(--ease-out)] ${
-                      pod.memoryUsageBytes / pod.memoryLimitBytes > memCrit
-                        ? 'bg-rose-500 kv-striped-error'
-                        : pod.memoryUsageBytes / pod.memoryLimitBytes > memWarn
-                        ? 'bg-amber-400'
-                        : 'bg-emerald-400'
-                    }`}
+                    className={`h-full rounded-full transition-[width,background-color] duration-200 ease-[var(--ease-out)] ${severityBarClass(memSeverity, 'bg-emerald-400')}`}
                     style={{ width: `${Math.min(100, (pod.memoryUsageBytes / pod.memoryLimitBytes) * 100)}%` }}
                   />
                 </div>

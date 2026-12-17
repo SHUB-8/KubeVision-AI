@@ -1,6 +1,7 @@
 import React from 'react';
 import { Endpoint } from '../../types/api';
 import { formatErrorRate, formatMs, formatRate } from '../../lib/format';
+import { classifyThreshold, DEFAULT_THRESHOLDS, severityTextClass } from '../../lib/thresholds';
 import { ThresholdValue } from '../common/ThresholdValue';
 import { StatusBanner } from '../common/StatusBanner';
 
@@ -16,10 +17,10 @@ interface EndpointListProps {
 export const EndpointList: React.FC<EndpointListProps> = ({
   endpoints,
   loading,
-  errorWarningThreshold = 0.01,
-  errorCriticalThreshold = 0.05,
-  latencyWarningThreshold = 0.5,
-  latencyCriticalThreshold = 1.0,
+  errorWarningThreshold = DEFAULT_THRESHOLDS.errorRateWarning,
+  errorCriticalThreshold = DEFAULT_THRESHOLDS.errorRateCritical,
+  latencyWarningThreshold = DEFAULT_THRESHOLDS.latencyWarning,
+  latencyCriticalThreshold = DEFAULT_THRESHOLDS.latencyCritical,
 }) => {
   if (loading) {
     return (
@@ -53,10 +54,8 @@ export const EndpointList: React.FC<EndpointListProps> = ({
         </thead>
         <tbody className="divide-y divide-slate-800/60">
           {endpoints.map((ep, idx) => {
-            const hasErrors = ep.errorRate > errorWarningThreshold;
-            const isCritError = ep.errorRate > errorCriticalThreshold;
-            const isSlowP95 = ep.latencyP95 > latencyWarningThreshold;
-            const isCritP95 = ep.latencyP95 > latencyCriticalThreshold;
+            const errorSeverity = classifyThreshold(ep.errorRate, errorWarningThreshold, errorCriticalThreshold);
+            const p95Severity = classifyThreshold(ep.latencyP95, latencyWarningThreshold, latencyCriticalThreshold);
 
             return (
               <tr key={idx} className="hover:bg-slate-800/40 transition">
@@ -75,9 +74,9 @@ export const EndpointList: React.FC<EndpointListProps> = ({
                     <span className="text-slate-400">not measured</span>
                   )}
                 </td>
-                <td className={`p-3 text-right font-semibold ${ep.rate > 0 && isCritError ? 'text-rose-400' : ep.rate > 0 && hasErrors ? 'text-amber-400' : 'text-slate-400'}`}>
+                <td className={`p-3 text-right font-semibold ${ep.rate > 0 ? severityTextClass(errorSeverity, 'text-slate-400') : 'text-slate-400'}`}>
                   {ep.rate > 0 ? (
-                    <ThresholdValue severity={isCritError ? 'crit' : hasErrors ? 'warn' : 'normal'}>
+                    <ThresholdValue severity={errorSeverity}>
                       {formatErrorRate(ep.errorRate)}
                     </ThresholdValue>
                   ) : (
@@ -94,9 +93,9 @@ export const EndpointList: React.FC<EndpointListProps> = ({
                     <span className="text-slate-400">not measured</span>
                   )}
                 </td>
-                <td className={`p-3 text-right font-semibold ${isCritP95 ? 'text-rose-400' : isSlowP95 ? 'text-amber-400' : 'text-slate-200'}`}>
+                <td className={`p-3 text-right font-semibold ${severityTextClass(p95Severity)}`}>
                   {ep.latencyP95 > 0 ? (
-                    <ThresholdValue severity={isCritP95 ? 'crit' : isSlowP95 ? 'warn' : 'normal'}>
+                    <ThresholdValue severity={p95Severity}>
                       {formatMs(ep.latencyP95 * 1000)}
                     </ThresholdValue>
                   ) : (

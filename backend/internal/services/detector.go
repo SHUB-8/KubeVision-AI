@@ -1,10 +1,11 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -359,24 +360,24 @@ func statusRank(s string) int {
 }
 
 func sortIncidents(incidents []models.Incident) {
-	sort.SliceStable(incidents, func(i, j int) bool {
-		if si, sj := statusRank(incidents[i].Status), statusRank(incidents[j].Status); si != sj {
-			return si > sj
+	slices.SortStableFunc(incidents, func(a, b models.Incident) int {
+		if c := cmp.Compare(statusRank(b.Status), statusRank(a.Status)); c != 0 {
+			return c
 		}
-		if incidents[i].Status != "resolved" {
-			if vi, vj := severityRank(incidents[i].Severity), severityRank(incidents[j].Severity); vi != vj {
-				return vi > vj
+		if a.Status != "resolved" {
+			if c := cmp.Compare(severityRank(b.Severity), severityRank(a.Severity)); c != 0 {
+				return c
 			}
 		}
-		ti, errI := time.Parse(time.RFC3339, incidents[i].LastSeenAt)
-		tj, errJ := time.Parse(time.RFC3339, incidents[j].LastSeenAt)
+		ti, errI := time.Parse(time.RFC3339, a.LastSeenAt)
+		tj, errJ := time.Parse(time.RFC3339, b.LastSeenAt)
 		if errI == nil && errJ == nil && !ti.Equal(tj) {
-			return ti.After(tj)
+			return tj.Compare(ti)
 		}
-		if incidents[i].LastSeenAt != incidents[j].LastSeenAt {
-			return incidents[i].LastSeenAt > incidents[j].LastSeenAt
-		}
-		return incidents[i].ID < incidents[j].ID
+		return cmp.Or(
+			cmp.Compare(b.LastSeenAt, a.LastSeenAt),
+			cmp.Compare(a.ID, b.ID),
+		)
 	})
 }
 

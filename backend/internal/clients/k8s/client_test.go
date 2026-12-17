@@ -3,7 +3,9 @@ package k8s
 import (
 	"context"
 	"testing"
+	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -75,6 +77,13 @@ func TestDetectProtocolFromPort(t *testing.T) {
 	if got := DetectProtocolFromPort("redis", nil, 6379); got != "Redis (RESP)" {
 		t.Errorf("expected Redis (RESP), got %q", got)
 	}
+	if got := DetectProtocolFromPort("", nil, 9555); got != "TCP" {
+		t.Errorf("expected TCP by default for unannotated port 9555, got %q", got)
+	}
+	t.Setenv("EXTRA_GRPC_PORTS", "9555, 7070")
+	if got := DetectProtocolFromPort("", nil, 9555); got != "gRPC" {
+		t.Errorf("expected gRPC with EXTRA_GRPC_PORTS=9555, got %q", got)
+	}
 }
 
 func TestFilterUserNamespaces(t *testing.T) {
@@ -93,6 +102,11 @@ func TestFilterUserNamespaces(t *testing.T) {
 	kept := FilterUserNamespaces([]string{"monitoring", "boutique"}, "monitoring")
 	if len(kept) != 2 || kept[0] != "monitoring" {
 		t.Errorf("expected keep list to retain monitoring, got %v", kept)
+	}
+
+	t.Setenv("SYSTEM_NAMESPACES", "kube-system,infra")
+	if !IsSystemNamespace("infra") || IsSystemNamespace("monitoring") {
+		t.Errorf("expected SYSTEM_NAMESPACES override to apply cleanly")
 	}
 }
 
@@ -141,10 +155,70 @@ func TestGetNamespaceInventorySingleCachedFetch(t *testing.T) {
 	if _, err := client.GetServicePortProtocols(context.Background(), "boutique"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.GetPodIPs(context.Background(), "boutique"); err != nil {
+	if _, err := client.GetPods(context.Background(), "boutique"); err != nil {
 		t.Fatal(err)
 	}
 	if podLists != 1 || svcLists != 1 {
 		t.Fatalf("expected 1 pod list and 1 service list, got pods=%d svcs=%d", podLists, svcLists)
+	}
+}
+
+func TestGetDeploymentRolloutsAndPodImages(t *testing.T) {
+	t1 := metav1.NewTime(time.Unix(1_700_000_000, 0))
+	t2 := metav1.NewTime(time.Unix(1_700_000_600, 0))
+	cs := fake.NewClientset(
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "checkoutservice", Namespace: "boutique"},
+		},
+		&appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "checkoutservice-v1",
+				Namespace:         "boutique",
+				Annotations:       map[string]string{"deployment.kubernetes.io/revision": "1"},
+				CreationTimestamp: t1,
+				OwnerReferences:   []metav1.OwnerReference{{Kind: "Deployment", Name: "checkoutservice"}},
+			},
+			Spec: appsv1.ReplicaSetSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "repo/checkout:v1.0.0"}}},
+				},
+			},
+		},
+		&appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "checkoutservice-v2",
+				Namespace:         "boutique",
+				Annotations:       map[string]string{"deployment.kubernetes.io/revision": "2"},
+				CreationTimestamp: t2,
+				OwnerReferences:   []metav1.OwnerReference{{Kind: "Deployment", Name: "checkoutservice"}},
+			},
+			Spec: appsv1.ReplicaSetSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "repo/checkout:v1.0.1"}}},
+				},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "checkoutservice-v2-abc", Namespace: "boutique"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "server", Image: "repo/checkout:v1.0.1"}}},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+	)
+
+	client := NewClientWithClientset(cs, "k3s")
+	rollouts, err := client.GetDeploymentRollouts(context.Background(), "boutique", "checkoutservice")
+	if err != nil {
+		t.Fatalf("GetDeploymentRollouts: %v", err)
+	}
+	if len(rollouts) != 2 || rollouts[0].Revision != "2" || rollouts[0].Summary != "checkout:v1.0.0 -> checkout:v1.0.1" {
+		t.Fatalf("unexpected rollouts: %+v", rollouts)
+	}
+
+	pods, err := client.GetPods(context.Background(), "boutique")
+	if err != nil {
+		t.Fatalf("GetPods: %v", err)
+	}
+	if len(pods) != 1 || len(pods[0].Images) != 1 || pods[0].Images[0] != "repo/checkout:v1.0.1" {
+		t.Fatalf("expected pod image metadata, got %+v", pods)
 	}
 }

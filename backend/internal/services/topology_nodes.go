@@ -1,8 +1,10 @@
 package services
 
 import (
-	"github.com/kubevision/backend/models"
+	"os"
 	"strings"
+
+	"github.com/kubevision/backend/models"
 )
 
 func firstNonEmpty(values ...string) string {
@@ -67,31 +69,61 @@ func extractServiceFromAddress(addr string) string {
 	return addr
 }
 
+var (
+	defaultSystemWorkloads = []string{
+		"coredns", "kube-dns", "obi", "tempo", "prometheus", "loki", "fluent-bit", "opentelemetry-operator",
+	}
+	defaultDatabasePatterns = []string{
+		"redis", "postgres", "mysql", "mongo", "mariadb", "cassandra", "memcached", "database", "cache",
+	}
+	defaultTrafficGeneratorPatterns = []string{
+		"loadgenerator", "locust", "jmeter", "k6",
+	}
+)
+
+func envPatterns(envKey string, defaults []string) []string {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return defaults
+	}
+	out := make([]string, 0, 8)
+	for item := range strings.SplitSeq(raw, ",") {
+		if trimmed := strings.ToLower(strings.TrimSpace(item)); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return defaults
+	}
+	return out
+}
+
 func isSystemWorkload(name string) bool {
-	switch name {
-	case "coredns", "kube-dns", "obi", "tempo", "prometheus", "loki", "fluent-bit", "opentelemetry-operator":
-		return true
+	lower := strings.ToLower(name)
+	for _, pat := range envPatterns("SYSTEM_WORKLOADS", defaultSystemWorkloads) {
+		if lower == pat {
+			return true
+		}
 	}
 	return false
 }
 
 func isDatabaseOrCache(name string) bool {
 	lower := strings.ToLower(name)
-	return strings.Contains(lower, "redis") ||
-		strings.Contains(lower, "postgres") ||
-		strings.Contains(lower, "mysql") ||
-		strings.Contains(lower, "mongo") ||
-		strings.Contains(lower, "mariadb") ||
-		strings.Contains(lower, "cassandra") ||
-		strings.Contains(lower, "memcached") ||
-		strings.Contains(lower, "database") ||
-		strings.Contains(lower, "cache")
+	for _, pat := range envPatterns("DATABASE_PATTERNS", defaultDatabasePatterns) {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 func isTrafficGenerator(name string) bool {
 	lower := strings.ToLower(name)
-	return strings.Contains(lower, "loadgenerator") ||
-		strings.Contains(lower, "locust") ||
-		strings.Contains(lower, "jmeter") ||
-		strings.Contains(lower, "k6")
+	for _, pat := range envPatterns("TRAFFIC_GENERATOR_PATTERNS", defaultTrafficGeneratorPatterns) {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
 }

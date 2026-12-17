@@ -1,34 +1,75 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useApp } from '../../context/useApp';
 import { api, isAbortError } from '../../services/api';
 import { LogEntry, LogVolumeBucket } from '../../types/api';
 import { LogEntryRow } from './LogEntryRow';
-import { FilterCombobox, ComboboxOption } from './FilterCombobox';
+import { AccessibleCombobox, ComboboxOption } from '../common/AccessibleCombobox';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
 import { ToggleButton, ToggleGroup } from '../common/ToggleButton';
 import { IconButton } from '../common/IconButton';
 import { StatusBanner } from '../common/StatusBanner';
 import { formatErrorRate } from '../../lib/format';
-import { windowDurationMs, toUnixNanos } from '../../lib/logs';
+import {
+  CALLER_FAILURE_LOGQL_FILTER,
+  LogSeverity,
+  NormalizedLogGroup,
+  buildStrictIdentifierRegex,
+  classifyLogLevel,
+  formatLogsAsCsv,
+  formatLogsAsJson,
+  formatLogsAsText,
+  groupLogEntriesByPattern,
+  matchesSuspiciousLog,
+  toUnixNanos,
+  windowDurationMs,
+} from '../../lib/logs';
+import { DEFAULT_FAILURE_KEYWORD, LOG_KEYWORD_PRESETS, SUSPICIOUS_LOG_PATTERN } from '../../lib/logPatterns';
+import { usePolledResource } from '../../hooks/usePolledResource';
+import { useUrlQueryState } from '../../hooks/useUrlQueryState';
+import { toEpochSecondsRange } from '../../lib/urlState';
 import {
   Search,
   Server,
   RefreshCw,
   Code2,
   Trash2,
+  Download,
+  Pause,
+  Play,
+  RotateCcw,
+  Radio,
+  Layers,
+  ChevronRight,
+  ChevronDown,
 } from 'lucide-react';
 
 const RECENT_KEYWORDS_KEY = 'kubevision.logs.recentKeywords';
 const MAX_RECENT_KEYWORDS = 5;
+const MAX_UPSTREAM_CALLERS = 5;
+const CALLER_FALLBACK_FETCH_LIMIT = 250;
 const DNS_SUBDOMAIN_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
+const SEVERITY_LEVELS: readonly LogSeverity[] = ['ERROR', 'WARN', 'INFO', 'DEBUG'] as const;
 
-const KEYWORD_PRESETS: ComboboxOption[] = [
-  { group: 'Presets', value: 'error|fatal|panic|exception', label: 'Errors & panics' },
-  { group: 'Presets', value: 'warn|warning', label: 'Warnings' },
-  { group: 'Presets', value: 'timeout|deadline', label: 'Timeouts' },
-  { group: 'Presets', value: 'refused|unavailable|reset', label: 'Connection failures' },
-];
+function parseNanoTimestamp(ts: string): bigint | null {
+  try {
+    return /^\d+$/.test(ts) ? BigInt(ts) : null;
+  } catch {
+    return null;
+  }
+}
+
+function downloadBlob(content: string, filename: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 
 const readRecentKeywords = (): string[] => {
   try {
@@ -49,6 +90,7 @@ export const LogsView: React.FC = () => {
     activeNamespace,
     refreshCount,
     timeWindow,
+    customRange,
     config,
     selectedService,
     logSeed,
@@ -57,23 +99,76 @@ export const LogsView: React.FC = () => {
   } = useApp();
   const showK8sMetadata = config?.display.showK8sMetadata ?? true;
 
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [urlState, setUrlState] = useUrlQueryState<{
+    pod: string;
+    q: string;
+    limit: number;
+    view: 'interleaved' | 'byPod';
+    raw: boolean;
+    dedupe: boolean;
+    lvl: LogSeverity[];
+  }>({
+    pod: { defaultValue: '', parse: (v) => v ?? '', serialize: (v) => v || null },
+    q: { defaultValue: '', parse: (v) => v ?? '', serialize: (v) => v || null },
+    limit: {
+      defaultValue: 100,
+      parse: (v) => {
+        const n = Number(v);
+        return [50, 100, 250, 500].includes(n) ? n : 100;
+      },
+      serialize: (v) => (v !== 100 ? String(v) : null),
+    },
+    view: {
+      defaultValue: 'interleaved',
+      parse: (v) => (v === 'byPod' ? 'byPod' : 'interleaved'),
+      serialize: (v) => (v === 'byPod' ? 'byPod' : null),
+    },
+    raw: {
+      defaultValue: false,
+      parse: (v) => v === '1' || v === 'true',
+      serialize: (v) => (v ? '1' : null),
+    },
+    dedupe: {
+      defaultValue: false,
+      parse: (v) => v === '1' || v === 'true',
+      serialize: (v) => (v ? '1' : null),
+    },
+    lvl: {
+      defaultValue: [],
+      parse: (v) =>
+        (v ?? '')
+          .split(',')
+          .filter((item): item is LogSeverity => (SEVERITY_LEVELS as readonly string[]).includes(item)),
+      serialize: (v) => (v.length > 0 ? v.join(',') : null),
+    },
+  });
+
   const [logVolume, setLogVolume] = useState<(LogVolumeBucket[] & { stepSec?: number })>([]);
   const [volumeError, setVolumeError] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
 
-  const [podQuery, setPodQuery] = useState<string>(selectedService || '');
-  const [filterText, setFilterText] = useState<string>('');
-  const [limit, setLimit] = useState<number>(100);
-  const [rawMode, setRawMode] = useState<boolean>(false);
-  const [viewMode, setViewMode] = useState<'interleaved' | 'byPod'>('interleaved');
+  const [podQuery, setPodQuery] = useState<string>(() => logSeed?.pod ?? selectedService ?? urlState.pod);
+  const [filterText, setFilterText] = useState<string>(() => logSeed?.keyword ?? urlState.q);
+  const limit = urlState.limit;
+  const rawMode = urlState.raw;
+  const dedupePatterns = urlState.dedupe;
+  const viewMode = urlState.view;
+  const selectedLevels = useMemo(() => new Set<LogSeverity>(urlState.lvl), [urlState.lvl]);
   const [bucketErrorFilterActive, setBucketErrorFilterActive] = useState<boolean>(false);
+  const [includeCallers, setIncludeCallers] = useState<boolean>(false);
+  const [upstreamCallers, setUpstreamCallers] = useState<string[]>([]);
+  const [topologyIdentifiers, setTopologyIdentifiers] = useState<string[]>([]);
+  const [callerPivotActive, setCallerPivotActive] = useState<boolean>(() => Boolean(logSeed?.callerPivot));
+  const [seedIdentifiers, setSeedIdentifiers] = useState<string[]>(() => logSeed?.callerIdentifiers ?? []);
+  const [expandedGroupKeys, setExpandedGroupKeys] = useState<Set<string>>(() => new Set());
+  const [clearedAtNs, setClearedAtNs] = useState<string | null>(null);
+  const [liveTail, setLiveTail] = useState<boolean>(false);
+  const [tailPaused, setTailPaused] = useState<boolean>(false);
+  const [showExportMenu, setShowExportMenu] = useState<boolean>(false);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
 
   // A keyword seeded by a cross-view pivot ("view error logs") can legitimately
   // match nothing: most services never log transport-level failures. Track that
-  // provenance so an empty result falls back to the unfiltered stream instead of
-  // reporting "no logs" while the service is clearly emitting.
+  // provenance so an empty result falls back cleanly instead of lying.
   const [seedFilter, setSeedFilter] = useState<string | null>(null);
   // Time range seeded by a trace/event pivot or volume bucket click; null means "use the live header window".
   const [seededRange, setSeededRange] = useState<{
@@ -84,6 +179,12 @@ export const LogsView: React.FC = () => {
     bucketErrors?: number;
   } | null>(null);
   const [filterFallback, setFilterFallback] = useState<{ keyword: string; count: number } | null>(null);
+  const [callerFallback, setCallerFallback] = useState<{
+    service: string;
+    callers: string[];
+    count: number;
+    mode: 'strict' | 'prose';
+  } | null>(null);
 
   // One-shot seed: a cross-view navigation (e.g. topology "Error logs") may
   // preset the keyword filter. Apply once, then clear so a later manual edit
@@ -93,9 +194,17 @@ export const LogsView: React.FC = () => {
       setFilterText(logSeed.keyword);
       setSeedFilter(logSeed.keyword || null);
       setFilterFallback(null);
+      setUrlState({ q: logSeed.keyword });
     }
     if (logSeed?.pod !== undefined) {
       setPodQuery(logSeed.pod);
+      setUrlState({ pod: logSeed.pod });
+    }
+    if (logSeed?.callerPivot !== undefined) {
+      setCallerPivotActive(Boolean(logSeed.callerPivot));
+    }
+    if (logSeed?.callerIdentifiers !== undefined) {
+      setSeedIdentifiers(logSeed.callerIdentifiers);
     }
     if (logSeed?.fromNs !== undefined && logSeed?.toNs !== undefined) {
       setSeededRange({
@@ -107,17 +216,13 @@ export const LogsView: React.FC = () => {
     if (logSeed) {
       setLogSeed(null);
     }
-  }, [logSeed, setLogSeed]);
+  }, [logSeed, setLogSeed, setUrlState]);
 
   // Debounced copies: typing in either input must not fire one backend query
   // per keystroke.
   const [debouncedPod, setDebouncedPod] = useState(podQuery);
   const [debouncedFilter, setDebouncedFilter] = useState(filterText);
 
-  const logContainerRef = useRef<HTMLDivElement>(null);
-  const requestSeq = useRef(0);
-  const fetchAbortRef = useRef<AbortController | null>(null);
-  const isFirstRender = useRef(true);
   const initialNavResetRef = useRef(navResetCount);
 
   const resetBucketSelection = () => {
@@ -137,101 +242,33 @@ export const LogsView: React.FC = () => {
     setDebouncedFilter('');
     setSeedFilter(null);
     setFilterFallback(null);
+    setCallerFallback(null);
+    setCallerPivotActive(false);
+    setSeedIdentifiers([]);
+    setExpandedGroupKeys(new Set());
     setSeededRange(null);
     setBucketErrorFilterActive(false);
-  }, [navResetCount]);
+    setIncludeCallers(false);
+    setClearedAtNs(null);
+    setLiveTail(false);
+    setUrlState({ pod: '', q: '', limit: 100, view: 'interleaved', raw: false, dedupe: false, lvl: [] });
+  }, [navResetCount, setUrlState]);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedPod(podQuery), 300);
+    const t = setTimeout(() => {
+      setDebouncedPod(podQuery);
+      setUrlState({ pod: podQuery });
+    }, 300);
     return () => clearTimeout(t);
-  }, [podQuery]);
+  }, [podQuery, setUrlState]);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedFilter(filterText), 300);
+    const t = setTimeout(() => {
+      setDebouncedFilter(filterText);
+      setUrlState({ q: filterText });
+    }, 300);
     return () => clearTimeout(t);
-  }, [filterText]);
-
-  const fetchLogs = async (background = false) => {
-    fetchAbortRef.current?.abort();
-    const controller = new AbortController();
-    fetchAbortRef.current = controller;
-
-    if (!background) setLoading(true);
-    setError(null);
-    const seq = ++requestSeq.current;
-    // Bounds are computed per request so a refetch covers the window ending now.
-    const endMs = Date.now();
-    const start = seededRange
-      ? String(Math.floor(seededRange.fromNs))
-      : toUnixNanos(endMs - windowDurationMs(timeWindow));
-    const end = seededRange ? String(Math.floor(seededRange.toNs)) : toUnixNanos(endMs);
-    try {
-      // Keep the full timeWindow histogram intact when zooming into a clicked
-      // bucket so the user can see which bar is active, keep seeing error spikes,
-      // and click another bar or jump back at any time.
-      if (!seededRange?.bucketTs) {
-        setVolumeError(null);
-        api.getLogVolume(
-          {
-            namespace: activeNamespace,
-            service: debouncedPod || undefined,
-            ...(seededRange
-              ? {
-                  start: Math.floor(seededRange.fromNs / 1e9),
-                  end: Math.ceil(seededRange.toNs / 1e9),
-                }
-              : { window: timeWindow }),
-          },
-          controller.signal
-        ).then((vol) => {
-          if (seq === requestSeq.current && !controller.signal.aborted) setLogVolume(vol);
-        }).catch((err: unknown) => {
-          if (seq === requestSeq.current && !controller.signal.aborted && !isAbortError(err)) {
-            setVolumeError(err instanceof Error ? err.message : 'Failed to load log volume');
-          }
-        });
-      }
-
-      const data = await api.getLogs(
-        {
-          namespace: activeNamespace,
-          pod: debouncedPod || undefined,
-          filter: debouncedFilter || undefined,
-          limit,
-          start,
-          end,
-        },
-        controller.signal
-      );
-      if (seq !== requestSeq.current || controller.signal.aborted) return;
-      if (data.length === 0 && debouncedFilter && seedFilter && debouncedFilter === seedFilter) {
-        const unfiltered = await api.getLogs(
-          {
-            namespace: activeNamespace,
-            pod: debouncedPod || undefined,
-            limit,
-            start,
-            end,
-          },
-          controller.signal
-        );
-        if (seq !== requestSeq.current || controller.signal.aborted) return;
-        if (unfiltered.length > 0) {
-          setLogs(unfiltered);
-          setFilterFallback({ keyword: debouncedFilter, count: unfiltered.length });
-          setSeedFilter(null);
-          return;
-        }
-      }
-      setFilterFallback(null);
-      setLogs(data);
-    } catch (err: any) {
-      if (seq !== requestSeq.current || controller.signal.aborted || isAbortError(err)) return;
-      setError(err.message);
-    } finally {
-      if (seq === requestSeq.current && !controller.signal.aborted) setLoading(false);
-    }
-  };
+  }, [filterText, setUrlState]);
 
   useEffect(() => {
     if (!selectedService || logSeed?.pod) return;
@@ -240,23 +277,314 @@ export const LogsView: React.FC = () => {
 
   useEffect(() => {
     setSeededRange((prev) => (prev?.bucketTs ? null : prev));
-  }, [timeWindow, activeNamespace]);
-
-  // Query changes reload visibly; the auto-refresh tick refetches in the
-  // background so the open view never blanks out or loses scroll position.
-  useEffect(() => {
-    fetchLogs();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeNamespace, debouncedPod, debouncedFilter, limit, timeWindow, seededRange]);
+  }, [timeWindow, customRange, activeNamespace]);
 
   useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
+    if (!showExportMenu) return;
+    const onOutside = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setShowExportMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [showExportMenu]);
+
+  const callerKey = includeCallers ? upstreamCallers.join(',') : '';
+
+  const { data: logs, setData: setLogs, loading, error, reload: fetchLogs } = usePolledResource<LogEntry[]>(
+    async (signal) => {
+      // Bounds are computed per request so a refetch covers the window ending now.
+      const endMs = customRange ? customRange.endMs : Date.now();
+      const startMs = customRange ? customRange.startMs : endMs - windowDurationMs(timeWindow);
+      const start = seededRange
+        ? String(Math.floor(seededRange.fromNs))
+        : toUnixNanos(startMs);
+      const end = seededRange ? String(Math.floor(seededRange.toNs)) : toUnixNanos(endMs);
+
+      // Keep the full timeWindow histogram intact when zooming into a clicked
+      // bucket so the user can see which bar is active, keep seeing error spikes,
+      // and click another bar or jump back at any time.
+      if (!seededRange?.bucketTs) {
+        setVolumeError(null);
+        const epochBounds = toEpochSecondsRange(customRange);
+        void api.getLogVolume(
+          {
+            namespace: activeNamespace,
+            service: debouncedPod || undefined,
+            ...(seededRange
+              ? {
+                  start: Math.floor(seededRange.fromNs / 1e9),
+                  end: Math.ceil(seededRange.toNs / 1e9),
+                }
+              : epochBounds.start !== undefined && epochBounds.end !== undefined
+                ? epochBounds
+                : { window: timeWindow }),
+          },
+          signal,
+        ).then((vol) => {
+          if (!signal.aborted) setLogVolume(vol);
+        }).catch((err: unknown) => {
+          if (!signal.aborted && !isAbortError(err)) {
+            setVolumeError(err instanceof Error ? err.message : 'Failed to load log volume');
+          }
+        });
+      }
+
+      const callerExtras = includeCallers && upstreamCallers.length > 0 ? upstreamCallers : undefined;
+      const data = await api.getLogs(
+        {
+          namespace: activeNamespace,
+          pod: debouncedPod || undefined,
+          extraPods: callerExtras,
+          filter: debouncedFilter || undefined,
+          limit,
+          start,
+          end,
+        },
+        signal,
+      );
+      if (signal.aborted) return [];
+
+      // Explicit caller-error fallback: runs ONLY when invoked from an error/edge pivot
+      // or explicit CTA (never on arbitrary free-text 0-hit searches).
+      const isExplicitCallerEligible =
+        callerPivotActive || (seedFilter !== null && debouncedFilter === DEFAULT_FAILURE_KEYWORD);
+      if (data.length === 0 && debouncedPod && isExplicitCallerEligible) {
+        let callersToProbe = upstreamCallers;
+        let edgeIdentifiers = topologyIdentifiers;
+        if (callersToProbe.length === 0) {
+          try {
+            const topo = await api.getTopology(
+              activeNamespace,
+              timeWindow,
+              signal,
+              toEpochSecondsRange(customRange),
+            );
+            const serviceIds = new Set(
+              (topo.nodes ?? []).filter((n) => n.type === 'service').map((n) => n.id),
+            );
+            const targetService =
+              podCatalog.services.find((s) => debouncedPod === s || debouncedPod.startsWith(`${s}-`)) ||
+              (serviceIds.has(debouncedPod) ? debouncedPod : '');
+            if (targetService) {
+              const incomingEdges = (topo.edges ?? [])
+                .filter(
+                  (e) =>
+                    e.target === targetService &&
+                    e.source !== targetService &&
+                    serviceIds.has(e.source),
+                )
+                .sort(
+                  (a, b) =>
+                    (b.errorRate ?? 0) - (a.errorRate ?? 0) ||
+                    (b.rate ?? 0) - (a.rate ?? 0),
+                )
+                .slice(0, MAX_UPSTREAM_CALLERS);
+              callersToProbe = Array.from(new Set(incomingEdges.map((e) => e.source)));
+              edgeIdentifiers = Array.from(
+                new Set(
+                  incomingEdges.flatMap((e) => [
+                    ...(e.rpcServices ?? []),
+                    ...(e.serverAddresses ?? []),
+                  ]),
+                ),
+              );
+              if (!signal.aborted && callersToProbe.length > 0) {
+                setUpstreamCallers(callersToProbe);
+                setTopologyIdentifiers(edgeIdentifiers);
+              }
+            }
+          } catch {
+            // Fall through cleanly if topology lookup is unavailable.
+          }
+        }
+
+        if (!signal.aborted && callersToProbe.length > 0) {
+          const probeLimit = Math.max(limit, CALLER_FALLBACK_FETCH_LIMIT);
+          const resolvedService =
+            podCatalog.services.find((s) => debouncedPod === s || debouncedPod.startsWith(`${s}-`)) ||
+            debouncedPod;
+          const strictRegex = buildStrictIdentifierRegex([
+            resolvedService,
+            ...seedIdentifiers,
+            ...edgeIdentifiers,
+          ]);
+
+          // Stage 1: strict verbatim identifiers pushed into Loki LogQL |~.
+          if (strictRegex) {
+            const strictRows = await api.getLogs(
+              {
+                namespace: activeNamespace,
+                extraPods: callersToProbe,
+                filter: strictRegex,
+                limit: probeLimit,
+                start,
+                end,
+              },
+              signal,
+            );
+            if (signal.aborted) return [];
+            const suspiciousStrict = strictRows.filter((entry) =>
+              matchesSuspiciousLog(entry.line, SUSPICIOUS_LOG_PATTERN),
+            );
+            const matchedStrict =
+              suspiciousStrict.length > 0 ? suspiciousStrict : strictRows;
+            if (matchedStrict.length > 0) {
+              setFilterFallback(null);
+              setCallerFallback({
+                service: resolvedService,
+                callers: callersToProbe,
+                count: matchedStrict.length,
+                mode: 'strict',
+              });
+              return matchedStrict;
+            }
+          }
+
+          // Stage 2: strict IDs missed (prose-only caller logs) -> fetch caller ERROR/WARN lines + enable pattern grouping.
+          const proseRows = await api.getLogs(
+            {
+              namespace: activeNamespace,
+              extraPods: callersToProbe,
+              filter: CALLER_FAILURE_LOGQL_FILTER,
+              limit: probeLimit,
+              start,
+              end,
+            },
+            signal,
+          );
+          if (signal.aborted) return [];
+          const suspiciousProse = proseRows.filter((entry) =>
+            matchesSuspiciousLog(entry.line, SUSPICIOUS_LOG_PATTERN),
+          );
+          if (suspiciousProse.length > 0) {
+            setFilterFallback(null);
+            setUrlState({ dedupe: true });
+            setCallerFallback({
+              service: resolvedService,
+              callers: callersToProbe,
+              count: suspiciousProse.length,
+              mode: 'prose',
+            });
+            return suspiciousProse;
+          }
+        }
+
+        if (seedFilter && debouncedFilter === seedFilter) {
+          const unfiltered = await api.getLogs(
+            {
+              namespace: activeNamespace,
+              pod: debouncedPod || undefined,
+              extraPods: callerExtras,
+              limit,
+              start,
+              end,
+            },
+            signal,
+          );
+          if (signal.aborted) return [];
+          if (unfiltered.length > 0) {
+            setCallerFallback(null);
+            setFilterFallback({ keyword: debouncedFilter, count: unfiltered.length });
+            setSeedFilter(null);
+            return unfiltered;
+          }
+        }
+      }
+      setCallerFallback(null);
+      setFilterFallback(null);
+      return data;
+    },
+    {
+      initialData: [],
+      refreshCount: liveTail && !tailPaused ? 0 : refreshCount,
+      deps: [
+        activeNamespace,
+        debouncedPod,
+        debouncedFilter,
+        limit,
+        timeWindow,
+        customRange,
+        seededRange,
+        callerKey,
+        callerPivotActive,
+      ],
+    },
+  );
+
+  // Incremental 2s Live tail polling while enabled, visible, and on a live window.
+  const latestTimestampRef = useRef<string | null>(null);
+  useEffect(() => {
+    let maxNs: bigint | null = null;
+    for (const entry of logs) {
+      const parsed = parseNanoTimestamp(entry.timestamp);
+      if (parsed !== null && (maxNs === null || parsed > maxNs)) {
+        maxNs = parsed;
+      }
     }
-    fetchLogs(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshCount]);
+    latestTimestampRef.current = maxNs !== null ? maxNs.toString() : null;
+  }, [logs]);
+
+  useEffect(() => {
+    const canTail = liveTail && !tailPaused && customRange === null && seededRange === null;
+    if (!canTail) return;
+
+    const controller = new AbortController();
+    const tick = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const anchor = parseNanoTimestamp(latestTimestampRef.current ?? '');
+      const start =
+        anchor !== null
+          ? (anchor + 1n).toString()
+          : toUnixNanos(Date.now() - 10_000);
+      const end = toUnixNanos(Date.now());
+      try {
+        const callerExtras = includeCallers && upstreamCallers.length > 0 ? upstreamCallers : undefined;
+        const fresh = await api.getLogs(
+          {
+            namespace: activeNamespace,
+            pod: debouncedPod || undefined,
+            extraPods: callerExtras,
+            filter: debouncedFilter || undefined,
+            limit,
+            start,
+            end,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || fresh.length === 0) return;
+        setLogs((prev) => {
+          const seen = new Set(prev.map((e) => `${e.timestamp}\0${e.stream}\0${e.line}`));
+          const merged = [...fresh.filter((e) => !seen.has(`${e.timestamp}\0${e.stream}\0${e.line}`)), ...prev];
+          merged.sort((a, b) => Number(b.timestamp) - Number(a.timestamp));
+          return merged.slice(0, limit);
+        });
+      } catch {
+        // Ignore transient tail poll failures so existing log buffer stays intact.
+      }
+    };
+
+    const interval = setInterval(() => {
+      void tick();
+    }, 2000);
+    return () => {
+      clearInterval(interval);
+      controller.abort();
+    };
+  }, [
+    liveTail,
+    tailPaused,
+    customRange,
+    seededRange,
+    activeNamespace,
+    debouncedPod,
+    debouncedFilter,
+    limit,
+    includeCallers,
+    upstreamCallers,
+    setLogs,
+  ]);
 
   const [podCatalog, setPodCatalog] = useState<{ services: string[]; pods: string[] }>({
     services: [],
@@ -267,6 +595,8 @@ export const LogsView: React.FC = () => {
   const resetFilterState = () => {
     setSeedFilter(null);
     setFilterFallback(null);
+    setCallerFallback(null);
+    setCallerPivotActive(false);
     setBucketErrorFilterActive(false);
   };
 
@@ -279,14 +609,84 @@ export const LogsView: React.FC = () => {
   const applyPodNow = (value: string) => {
     setPodQuery(value);
     setDebouncedPod(value);
+    setCallerPivotActive(false);
+    setSeedIdentifiers([]);
+    if (!value) setIncludeCallers(false);
   };
+
+  useEffect(() => {
+    const trimmed = debouncedPod.trim();
+    if (!trimmed) {
+      setUpstreamCallers([]);
+      setTopologyIdentifiers([]);
+      setIncludeCallers(false);
+      return;
+    }
+    const controller = new AbortController();
+    api
+      .getTopology(activeNamespace, timeWindow, controller.signal, toEpochSecondsRange(customRange))
+      .then((topo) => {
+        if (controller.signal.aborted) return;
+        const serviceIds = new Set(
+          (topo.nodes ?? [])
+            .filter((n) => n.type === 'service')
+            .map((n) => n.id),
+        );
+        const candidates = Array.from(serviceIds);
+        for (const s of podCatalog.services) {
+          if (!serviceIds.has(s)) candidates.push(s);
+        }
+        const targetService = candidates.find(
+          (s) => trimmed === s || trimmed.startsWith(`${s}-`),
+        );
+        if (!targetService) {
+          setUpstreamCallers([]);
+          setTopologyIdentifiers([]);
+          return;
+        }
+        const incomingEdges = (topo.edges ?? [])
+          .filter(
+            (e) =>
+              e.target === targetService &&
+              e.source !== targetService &&
+              serviceIds.has(e.source),
+          )
+          .sort(
+            (a, b) =>
+              (b.errorRate ?? 0) - (a.errorRate ?? 0) ||
+              (b.rate ?? 0) - (a.rate ?? 0),
+          )
+          .slice(0, MAX_UPSTREAM_CALLERS);
+        setUpstreamCallers(Array.from(new Set(incomingEdges.map((e) => e.source))));
+        setTopologyIdentifiers(
+          Array.from(
+            new Set(
+              incomingEdges.flatMap((e) => [
+                ...(e.rpcServices ?? []),
+                ...(e.serverAddresses ?? []),
+              ]),
+            ),
+          ),
+        );
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setUpstreamCallers([]);
+          setTopologyIdentifiers([]);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeNamespace, timeWindow, customRange, debouncedPod, podCatalog.services]);
 
   // Fetch namespace services and pods independently from the current log query so
   // selecting one pod never hides the remaining pods/services from the dropdown.
   useEffect(() => {
     let cancelled = false;
     Promise.allSettled([
-      api.getServices(activeNamespace, timeWindow),
+      api.getServices(activeNamespace, timeWindow, undefined, toEpochSecondsRange(customRange)),
       api.getClusterInfo(activeNamespace),
     ]).then(([servicesRes, clusterRes]) => {
       if (cancelled) return;
@@ -315,11 +715,11 @@ export const LogsView: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [activeNamespace, timeWindow]);
+  }, [activeNamespace, timeWindow, customRange]);
 
   useEffect(() => {
     const trimmed = debouncedFilter.trim();
-    if (!trimmed || KEYWORD_PRESETS.some((p) => p.value === trimmed)) return;
+    if (!trimmed || LOG_KEYWORD_PRESETS.some((p) => p.value === trimmed)) return;
     setRecentKeywords((prev) => {
       const next = [trimmed, ...prev.filter((k) => k !== trimmed)].slice(0, MAX_RECENT_KEYWORDS);
       try {
@@ -357,13 +757,13 @@ export const LogsView: React.FC = () => {
 
   const keywordOptions = useMemo<ComboboxOption[]>(() => {
     const recentItems: ComboboxOption[] = recentKeywords
-      .filter((k) => !KEYWORD_PRESETS.some((p) => p.value === k))
+      .filter((k) => !LOG_KEYWORD_PRESETS.some((p) => p.value === k))
       .map((k) => ({
         group: 'Recent',
         value: k,
         label: k,
       }));
-    return [...KEYWORD_PRESETS, ...recentItems];
+    return [...LOG_KEYWORD_PRESETS, ...recentItems];
   }, [recentKeywords]);
 
   const totalVolumeLogs = useMemo(() => logVolume.reduce((acc, b) => acc + b.total, 0), [logVolume]);
@@ -381,11 +781,36 @@ export const LogsView: React.FC = () => {
     return Number.isFinite(minDiff) ? minDiff : 60;
   }, [logVolume]);
 
+  // Filter out lines below clearedAtNs watermark without throwing away fetched history.
+  const visibleAfterClear = useMemo(() => {
+    const clearNano = clearedAtNs ? parseNanoTimestamp(clearedAtNs) : null;
+    if (clearNano === null) return logs;
+    return logs.filter((entry) => {
+      const entryNano = parseNanoTimestamp(entry.timestamp);
+      return entryNano !== null && entryNano >= clearNano;
+    });
+  }, [logs, clearedAtNs]);
+
+  const severityCounts = useMemo(() => {
+    const counts: Record<LogSeverity, number> = { ERROR: 0, WARN: 0, INFO: 0, DEBUG: 0 };
+    for (const entry of visibleAfterClear) {
+      counts[classifyLogLevel(entry.line, rawMode)]++;
+    }
+    return counts;
+  }, [visibleAfterClear, rawMode]);
+
+  const filteredLogs = useMemo(() => {
+    if (selectedLevels.size === 0) return visibleAfterClear;
+    return visibleAfterClear.filter((entry) =>
+      selectedLevels.has(classifyLogLevel(entry.line, rawMode)),
+    );
+  }, [visibleAfterClear, selectedLevels, rawMode]);
+
   // "By pod" grouping: one section per pod, most recently active pod first.
   const groupedByPod = useMemo(() => {
-    if (viewMode !== 'byPod') return null;
+    if (viewMode !== 'byPod' || dedupePatterns) return null;
     const byPod = new Map<string, LogEntry[]>();
-    for (const e of logs) {
+    for (const e of filteredLogs) {
       const pod = podOf(e);
       const list = byPod.get(pod) || [];
       list.push(e);
@@ -394,7 +819,60 @@ export const LogsView: React.FC = () => {
     return Array.from(byPod.entries()).sort(
       (a, b) => Number(b[1][0]?.timestamp || 0) - Number(a[1][0]?.timestamp || 0)
     );
-  }, [logs, viewMode]);
+  }, [filteredLogs, viewMode, dedupePatterns]);
+
+  const groupedPatterns = useMemo<NormalizedLogGroup[]>(() => {
+    if (!dedupePatterns) return [];
+    return groupLogEntriesByPattern(filteredLogs, rawMode);
+  }, [filteredLogs, dedupePatterns, rawMode]);
+
+  const togglePatternSamples = (key: string) => {
+    setExpandedGroupKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleSeverityLevel = useCallback(
+    (level: LogSeverity) => {
+      const next = new Set(selectedLevels);
+      if (next.has(level)) {
+        next.delete(level);
+      } else {
+        next.add(level);
+      }
+      setUrlState({ lvl: Array.from(next) });
+    },
+    [selectedLevels, setUrlState],
+  );
+
+  const handleClearWatermark = () => {
+    let maxNs: bigint | null = null;
+    for (const entry of logs) {
+      const parsed = parseNanoTimestamp(entry.timestamp);
+      if (parsed !== null && (maxNs === null || parsed > maxNs)) {
+        maxNs = parsed;
+      }
+    }
+    const watermark = maxNs !== null ? (maxNs + 1n).toString() : toUnixNanos(Date.now());
+    setClearedAtNs(watermark);
+  };
+
+  const handleExportLogs = (format: 'txt' | 'json' | 'csv') => {
+    setShowExportMenu(false);
+    if (filteredLogs.length === 0) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const prefix = `kubevision-logs-${activeNamespace || 'all'}-${stamp}`;
+    if (format === 'txt') {
+      downloadBlob(formatLogsAsText(filteredLogs), `${prefix}.txt`, 'text/plain;charset=utf-8');
+    } else if (format === 'json') {
+      downloadBlob(formatLogsAsJson(filteredLogs), `${prefix}.json`, 'application/json;charset=utf-8');
+    } else {
+      downloadBlob(formatLogsAsCsv(filteredLogs), `${prefix}.csv`, 'text/csv;charset=utf-8');
+    }
+  };
 
   const isolatePod = (pod: string) => {
     // Local filter only — typing/filtering here must not leak into the
@@ -403,12 +881,12 @@ export const LogsView: React.FC = () => {
   };
 
   return (
-    <div className="p-4 lg:p-8 space-y-4">
+    <div className="flex-1 min-h-0 flex flex-col p-4 lg:px-8 lg:py-4 gap-3 overflow-hidden">
       {/* Log Search and Control Bar */}
       <div className="flex flex-col lg:flex-row items-center justify-between gap-4 p-4 rounded-md bg-slate-900/60 border border-slate-800">
         <div className="flex flex-col sm:flex-row items-center gap-3 w-full lg:w-auto flex-1">
           {/* Unified Pod / Service filter combobox (type prefix or pick from live catalog) */}
-          <FilterCombobox
+          <AccessibleCombobox
             id="logs-pod-filter"
             name="logsPodFilter"
             value={podQuery}
@@ -419,11 +897,31 @@ export const LogsView: React.FC = () => {
             icon={<Server className="w-3.5 h-3.5" />}
             options={podServiceOptions}
             emptyOptionLabel="All pods / services"
-            onChange={(val) => setPodQuery(val)}
+            onChange={(val) => {
+              setPodQuery(val);
+              setCallerPivotActive(false);
+              setSeedIdentifiers([]);
+              if (!val) setIncludeCallers(false);
+            }}
             onSelect={(val) => applyPodNow(val)}
             onClear={() => applyPodNow('')}
             className="w-full sm:w-64"
           />
+
+          {upstreamCallers.length > 0 && (
+            <ToggleButton
+              pressed={includeCallers}
+              onClick={() => setIncludeCallers((v) => !v)}
+              className={`btn-press shrink-0 px-2.5 py-1.5 rounded-md border text-[11px] font-mono transition ${
+                includeCallers
+                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                  : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:text-white'
+              }`}
+              title={`Include logs from upstream caller services: ${upstreamCallers.join(', ')}`}
+            >
+              + Callers ({upstreamCallers.length === 1 ? upstreamCallers[0] : upstreamCallers.length})
+            </ToggleButton>
+          )}
 
           {/* Seeded from a trace or volume bucket: show it and offer a reset to live window. */}
           {seededRange && (
@@ -444,7 +942,7 @@ export const LogsView: React.FC = () => {
           )}
 
           {/* Keyword / regex filter combobox with severity/failure presets & recent queries */}
-          <FilterCombobox
+          <AccessibleCombobox
             id="logs-keyword-filter"
             name="logsKeywordFilter"
             value={filterText}
@@ -465,15 +963,47 @@ export const LogsView: React.FC = () => {
           />
         </div>
 
-        {/* Right options: view mode, limit, raw toggle */}
-        <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto justify-end text-xs font-mono">
+        {/* Right options: live tail, view mode, limit, raw toggle, export */}
+        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-end text-xs font-mono">
+          <div className="flex items-center gap-1">
+            <ToggleButton
+              pressed={liveTail}
+              disabled={customRange !== null || seededRange !== null}
+              onClick={() => {
+                setLiveTail((v) => !v);
+                setTailPaused(false);
+              }}
+              className={`btn-press flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-medium disabled:opacity-40 ${
+                liveTail
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-slate-800/80 border-[var(--color-control-border)] text-slate-300 hover:text-white'
+              }`}
+              title={
+                customRange !== null || seededRange !== null
+                  ? 'Live tail requires a live relative window'
+                  : 'Tail new log lines every 2 seconds'
+              }
+            >
+              <Radio className={`w-3.5 h-3.5 ${liveTail && !tailPaused ? 'animate-pulse text-emerald-400' : ''}`} aria-hidden="true" />
+              <span>{liveTail ? 'Live · 2s' : 'Live'}</span>
+            </ToggleButton>
+            {liveTail && (
+              <IconButton
+                label={tailPaused ? 'Resume live tail' : 'Pause live tail'}
+                onClick={() => setTailPaused((p) => !p)}
+                className="p-1.5 bg-slate-800 border border-[var(--color-control-border)] text-slate-300 hover:text-white"
+              >
+                {tailPaused ? <Play className="w-3.5 h-3.5" aria-hidden="true" /> : <Pause className="w-3.5 h-3.5" aria-hidden="true" />}
+              </IconButton>
+            )}
+          </div>
 
           <select
             id="logs-limit"
             name="logsLimit"
             aria-label="Number of log lines to load"
             value={limit}
-            onChange={(e) => setLimit(Number(e.target.value))}
+            onChange={(e) => setUrlState({ limit: Number(e.target.value) })}
             className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
           >
             <option value={50}>50 lines</option>
@@ -489,7 +1019,7 @@ export const LogsView: React.FC = () => {
           >
             <ToggleButton
               pressed={viewMode === 'interleaved'}
-              onClick={() => setViewMode('interleaved')}
+              onClick={() => setUrlState({ view: 'interleaved' })}
               className={`whitespace-nowrap px-2.5 py-1.5 text-[11px] font-medium transition ${
                 viewMode === 'interleaved'
                   ? 'bg-cyan-500/15 text-cyan-300'
@@ -501,7 +1031,7 @@ export const LogsView: React.FC = () => {
             </ToggleButton>
             <ToggleButton
               pressed={viewMode === 'byPod'}
-              onClick={() => setViewMode('byPod')}
+              onClick={() => setUrlState({ view: 'byPod' })}
               className={`whitespace-nowrap px-2.5 py-1.5 text-[11px] font-medium transition ${
                 viewMode === 'byPod'
                   ? 'bg-cyan-500/15 text-cyan-300'
@@ -515,7 +1045,7 @@ export const LogsView: React.FC = () => {
 
           <ToggleButton
             pressed={rawMode}
-            onClick={() => setRawMode(!rawMode)}
+            onClick={() => setUrlState({ raw: !rawMode })}
             className={`btn-press flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium ${
               rawMode
                 ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
@@ -527,6 +1057,53 @@ export const LogsView: React.FC = () => {
             <span>Raw</span>
           </ToggleButton>
 
+          <ToggleButton
+            pressed={dedupePatterns}
+            onClick={() => setUrlState({ dedupe: !dedupePatterns })}
+            className={`btn-press flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium ${
+              dedupePatterns
+                ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                : 'bg-slate-800/80 border-[var(--color-control-border)] text-slate-400 hover:text-slate-200'
+            }`}
+            title="Collapse repeated log errors with varying IDs/numbers into pattern groups"
+          >
+            <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Group</span>
+          </ToggleButton>
+
+          <div className="relative" ref={exportMenuRef}>
+            <button
+              type="button"
+              disabled={filteredLogs.length === 0}
+              onClick={() => setShowExportMenu((o) => !o)}
+              aria-expanded={showExportMenu}
+              aria-haspopup="menu"
+              className="min-h-7 flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--color-control-border)] bg-slate-800/80 text-[11px] font-medium text-slate-300 hover:text-white disabled:opacity-40 cursor-pointer"
+              title="Export visible log lines"
+            >
+              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Export</span>
+            </button>
+            {showExportMenu && (
+              <div
+                role="menu"
+                className="kv-popover-tr absolute right-0 mt-1 w-32 rounded-md border border-[var(--color-control-border)] bg-slate-900 py-1 shadow-xl z-50"
+              >
+                {(['txt', 'json', 'csv'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleExportLogs(fmt)}
+                    className="w-full px-3 py-1.5 text-left text-[11px] font-mono text-slate-200 hover:bg-slate-800 hover:text-cyan-300 uppercase cursor-pointer"
+                  >
+                    Export .{fmt}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <IconButton
             label="Refresh logs"
             onClick={() => fetchLogs()}
@@ -537,6 +1114,78 @@ export const LogsView: React.FC = () => {
           </IconButton>
         </div>
       </div>
+
+      {/* Severity Filter Pills */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1 shrink-0">
+        <div role="group" aria-label="Filter logs by severity" className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+          {SEVERITY_LEVELS.map((lvl) => {
+            const active = selectedLevels.has(lvl);
+            const count = severityCounts[lvl];
+            const palette =
+              lvl === 'ERROR'
+                ? active
+                  ? 'bg-rose-500/20 border-rose-500/50 text-rose-200'
+                  : 'border-slate-700 bg-slate-900/70 text-rose-300/90 hover:border-rose-500/40'
+                : lvl === 'WARN'
+                  ? active
+                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
+                    : 'border-slate-700 bg-slate-900/70 text-amber-300/90 hover:border-amber-500/40'
+                  : lvl === 'DEBUG'
+                    ? active
+                      ? 'bg-slate-700 border-slate-500 text-slate-100'
+                      : 'border-slate-700 bg-slate-900/70 text-slate-400 hover:border-slate-500'
+                    : active
+                      ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200'
+                      : 'border-slate-700 bg-slate-900/70 text-cyan-300/90 hover:border-cyan-500/40';
+            return (
+              <ToggleButton
+                key={lvl}
+                pressed={active}
+                onClick={() => toggleSeverityLevel(lvl)}
+                className={`min-h-6 inline-flex items-center gap-1.5 rounded-sm border px-2 py-0.5 transition cursor-pointer ${palette}`}
+              >
+                <span>{lvl}</span>
+                <span className="tabular-nums text-[10px] opacity-80">{count}</span>
+              </ToggleButton>
+            );
+          })}
+          {selectedLevels.size > 0 && (
+            <button
+              type="button"
+              onClick={() => setUrlState({ lvl: [] })}
+              className="min-h-6 px-2 text-[11px] text-cyan-300 hover:text-cyan-200 cursor-pointer"
+            >
+              All levels
+            </button>
+          )}
+        </div>
+      </div>
+
+      {callerFallback && (
+        <StatusBanner
+          variant="warning"
+          className="flex items-start justify-between gap-3 px-3 py-2 rounded-md border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-200"
+        >
+          <span>
+            {callerFallback.mode === 'prose'
+              ? `Showing ${callerFallback.count} upstream caller error(s) from ${callerFallback.callers.join(', ')} — no exact service/trace reference for "${callerFallback.service}" was found in logs.`
+              : `“${callerFallback.service}” emitted no matching error lines — showing ${callerFallback.count} caller log(s) referencing it (from ${callerFallback.callers.join(', ')}).`}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setFilterText('');
+              setDebouncedFilter('');
+              setSeedFilter(null);
+              setCallerPivotActive(false);
+              setCallerFallback(null);
+            }}
+            className="min-h-6 px-1.5 shrink-0 font-semibold text-amber-300 hover:text-amber-100 transition cursor-pointer"
+          >
+            Show service logs
+          </button>
+        </StatusBanner>
+      )}
 
       {filterFallback && (
         <StatusBanner
@@ -684,19 +1333,34 @@ export const LogsView: React.FC = () => {
       )}
 
       {/* Terminal Logs Viewer */}
-      <div className="rounded-md border border-slate-800 bg-[#060a12] overflow-hidden flex flex-col h-[580px]">
+      <div className="rounded-md border border-slate-800 bg-surface-terminal overflow-hidden flex flex-col flex-1 min-h-[280px]">
         {/* Terminal Header */}
-        <div className="px-4 py-2.5 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between text-xs font-mono text-slate-400">
+        <div className="px-4 py-2.5 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between text-xs font-mono text-slate-400 shrink-0">
           <span className="font-semibold text-slate-300">
             Pod logs — {activeNamespace}
           </span>
 
           <div className="flex items-center gap-3 text-[11px]">
-            <span>{logs.length} entries</span>
-            {logs.length > 0 && (
+            <span>
+              {dedupePatterns
+                ? `${groupedPatterns.length} patterns (${filteredLogs.length} lines)`
+                : `${filteredLogs.length}${filteredLogs.length !== logs.length ? ` / ${logs.length}` : ''} entries`}
+            </span>
+            {clearedAtNs !== null && (
+              <button
+                type="button"
+                onClick={() => setClearedAtNs(null)}
+                className="min-h-6 inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                title="Show previously cleared log lines again"
+              >
+                <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                <span>Reset clear</span>
+              </button>
+            )}
+            {visibleAfterClear.length > 0 && (
               <IconButton
-                label="Clear current log view"
-                onClick={() => setLogs([])}
+                label="Clear logs up to now"
+                onClick={handleClearWatermark}
                 className="text-slate-400 hover:text-rose-400"
               >
                 <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -706,10 +1370,7 @@ export const LogsView: React.FC = () => {
         </div>
 
         {/* Terminal Log Rows — newest first, so the latest entry is where the eye lands */}
-        <div
-          ref={logContainerRef}
-          className="flex-1 overflow-y-auto divide-y divide-slate-800/40 p-2 font-mono"
-        >
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-800/40 p-2 font-mono">
           {loading ? (
             <div className="h-full flex items-center justify-center">
               <LoadingSpinner message="Loading logs…" size="md" />
@@ -723,28 +1384,119 @@ export const LogsView: React.FC = () => {
                 onAction={() => fetchLogs()}
               />
             </div>
-          ) : logs.length === 0 ? (
+          ) : filteredLogs.length === 0 ? (
             <div className="h-full flex items-center justify-center">
               <EmptyState
                 title="No Log Entries Found"
                 description={
-                  debouncedFilter
-                    ? `No lines from ${debouncedPod ? `"${debouncedPod}"` : 'this namespace'} match “${debouncedFilter}” ${seededRange ? `(${seededRange.label || 'selected range'})` : `in the last ${timeWindow}`}.`
-                    : `No lines from ${debouncedPod ? `"${debouncedPod}"` : 'this namespace'} were ingested ${seededRange ? `(${seededRange.label || 'selected range'})` : `in the last ${timeWindow}`} — check that the service is emitting logs.`
+                  clearedAtNs !== null && logs.length > 0
+                    ? 'Logs up to your clear watermark are hidden. Wait for new lines or reset the clear marker.'
+                    : selectedLevels.size > 0 && visibleAfterClear.length > 0
+                      ? 'No lines match the selected severity filters.'
+                      : debouncedFilter
+                        ? `No lines from ${debouncedPod ? `"${debouncedPod}"` : 'this namespace'} match “${debouncedFilter}” ${seededRange ? `(${seededRange.label || 'selected range'})` : `in the last ${timeWindow}`}.`
+                        : `No lines from ${debouncedPod ? `"${debouncedPod}"` : 'this namespace'} were ingested ${seededRange ? `(${seededRange.label || 'selected range'})` : `in the last ${timeWindow}`} — check that the service is emitting logs.`
                 }
                 actionText={
-                  debouncedFilter
-                    ? 'Clear keyword'
-                    : seededRange
-                      ? 'Switch to live window'
-                      : 'Refresh'
+                  clearedAtNs !== null && logs.length > 0
+                    ? 'Reset clear'
+                    : selectedLevels.size > 0 && visibleAfterClear.length > 0
+                      ? upstreamCallers.length > 0 && !includeCallers && (selectedLevels.has('ERROR') || selectedLevels.has('WARN'))
+                        ? `Check caller errors (${upstreamCallers.slice(0, 2).join(', ')})`
+                        : 'Show all levels'
+                      : debouncedFilter
+                        ? 'Clear keyword'
+                        : seededRange
+                          ? 'Switch to live window'
+                          : 'Refresh'
                 }
                 onAction={() => {
-                  if (debouncedFilter) setFilterText('');
+                  if (clearedAtNs !== null && logs.length > 0) setClearedAtNs(null);
+                  else if (selectedLevels.size > 0 && visibleAfterClear.length > 0) {
+                    if (upstreamCallers.length > 0 && !includeCallers && (selectedLevels.has('ERROR') || selectedLevels.has('WARN'))) {
+                      setUrlState({ lvl: [] });
+                      setCallerPivotActive(true);
+                      setFilterText(DEFAULT_FAILURE_KEYWORD);
+                      setDebouncedFilter(DEFAULT_FAILURE_KEYWORD);
+                    } else {
+                      setUrlState({ lvl: [] });
+                    }
+                  }
+                  else if (debouncedFilter) setFilterText('');
                   else if (seededRange) setSeededRange(null);
                   else fetchLogs();
                 }}
               />
+            </div>
+          ) : dedupePatterns ? (
+            <div className="divide-y divide-slate-800/50">
+              {groupedPatterns.map((group) => {
+                const isExpanded = expandedGroupKeys.has(group.key);
+                const levelStyle =
+                  group.level === 'ERROR'
+                    ? 'text-rose-400 bg-rose-500/10 border-rose-500/30 font-bold'
+                    : group.level === 'WARN'
+                      ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
+                      : group.level === 'DEBUG'
+                        ? 'text-slate-400 bg-slate-800 border-slate-700'
+                        : 'text-cyan-400 bg-cyan-500/10 border-cyan-500/20';
+                const tsNum = Number(group.latestTimestamp);
+                const timeText =
+                  Number.isFinite(tsNum) && tsNum > 0
+                    ? new Date(tsNum > 1e15 ? tsNum / 1e6 : tsNum).toLocaleTimeString()
+                    : 'Recent';
+                return (
+                  <div key={group.key} className="bg-slate-950/40">
+                    <div className="flex items-start gap-2.5 px-3 py-2 text-xs hover:bg-slate-800/40">
+                      <button
+                        type="button"
+                        onClick={() => togglePatternSamples(group.key)}
+                        aria-expanded={isExpanded}
+                        className="mt-0.5 text-slate-400 hover:text-cyan-300 cursor-pointer shrink-0"
+                        title={isExpanded ? 'Hide raw sample lines' : 'Show raw sample lines'}
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                      <span className="text-slate-400 text-[10px] whitespace-nowrap shrink-0 pt-0.5">
+                        {timeText}
+                      </span>
+                      <span className={`px-1.5 py-0.2 text-[9px] rounded border uppercase shrink-0 ${levelStyle}`}>
+                        {group.level}
+                      </span>
+                      <span
+                        className="px-1.5 py-0.2 text-[10px] rounded border border-cyan-500/40 bg-cyan-500/15 text-cyan-200 font-semibold tabular-nums shrink-0"
+                        title={`${group.count} matching occurrences collapsed`}
+                      >
+                        ×{group.count}
+                      </span>
+                      <span className="px-1.5 py-0.2 text-[10px] rounded bg-slate-800 border border-slate-700 text-slate-300 shrink-0 max-w-[140px] truncate" title={group.pods.join(', ')}>
+                        {group.pods[0]}
+                        {group.pods.length > 1 ? ` +${group.pods.length - 1}` : ''}
+                      </span>
+                      <span className="min-w-0 flex-1 break-words text-slate-200">
+                        {group.patternText}
+                      </span>
+                    </div>
+                    {isExpanded && (
+                      <div className="pl-7 border-t border-slate-800/60 bg-slate-950/70">
+                        {group.samples.map((sample, sIdx) => (
+                          <LogEntryRow
+                            key={`${sample.timestamp}-${sIdx}`}
+                            entry={sample}
+                            rawMode={rawMode}
+                            showK8sMetadata={showK8sMetadata}
+                            onPodClick={isolatePod}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           ) : groupedByPod ? (
             /* By pod: sections per pod, most recently active first */
@@ -756,7 +1508,7 @@ export const LogsView: React.FC = () => {
                 </div>
                 {entries.map((entry, idx) => (
                   <LogEntryRow
-                    key={idx}
+                    key={`${entry.timestamp}-${idx}`}
                     entry={entry}
                     rawMode={rawMode}
                     showK8sMetadata={showK8sMetadata}
@@ -766,9 +1518,9 @@ export const LogsView: React.FC = () => {
               </div>
             ))
           ) : (
-            logs.map((entry, idx) => (
+            filteredLogs.map((entry, idx) => (
               <LogEntryRow
-                key={idx}
+                key={`${entry.timestamp}-${idx}`}
                 entry={entry}
                 rawMode={rawMode}
                 showK8sMetadata={showK8sMetadata}

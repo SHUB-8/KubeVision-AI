@@ -57,7 +57,7 @@ func (h *Handlers) GetIncidents(c *gin.Context) {
 
 	incidents, err := h.detector.ListIncidents(namespace, status, severity, limit)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondInternalError(c, "list incidents", err)
 		return
 	}
 	if namespace == "" && !h.dynamicNamespaces && len(h.observedNamespaces) > 0 {
@@ -83,7 +83,7 @@ func (h *Handlers) ScanIncidents(c *gin.Context) {
 	}
 	incidents, err := h.detector.ScanNamespace(c.Request.Context(), namespace, window, h.currentThresholds())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondInternalError(c, "scan incidents", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -117,7 +117,7 @@ func (h *Handlers) transitionIncident(c *gin.Context, targetStatus string) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "incident not found"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondInternalError(c, "update incident status", err)
 		return
 	}
 	c.JSON(http.StatusOK, updated)

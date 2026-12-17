@@ -20,7 +20,7 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 	if !ok {
 		return
 	}
-	window, ok := h.requestWindow(c)
+	tr, ok := h.requestTimeRange(c)
 	if !ok {
 		return
 	}
@@ -66,9 +66,10 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 	}
 
 	if h.promClient != nil {
-		tel, promErr := h.promClient.FetchEndpointTelemetry(c.Request.Context(), namespace, name, window, knownServices)
+		ctx := prometheus.WithEvalTime(c.Request.Context(), tr.EvalSec)
+		tel, promErr := h.promClient.FetchEndpointTelemetry(ctx, namespace, name, tr.Window, knownServices)
 		if promErr != nil {
-			slog.Warn("endpoint telemetry failed", "namespace", namespace, "service", name, "window", window, "error", promErr)
+			slog.Warn("endpoint telemetry failed", "namespace", namespace, "service", name, "window", tr.Window, "error", promErr)
 			c.Header("X-Telemetry-Warning", "metrics unavailable")
 		}
 

@@ -28,7 +28,6 @@ type kvBackend interface {
 	set(key string, val []byte, ttl time.Duration) error
 	setBatch(items []batchEntry) error
 	get(key string) ([]byte, error)
-	delete(key string) error
 	list(prefix string) (map[string][]byte, error)
 	iterate(prefix string, fn func(val []byte) error) error
 	runGC(interval time.Duration, discardRatio float64, stop <-chan struct{})
@@ -83,10 +82,6 @@ func (s *Store) Get(key string, dest any) error {
 		return err
 	}
 	return json.Unmarshal(raw, dest)
-}
-
-func (s *Store) Delete(key string) error {
-	return s.backend.delete(key)
 }
 
 func (s *Store) List(prefix string) (map[string][]byte, error) {
@@ -151,12 +146,6 @@ func (b *badgerBackend) get(key string) ([]byte, error) {
 		})
 	})
 	return out, err
-}
-
-func (b *badgerBackend) delete(key string) error {
-	return b.db.Update(func(txn *badger.Txn) error {
-		return txn.Delete([]byte(key))
-	})
 }
 
 func (b *badgerBackend) list(prefix string) (map[string][]byte, error) {

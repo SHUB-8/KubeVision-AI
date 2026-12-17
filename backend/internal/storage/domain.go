@@ -1,11 +1,12 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -104,8 +105,8 @@ func (s *Store) ListK8sEvents(namespace string, limit int) ([]models.KubernetesE
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(events, func(i, j int) bool {
-		return k8sEventTimestampNano(events[i].LastObservedAt) > k8sEventTimestampNano(events[j].LastObservedAt)
+	slices.SortFunc(events, func(a, b models.KubernetesEvent) int {
+		return cmp.Compare(k8sEventTimestampNano(b.LastObservedAt), k8sEventTimestampNano(a.LastObservedAt))
 	})
 	if limit > 0 && len(events) > limit {
 		events = events[:limit]
@@ -166,13 +167,6 @@ func baselineKey(namespace, service, endpoint, metric, window string) string {
 	return fmt.Sprintf("%s%s:%s:ep:%s:%s:%s", baselineKeyPrefix, namespace, service, endpoint, metric, window)
 }
 
-func (s *Store) SaveBaseline(bl models.Baseline) error {
-	if bl.Endpoint == "" {
-		bl.Endpoint = "/"
-	}
-	return s.SetWithTTL(baselineKey(bl.Namespace, bl.Service, bl.Endpoint, bl.Metric, bl.Window), bl, DefaultRetentionTTL)
-}
-
 func (s *Store) SaveBaselinesBatch(baselines []models.Baseline) error {
 	if len(baselines) == 0 {
 		return nil
@@ -226,17 +220,17 @@ func (s *Store) ListBaselines(namespace, service, window string) ([]models.Basel
 		}
 		baselines = append(baselines, bl)
 	}
-	sort.SliceStable(baselines, func(i, j int) bool {
-		if baselines[i].Endpoint != baselines[j].Endpoint {
-			if baselines[i].Endpoint == "/" {
-				return true
+	slices.SortStableFunc(baselines, func(a, b models.Baseline) int {
+		if a.Endpoint != b.Endpoint {
+			if a.Endpoint == "/" {
+				return -1
 			}
-			if baselines[j].Endpoint == "/" {
-				return false
+			if b.Endpoint == "/" {
+				return 1
 			}
-			return baselines[i].Endpoint < baselines[j].Endpoint
+			return cmp.Compare(a.Endpoint, b.Endpoint)
 		}
-		return baselines[i].Metric < baselines[j].Metric
+		return cmp.Compare(a.Metric, b.Metric)
 	})
 	return baselines, nil
 }

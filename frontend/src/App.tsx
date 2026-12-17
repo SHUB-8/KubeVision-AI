@@ -65,14 +65,14 @@ const MainContent: React.FC = () => {
     );
   }
 
-  const isTopology = activeTab === 'topology';
+  const isFlexViewport = activeTab === 'topology' || activeTab === 'logs';
 
   return (
     <main
       id="main-content"
       tabIndex={-1}
       className={`flex-1 min-h-0 flex flex-col focus:outline-none ${
-        isTopology ? 'overflow-hidden' : 'overflow-y-auto'
+        isFlexViewport ? 'overflow-hidden' : 'overflow-y-auto'
       }`}
     >
       {/* Every view, topology included, opens on the same title block so the
@@ -90,7 +90,7 @@ const MainContent: React.FC = () => {
           </div>
         }
       >
-        {isTopology ? (
+        {isFlexViewport ? (
           <div className="flex-1 min-h-0 flex flex-col">
             <View />
           </div>

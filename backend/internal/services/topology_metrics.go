@@ -1,11 +1,14 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
 	"math"
-	"sort"
+	"net"
+	"slices"
+	"strings"
 
 	"github.com/kubevision/backend/internal/clients/prometheus"
 	"github.com/kubevision/backend/models"
@@ -28,6 +31,8 @@ type edgeAccumulator struct {
 	bytesRate       float64
 	rateSource      string
 	latencySource   string
+	rpcServices     map[string]struct{}
+	serverAddresses map[string]struct{}
 }
 
 type rawMetricEntry = prometheus.VectorResult
@@ -171,6 +176,38 @@ func (b *edgeBuilder) resolveClientEdge(r rawMetricEntry, resolveRPC bool) (src,
 	return src, target, targetNS, true
 }
 
+func recordEdgeIdentifiers(e *edgeAccumulator, metric map[string]string) {
+	if addr := strings.TrimSpace(metric["server_address"]); addr != "" && net.ParseIP(addr) == nil {
+		if e.serverAddresses == nil {
+			e.serverAddresses = make(map[string]struct{})
+		}
+		e.serverAddresses[addr] = struct{}{}
+	}
+	if method := strings.TrimSpace(strings.TrimPrefix(metric["rpc_method"], "/")); method != "" {
+		if slash := strings.IndexByte(method, '/'); slash > 0 {
+			svc := strings.TrimSpace(method[:slash])
+			if svc != "" {
+				if e.rpcServices == nil {
+					e.rpcServices = make(map[string]struct{})
+				}
+				e.rpcServices[svc] = struct{}{}
+			}
+		}
+	}
+}
+
+func sortedMapKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
 func (b *edgeBuilder) addClientRates(entries []rawMetricEntry, protocol string, resolveRPC, trackRPCSeries bool) {
 	for _, r := range entries {
 		src, target, targetNS, ok := b.resolveClientEdge(r, resolveRPC)
@@ -182,6 +219,7 @@ func (b *edgeBuilder) addClientRates(entries []rawMetricEntry, protocol string, 
 			b.rpcSeriesRates[rpcSeriesKey(src, r.Metric["server_address"], targetNS, r.Metric["rpc_method"])] += rate
 		}
 		e := b.getOrCreate(src, target, b.namespace, targetNS)
+		recordEdgeIdentifiers(e, r.Metric)
 		e.rate += rate
 		e.rateSource = models.SourceMetrics
 		if protocol != "" {
@@ -325,32 +363,28 @@ func (b *edgeBuilder) finalizeEdges(srvRateMap map[string]float64) []models.Edge
 		}
 
 		edges = append(edges, models.Edge{
-			Source:        e.source,
-			Target:        e.target,
-			Protocol:      e.protocol,
-			Rate:          e.rate,
-			ErrorRate:     e.errorRate,
-			LatencyP95:    e.latencyP95,
-			BytesRate:     e.bytesRate,
-			RateSource:    e.rateSource,
-			LatencySource: e.latencySource,
+			Source:          e.source,
+			Target:          e.target,
+			Protocol:        e.protocol,
+			Rate:            e.rate,
+			ErrorRate:       e.errorRate,
+			LatencyP95:      e.latencyP95,
+			BytesRate:       e.bytesRate,
+			RateSource:      e.rateSource,
+			LatencySource:   e.latencySource,
+			RPCServices:     sortedMapKeys(e.rpcServices),
+			ServerAddresses: sortedMapKeys(e.serverAddresses),
 		})
 	}
 
-	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].Source != edges[j].Source {
-			return edges[i].Source < edges[j].Source
-		}
-		if edges[i].Target != edges[j].Target {
-			return edges[i].Target < edges[j].Target
-		}
-		if edges[i].Protocol != edges[j].Protocol {
-			return edges[i].Protocol < edges[j].Protocol
-		}
-		if edges[i].Rate != edges[j].Rate {
-			return edges[i].Rate < edges[j].Rate
-		}
-		return edges[i].BytesRate < edges[j].BytesRate
+	slices.SortFunc(edges, func(a, b models.Edge) int {
+		return cmp.Or(
+			cmp.Compare(a.Source, b.Source),
+			cmp.Compare(a.Target, b.Target),
+			cmp.Compare(a.Protocol, b.Protocol),
+			cmp.Compare(a.Rate, b.Rate),
+			cmp.Compare(a.BytesRate, b.BytesRate),
+		)
 	})
 
 	usedIDs := make(map[string]int, len(edges))

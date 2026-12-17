@@ -25,25 +25,51 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
+func resolveTelemetryEndpoints(mode string, lookup func(string) string) (promURL, lokiURL, tempoURL string, err error) {
+	promURL = strings.TrimSpace(lookup("PROMETHEUS_URL"))
+	lokiURL = strings.TrimSpace(lookup("LOKI_URL"))
+	tempoURL = strings.TrimSpace(lookup("TEMPO_URL"))
+
+	if mode == "production" {
+		if promURL == "" || lokiURL == "" || tempoURL == "" {
+			return "", "", "", fmt.Errorf("PROMETHEUS_URL, LOKI_URL, and TEMPO_URL must be set when KUBEVISION_MODE=production")
+		}
+		return promURL, lokiURL, tempoURL, nil
+	}
+
+	if promURL == "" {
+		promURL = "http://localhost:9090"
+	}
+	if lokiURL == "" {
+		lokiURL = "http://localhost:3100"
+	}
+	if tempoURL == "" {
+		tempoURL = "http://localhost:3200"
+	}
+	return promURL, lokiURL, tempoURL, nil
+}
+
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8090"
 	}
 
-	promURL := os.Getenv("PROMETHEUS_URL")
-	if promURL == "" {
-		promURL = "http://prometheus-kube-prometheus-prometheus.monitoring.svc:9090"
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("KUBEVISION_MODE")))
+	if mode == "" {
+		if os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
+			mode = "production"
+		} else {
+			mode = "development"
+		}
+	}
+	if mode != "development" && mode != "production" {
+		log.Fatalf("KUBEVISION_MODE must be development or production")
 	}
 
-	lokiURL := os.Getenv("LOKI_URL")
-	if lokiURL == "" {
-		lokiURL = "http://loki-gateway.monitoring.svc"
-	}
-
-	tempoURL := os.Getenv("TEMPO_URL")
-	if tempoURL == "" {
-		tempoURL = "http://tempo.monitoring.svc:3200"
+	promURL, lokiURL, tempoURL, err := resolveTelemetryEndpoints(mode, os.Getenv)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	dbPath := os.Getenv("DB_PATH")
@@ -84,18 +110,6 @@ func main() {
 		log.Printf("Namespaces: * (cluster-wide user namespaces; default=%s)", defaultNamespace)
 	} else {
 		log.Printf("Namespaces: %s", strings.Join(observedNamespaces, ","))
-	}
-
-	mode := strings.ToLower(strings.TrimSpace(os.Getenv("KUBEVISION_MODE")))
-	if mode == "" {
-		if os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
-			mode = "production"
-		} else {
-			mode = "development"
-		}
-	}
-	if mode != "development" && mode != "production" {
-		log.Fatalf("KUBEVISION_MODE must be development or production")
 	}
 	apiToken := os.Getenv("API_TOKEN")
 	if apiToken != strings.TrimSpace(apiToken) {

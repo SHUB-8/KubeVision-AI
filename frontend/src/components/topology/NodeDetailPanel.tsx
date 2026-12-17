@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useApp } from '../../context/useApp';
+import { usePolledResource } from '../../hooks/usePolledResource';
 import { api } from '../../services/api';
 import { Endpoint } from '../../types/api';
 import {
@@ -14,7 +15,12 @@ import {
 } from 'lucide-react';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { StatusBanner } from '../common/StatusBanner';
+import { NodeRedSparklines } from '../services/ServiceRedCharts';
 import { formatBytesRate, formatErrorRate, formatMs, formatRate, languageLabel } from '../../lib/format';
+import { buildStrictIdentifierRegex } from '../../lib/logs';
+import { toEpochSecondsRange } from '../../lib/urlState';
+import { DEFAULT_FAILURE_KEYWORD } from '../../lib/logPatterns';
+import { resolveThresholds } from '../../lib/thresholds';
 
 interface NodeDetailPanelProps {
   serviceName: string;
@@ -32,6 +38,8 @@ interface NodeDetailPanelProps {
   causeName?: string;
   causeNames?: string[];
   failingCallers?: string[];
+  /** Verbatim telemetry identifiers pointing to this service (`rpc.service`, `server.address`). */
+  targetIdentifiers?: string[];
   onSelectService?: (serviceId: string) => void;
   onFocusCause?: () => void;
 }
@@ -48,28 +56,38 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   causeName,
   causeNames,
   failingCallers,
+  targetIdentifiers,
   onSelectService,
   onFocusCause,
 }) => {
   const {
     activeNamespace,
     timeWindow,
+    customRange,
+    refreshCount,
     config,
     openLogs,
     openTraces,
     openServiceView,
   } = useApp();
-  const [endpoints, setEndpoints] = useState<Endpoint[]>([]);
-  const [error, setError] = useState<string | null>(null);
   const drawerRef = useRef<HTMLElement>(null);
 
   const isExternal = nodeType === 'external' || serviceName.includes('outgoing') || serviceName.startsWith('external:');
   const isCrossNamespace = nodeType === 'cross-namespace';
   const targetNamespace = nodeNamespace || activeNamespace;
   const skipEndpoints = isExternal || isCrossNamespace;
-  const [loadedKey, setLoadedKey] = useState<string | null>(null);
-  const currentKey = `${serviceName}:${targetNamespace}:${timeWindow}`;
-  const loading = !skipEndpoints && loadedKey !== currentKey;
+
+  const { data: endpoints, loading, error } = usePolledResource<Endpoint[]>(
+    (signal) =>
+      api.getServiceEndpoints(
+        serviceName,
+        targetNamespace,
+        timeWindow,
+        signal,
+        toEpochSecondsRange(customRange),
+      ),
+    { initialData: [], deps: [serviceName, targetNamespace, timeWindow, customRange], enabled: !skipEndpoints },
+  );
 
   useEffect(() => {
     const previouslyFocused =
@@ -97,42 +115,34 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  useEffect(() => {
-    if (skipEndpoints) return;
-    let isMounted = true;
-    const key = `${serviceName}:${targetNamespace}:${timeWindow}`;
-    api.getServiceEndpoints(serviceName, targetNamespace, timeWindow)
-      .then((data) => {
-        if (!isMounted) return;
-        setEndpoints(data);
-        setError(null);
-      })
-      .catch((err: any) => {
-        if (isMounted) setError(err.message);
-      })
-      .finally(() => {
-        if (isMounted) setLoadedKey(key);
-      });
-    return () => {
-      isMounted = false;
-    };
-  }, [serviceName, targetNamespace, timeWindow, skipEndpoints]);
-
   const goToTraces = () => openTraces({ service: serviceName });
 
   // Degraded-state actions: jump straight to the evidence instead of making
   // the user re-type filters. Thresholds match the row coloring used across
   // the app (>1% errors, >500ms p95).
-  const latencyWarningThreshold = config?.thresholds.latencyWarning ?? 0.5;
+  const { latencyWarning: latencyWarningThreshold } = resolveThresholds(config?.thresholds);
   const showProtocolStats = config?.display.showProtocolStats ?? true;
   const hasErrors = (stats?.errorRate ?? 0) > 0;
   const isSlow = (stats?.latencyP95 ?? 0) > latencyWarningThreshold;
   const isDegraded = hasErrors || isSlow;
   const goToFailingTraces = () => openTraces({ service: serviceName, status: 'error' });
   const goWithErrorLogs = () =>
-    openLogs({ service: serviceName, keyword: 'error|deadline|timeout|refused' });
-  const goWithCallerLogs = (caller: string) =>
-    openLogs({ service: caller, pod: caller, keyword: 'error|deadline|timeout|refused' });
+    openLogs({
+      service: serviceName,
+      keyword: DEFAULT_FAILURE_KEYWORD,
+      callerPivot: true,
+      callerIdentifiers: targetIdentifiers,
+    });
+  const goWithCallerLogs = (caller: string) => {
+    const strictIds = [serviceName, ...(targetIdentifiers ?? [])];
+    openLogs({
+      service: caller,
+      pod: caller,
+      keyword: buildStrictIdentifierRegex(strictIds) || DEFAULT_FAILURE_KEYWORD,
+      callerPivot: true,
+      callerIdentifiers: strictIds,
+    });
+  };
   const goWithSlowTraces = () => {
     const p95Ms = (stats?.latencyP95 ?? 0) * 1000;
     const threshold = p95Ms > 100 ? Math.round(p95Ms * 0.5) : 100;
@@ -359,12 +369,23 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
             </p>
           </div>
         ) : (
-          <div>
+          <div className="space-y-4">
+            <NodeRedSparklines
+              serviceName={serviceName}
+              namespace={targetNamespace}
+              timeWindow={timeWindow}
+              customRange={customRange}
+              refreshCount={refreshCount}
+              fallbackErrorRate={stats?.errorRate}
+            />
+            <div>
             <div className="flex items-center justify-between mb-2">
               <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                 Live Endpoints ({endpoints.length})
               </h4>
-              <span className="text-[10px] font-mono text-slate-400">{timeWindow}</span>
+              <span className="text-[10px] font-mono text-slate-400">
+                {customRange ? 'custom range' : timeWindow}
+              </span>
             </div>
 
             {loading ? (
@@ -424,6 +445,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                 ))}
               </div>
             )}
+            </div>
           </div>
         )}
       </div>

@@ -41,16 +41,18 @@ type Node struct {
 }
 
 type Edge struct {
-	ID            string  `json:"id"`
-	Source        string  `json:"source"`
-	Target        string  `json:"target"`
-	Protocol      string  `json:"protocol,omitempty"`
-	Rate          float64 `json:"rate,omitempty"`
-	ErrorRate     float64 `json:"errorRate,omitempty"`
-	LatencyP95    float64 `json:"latencyP95,omitempty"`
-	BytesRate     float64 `json:"bytesRate,omitempty"`
-	RateSource    string  `json:"rateSource,omitempty"`
-	LatencySource string  `json:"latencySource,omitempty"`
+	ID              string   `json:"id"`
+	Source          string   `json:"source"`
+	Target          string   `json:"target"`
+	Protocol        string   `json:"protocol,omitempty"`
+	Rate            float64  `json:"rate,omitempty"`
+	ErrorRate       float64  `json:"errorRate,omitempty"`
+	LatencyP95      float64  `json:"latencyP95,omitempty"`
+	BytesRate       float64  `json:"bytesRate,omitempty"`
+	RateSource      string   `json:"rateSource,omitempty"`
+	LatencySource   string   `json:"latencySource,omitempty"`
+	RPCServices     []string `json:"rpcServices,omitempty"`
+	ServerAddresses []string `json:"serverAddresses,omitempty"`
 }
 
 type Topology struct {
@@ -184,21 +186,60 @@ type KubernetesEvent struct {
 }
 
 type PodInfo struct {
-	Name             string  `json:"name"`
-	Namespace        string  `json:"namespace"`
-	Status           string  `json:"status"`
-	Ready            bool    `json:"ready"`
-	Node             string  `json:"node"`
-	IP               string  `json:"ip"`
-	Restart          int32   `json:"restarts"`
-	Age              string  `json:"age"`
-	WorkloadName     string  `json:"workloadName,omitempty"`
-	WaitingReason    string  `json:"waitingReason,omitempty"`
-	TerminatedReason string  `json:"terminatedReason,omitempty"`
-	CPUUsageCores    float64 `json:"cpuUsageCores,omitempty"`
-	CPULimitCores    float64 `json:"cpuLimitCores,omitempty"`
-	MemoryUsageBytes float64 `json:"memoryUsageBytes,omitempty"`
-	MemoryLimitBytes float64 `json:"memoryLimitBytes,omitempty"`
+	Name             string   `json:"name"`
+	Namespace        string   `json:"namespace"`
+	Status           string   `json:"status"`
+	Ready            bool     `json:"ready"`
+	Node             string   `json:"node"`
+	IP               string   `json:"ip"`
+	Restart          int32    `json:"restarts"`
+	Age              string   `json:"age"`
+	WorkloadName     string   `json:"workloadName,omitempty"`
+	WaitingReason    string   `json:"waitingReason,omitempty"`
+	TerminatedReason string   `json:"terminatedReason,omitempty"`
+	Images           []string `json:"images,omitempty"`
+	CPUUsageCores    float64  `json:"cpuUsageCores,omitempty"`
+	CPULimitCores    float64  `json:"cpuLimitCores,omitempty"`
+	MemoryUsageBytes float64  `json:"memoryUsageBytes,omitempty"`
+	MemoryLimitBytes float64  `json:"memoryLimitBytes,omitempty"`
+}
+
+type ServiceMetricsPoint struct {
+	Timestamp  int64   `json:"timestamp"`
+	Rate       float64 `json:"rate"`
+	ErrorRate  float64 `json:"errorRate"`
+	LatencyP50 float64 `json:"latencyP50"`
+	LatencyP95 float64 `json:"latencyP95"`
+	LatencyP99 float64 `json:"latencyP99"`
+}
+
+type LatencyHeatmapSeries struct {
+	Buckets    []string    `json:"buckets"`
+	Timestamps []int64     `json:"timestamps"`
+	Counts     [][]float64 `json:"counts"`
+}
+
+type DeploymentRollout struct {
+	Revision   string   `json:"revision"`
+	Timestamp  string   `json:"timestamp"`
+	Deployment string   `json:"deployment"`
+	OldImages  []string `json:"oldImages,omitempty"`
+	NewImages  []string `json:"newImages,omitempty"`
+	Summary    string   `json:"summary,omitempty"`
+}
+
+type ServiceTimeSeries struct {
+	Service          string                `json:"service"`
+	Namespace        string                `json:"namespace"`
+	Window           string                `json:"window"`
+	StartSec         int64                 `json:"startSec"`
+	EndSec           int64                 `json:"endSec"`
+	StepSec          int64                 `json:"stepSec"`
+	Points           []ServiceMetricsPoint `json:"points"`
+	Heatmap          *LatencyHeatmapSeries `json:"heatmap,omitempty"`
+	Markers          []DeploymentRollout   `json:"markers"`
+	MarkersAvailable bool                  `json:"markersAvailable"`
+	MetricsError     string                `json:"metricsError,omitempty"`
 }
 
 type PVCInfo struct {

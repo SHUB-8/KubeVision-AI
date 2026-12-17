@@ -38,6 +38,9 @@ func (s *stubK8sInventory) GetDeclaredServiceEndpoints(context.Context, string, 
 func (s *stubK8sInventory) GetNamespaceInventory(context.Context, string) (k8s.NamespaceInventory, error) {
 	return s.inv, nil
 }
+func (s *stubK8sInventory) GetDeploymentRollouts(context.Context, string, string) ([]models.DeploymentRollout, error) {
+	return nil, nil
+}
 
 type stubMetricsReader struct {
 	redSnap  prometheus.WorkloadREDSnapshot
@@ -48,6 +51,9 @@ type stubMetricsReader struct {
 }
 
 func (s *stubMetricsReader) Query(context.Context, string) (json.RawMessage, error) { return nil, nil }
+func (s *stubMetricsReader) QueryRange(context.Context, string, int64, int64, int64) (json.RawMessage, error) {
+	return nil, nil
+}
 func (s *stubMetricsReader) FetchWorkloadRED(context.Context, string, string, prometheus.WorkloadREDOptions) (prometheus.WorkloadREDSnapshot, error) {
 	return s.redSnap, nil
 }
@@ -59,6 +65,9 @@ func (s *stubMetricsReader) FetchEndpointTelemetry(context.Context, string, stri
 }
 func (s *stubMetricsReader) FetchNamespaceEndpointMetrics(context.Context, string, string) (prometheus.NamespaceEndpointTelemetry, error) {
 	return prometheus.NamespaceEndpointTelemetry{}, nil
+}
+func (s *stubMetricsReader) FetchServiceTimeSeries(context.Context, string, string, int64, int64, int64) (prometheus.ServiceTimeSeriesData, error) {
+	return prometheus.ServiceTimeSeriesData{}, nil
 }
 func (s *stubMetricsReader) FetchPodResources(context.Context, string) (prometheus.PodResources, error) {
 	return s.podRes, nil

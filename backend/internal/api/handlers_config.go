@@ -52,7 +52,7 @@ func (h *Handlers) UpdateConfig(c *gin.Context) {
 		return
 	}
 	if err := h.store.SaveUISettings(settings); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondInternalError(c, "save config", err)
 		return
 	}
 	c.JSON(http.StatusOK, settings)

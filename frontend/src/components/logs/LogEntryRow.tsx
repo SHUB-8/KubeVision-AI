@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { LogEntry } from '../../types/api';
-import { unwrapLogLine } from '../../lib/logs';
+import { classifyLogLevel, unwrapLogLine } from '../../lib/logs';
 import { Copy, Check } from 'lucide-react';
 import { IconButton } from '../common/IconButton';
 
@@ -38,29 +38,21 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({
     }).catch(() => {});
   };
 
-  // Detect log level
-  let level = 'INFO';
-  let levelBadgeColor = 'text-cyan-400 bg-cyan-500/10 border-cyan-500/20';
+  const {
+    message: displayMessage,
+    errorDetail,
+    isEmpty: isEmptyLine,
+  } = unwrapLogLine(entry.line, Boolean(rawMode));
 
-  const lineLower = entry.line.toLowerCase();
-  if (
-    lineLower.includes('error') ||
-    lineLower.includes('fail') ||
-    lineLower.includes('fatal') ||
-    lineLower.includes('panic') ||
-    lineLower.includes('exception')
-  ) {
-    level = 'ERROR';
-    levelBadgeColor = 'text-rose-400 bg-rose-500/10 border-rose-500/30 font-bold';
-  } else if (lineLower.includes('warn')) {
-    level = 'WARN';
-    levelBadgeColor = 'text-amber-400 bg-amber-500/10 border-amber-500/30';
-  } else if (lineLower.includes('debug')) {
-    level = 'DEBUG';
-    levelBadgeColor = 'text-slate-400 bg-slate-800 border-slate-700';
-  }
-
-  const { message: displayMessage, isEmpty: isEmptyLine } = unwrapLogLine(entry.line, Boolean(rawMode));
+  const level = classifyLogLevel(entry.line, Boolean(rawMode));
+  const levelBadgeColor =
+    level === 'ERROR'
+      ? 'text-rose-400 bg-rose-500/10 border-rose-500/30 font-bold'
+      : level === 'WARN'
+        ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
+        : level === 'DEBUG'
+          ? 'text-slate-400 bg-slate-800 border-slate-700'
+          : 'text-cyan-400 bg-cyan-500/10 border-cyan-500/20';
 
   // Format timestamp (nanoseconds to date)
   let formattedTime = 'Recent';
@@ -111,13 +103,16 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({
         )
       )}
 
-      {/* Log message */}
+      {/* Log message + optional structured error detail */}
       <div
         className={`flex-1 break-all leading-relaxed overflow-hidden ${
           isEmptyLine ? 'text-[var(--color-text-muted)] italic' : 'text-slate-200'
         }`}
       >
-        {displayMessage}
+        <span>{displayMessage}</span>
+        {errorDetail && !rawMode && (
+          <span className="ml-2 text-rose-300 break-all">{errorDetail}</span>
+        )}
       </div>
 
       {/* Copy button — always reachable by keyboard Tab (`focus:opacity-100`) */}

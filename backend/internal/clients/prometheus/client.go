@@ -4,27 +4,50 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
-	"time"
+
+	"github.com/kubevision/backend/internal/clients/httpclient"
 )
 
 // MetricsReader defines the Prometheus telemetry seam consumed by services and handlers.
 type MetricsReader interface {
 	Query(ctx context.Context, query string) (json.RawMessage, error)
+	QueryRange(ctx context.Context, query string, startSec, endSec, stepSec int64) (json.RawMessage, error)
 	FetchWorkloadRED(ctx context.Context, namespace, window string, opts WorkloadREDOptions) (WorkloadREDSnapshot, error)
 	FetchEdgeTelemetry(ctx context.Context, namespace, window string) (EdgeTelemetry, error)
 	FetchEndpointTelemetry(ctx context.Context, namespace, service, window string, knownServices map[string]string) (EndpointTelemetry, error)
 	FetchNamespaceEndpointMetrics(ctx context.Context, namespace, window string) (NamespaceEndpointTelemetry, error)
+	FetchServiceTimeSeries(ctx context.Context, namespace, service string, startSec, endSec, stepSec int64) (ServiceTimeSeriesData, error)
 	FetchPodResources(ctx context.Context, namespace string) (PodResources, error)
 	FetchClusterResources(ctx context.Context) (ClusterResources, error)
 	GetServiceLanguages(ctx context.Context, namespace string) (map[string]string, error)
+}
+
+type evalTimeCtxKey struct{}
+
+// WithEvalTime binds a Unix-second evaluation timestamp to ctx so Prometheus
+// instant queries evaluate historical states when inspecting custom time ranges.
+func WithEvalTime(ctx context.Context, evalSec int64) context.Context {
+	if evalSec <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, evalTimeCtxKey{}, evalSec)
+}
+
+// EvalTimeFromContext returns the Unix-second evaluation timestamp if bound.
+func EvalTimeFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if v, ok := ctx.Value(evalTimeCtxKey{}).(int64); ok && v > 0 {
+		return v
+	}
+	return 0
 }
 
 type Client struct {
@@ -39,58 +62,43 @@ type queryResult struct {
 }
 
 type queryData struct {
-	ResultType string          `json:"resultType"`
-	Result     json.RawMessage `json:"result"`
+	Result json.RawMessage `json:"result"`
 }
 
 func NewClient(baseURL string) *Client {
 	return &Client{
 		baseURL: baseURL,
-		client:  &http.Client{Timeout: 30 * time.Second},
+		client:  httpclient.NewDefaultClient(),
 	}
 }
 
 func (c *Client) Query(ctx context.Context, query string) (json.RawMessage, error) {
-	u := fmt.Sprintf("%s/api/v1/query?query=%s", c.baseURL, url.QueryEscape(query))
+	params := url.Values{}
+	params.Set("query", query)
+	if evalSec := EvalTimeFromContext(ctx); evalSec > 0 {
+		params.Set("time", strconv.FormatInt(evalSec, 10))
+	}
+	u := fmt.Sprintf("%s/api/v1/query?%s", c.baseURL, params.Encode())
 	return c.doQuery(ctx, u, query, "query")
 }
 
-func (c *Client) QueryRange(ctx context.Context, query, start, end, step string) (json.RawMessage, error) {
+func (c *Client) QueryRange(ctx context.Context, query string, startSec, endSec, stepSec int64) (json.RawMessage, error) {
+	if stepSec <= 0 {
+		stepSec = 60
+	}
 	params := url.Values{}
 	params.Set("query", query)
-	params.Set("start", start)
-	params.Set("end", end)
-	params.Set("step", step)
-	u := c.baseURL + "/api/v1/query_range?" + params.Encode()
+	params.Set("start", strconv.FormatInt(startSec, 10))
+	params.Set("end", strconv.FormatInt(endSec, 10))
+	params.Set("step", strconv.FormatInt(stepSec, 10)+"s")
+	u := fmt.Sprintf("%s/api/v1/query_range?%s", c.baseURL, params.Encode())
 	return c.doQuery(ctx, u, query, "range query")
 }
 
 func (c *Client) doQuery(ctx context.Context, fullURL, query, kind string) (json.RawMessage, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", fullURL, nil)
+	result, err := httpclient.GetJSON[queryResult](ctx, c.client, fullURL, "Prometheus "+kind)
 	if err != nil {
-		slog.Warn("could not build Prometheus request", "kind", kind, "query", query, "error", err)
-		return nil, err
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		wrapped := fmt.Errorf("prometheus %s failed: %w", kind, err)
-		slog.Warn("Prometheus request failed", "kind", kind, "query", query, "error", wrapped)
-		return nil, wrapped
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		slog.Warn("could not read Prometheus response", "kind", kind, "query", query, "error", err)
-		return nil, err
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		wrapped := fmt.Errorf("Prometheus returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		slog.Warn("Prometheus request failed", "kind", kind, "query", query, "error", wrapped)
-		return nil, wrapped
-	}
-	var result queryResult
-	if err := json.Unmarshal(body, &result); err != nil {
-		slog.Warn("could not decode Prometheus response", "kind", kind, "query", query, "error", err)
+		slog.Warn("Prometheus request failed", "kind", kind, "query", query, "error", err)
 		return nil, err
 	}
 	if result.Status != "success" {
@@ -113,11 +121,9 @@ func fetchParallelWithErrors(queries ...func() (json.RawMessage, error)) ([]json
 	errs := make([]error, len(queries))
 	var wg sync.WaitGroup
 	for i, q := range queries {
-		wg.Add(1)
-		go func(i int, q func() (json.RawMessage, error)) {
-			defer wg.Done()
+		wg.Go(func() {
 			results[i], errs[i] = q()
-		}(i, q)
+		})
 	}
 	wg.Wait()
 	return results, errs

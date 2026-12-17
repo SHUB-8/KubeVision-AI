@@ -6,12 +6,12 @@ Cluster + stack lifecycle for the single-node k3s dev box. Run from repo root.
 `cleanup-monitoring.sh`, `setup-phase1.sh` and `setup-phase2.sh` are gone —
 their features now live in `setup.sh` and `all.sh`).
 
-| Script | Owns | When to run |
-|---|---|---|
-| `setup.sh` | One-time: host prereqs, k3s cluster, observability stack | Once per machine (or `setup.sh stack` on an existing cluster) |
-| `all.sh` | Everything daily: lifecycle, port-forwards, backend, UI, in-cluster stack operations, purge | Every session |
-| `dev-up.sh` | Host dev processes only: port-forwards, backend, Vite, reload | While coding |
-| `demo-app.sh` | The observed demo app (`ns/boutique`) | Demo setup / pause / cleanup |
+| Script        | Owns                                                                                        | When to run                                                   |
+| ------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `setup.sh`    | One-time: host prereqs, k3s cluster, observability stack                                    | Once per machine (or `setup.sh stack` on an existing cluster) |
+| `all.sh`      | Everything daily: lifecycle, port-forwards, backend, UI, in-cluster stack operations, purge | Every session                                                 |
+| `dev-up.sh`   | Host dev processes only: port-forwards, backend, Vite, reload                               | While coding                                                  |
+| `demo-app.sh` | The observed demo app (`ns/boutique`)                                                       | Demo setup / pause / cleanup                                  |
 
 ## Quickstart — fresh machine
 

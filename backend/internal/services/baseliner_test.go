@@ -225,9 +225,9 @@ func TestBaselinerFreezesServicesWithActiveRedIncidents(t *testing.T) {
 
 	store := storage.NewMemoryStore()
 	defer store.Close()
-	if err := store.SaveBaseline(models.Baseline{
+	if err := store.SaveBaselinesBatch([]models.Baseline{{
 		Namespace: "boutique", Service: "checkout", Endpoint: "/", Metric: "latency_p95", Value: 0.05, Window: "5m",
-	}); err != nil {
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SaveIncident(models.Incident{

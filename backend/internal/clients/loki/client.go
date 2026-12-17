@@ -1,19 +1,20 @@
 package loki
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kubevision/backend/internal/clients/httpclient"
 	"github.com/kubevision/backend/models"
 )
 
@@ -28,8 +29,7 @@ type lokiResponse struct {
 }
 
 type lokiData struct {
-	ResultType string       `json:"resultType"`
-	Result     []lokiStream `json:"result"`
+	Result []lokiStream `json:"result"`
 }
 
 type lokiStream struct {
@@ -40,7 +40,7 @@ type lokiStream struct {
 func NewClient(baseURL string) *Client {
 	return &Client{
 		baseURL: baseURL,
-		client:  &http.Client{Timeout: 30 * time.Second},
+		client:  httpclient.NewDefaultClient(),
 	}
 }
 
@@ -63,34 +63,10 @@ func (c *Client) QueryRangeWithDirection(ctx context.Context, logQL string, star
 	params.Set("direction", direction)
 
 	u := fmt.Sprintf("%s/loki/api/v1/query_range?%s", c.baseURL, params.Encode())
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	lokiResp, err := httpclient.GetJSON[lokiResponse](ctx, c.client, u, "Loki range query")
 	if err != nil {
-		slog.Warn("could not build Loki range query request", "query", logQL, "error", err)
+		slog.Warn("Loki range query failed", "query", logQL, "error", err)
 		return nil, err
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		wrapped := fmt.Errorf("loki query failed: %w", err)
-		slog.Warn("Loki range query failed", "query", logQL, "error", wrapped)
-		return nil, wrapped
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		slog.Warn("could not read Loki range query response", "query", logQL, "error", err)
-		return nil, err
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		wrapped := fmt.Errorf("Loki returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		slog.Warn("Loki range query failed", "query", logQL, "error", wrapped)
-		return nil, wrapped
-	}
-
-	var lokiResp lokiResponse
-	if err := json.Unmarshal(body, &lokiResp); err != nil {
-		slog.Warn("could not decode Loki range query response", "query", logQL, "error", err)
-		return nil, fmt.Errorf("failed to parse loki response: %w", err)
 	}
 	if lokiResp.Status != "success" {
 		wrapped := fmt.Errorf("Loki query status %q", lokiResp.Status)
@@ -115,19 +91,19 @@ func (c *Client) QueryRangeWithDirection(ctx context.Context, logQL string, star
 	// Loki returns one sorted list per stream; flattening them as-is yields a
 	// stream-major order that reads as shuffled once several pods are queried
 	// together. Merge by timestamp respecting the requested query direction.
-	sort.SliceStable(entries, func(i, j int) bool {
-		ti, tiErr := strconv.ParseInt(entries[i].Timestamp, 10, 64)
-		tj, tjErr := strconv.ParseInt(entries[j].Timestamp, 10, 64)
+	slices.SortStableFunc(entries, func(a, b models.LogEntry) int {
+		ti, tiErr := strconv.ParseInt(a.Timestamp, 10, 64)
+		tj, tjErr := strconv.ParseInt(b.Timestamp, 10, 64)
 		if direction == "forward" {
 			if tiErr != nil || tjErr != nil {
-				return entries[i].Timestamp < entries[j].Timestamp
+				return cmp.Compare(a.Timestamp, b.Timestamp)
 			}
-			return ti < tj
+			return cmp.Compare(ti, tj)
 		}
 		if tiErr != nil || tjErr != nil {
-			return entries[i].Timestamp > entries[j].Timestamp
+			return cmp.Compare(b.Timestamp, a.Timestamp)
 		}
-		return ti > tj
+		return cmp.Compare(tj, ti)
 	})
 	if len(entries) > limit {
 		entries = entries[:limit]
@@ -152,18 +128,10 @@ func BuildLogQLForPods(namespace string, pods []string, filter string) string {
 		patterns = append(patterns, regexp.QuoteMeta(pod))
 	}
 	if len(patterns) > 0 {
-		sort.Strings(patterns)
+		slices.Sort(patterns)
 		selectors += fmt.Sprintf(`, kubernetes_pod_name=~%s`, strconv.Quote("^("+strings.Join(patterns, "|")+")$"))
 	}
-	query := fmt.Sprintf(`{%s}`, selectors)
-	if filter != "" {
-		f := filter
-		if !strings.HasPrefix(f, "(?") {
-			f = "(?i)" + f
-		}
-		query += fmt.Sprintf(` |~ %s`, strconv.Quote(f))
-	}
-	return query
+	return appendLogQLFilters(selectors, filter)
 }
 
 // BuildLogQLForServices selects the pods of several services in one query.
@@ -182,15 +150,7 @@ func BuildLogQLForServices(namespace string, services []string, filter string) s
 	if len(patterns) > 0 {
 		selectors += fmt.Sprintf(`, kubernetes_pod_name=~%s`, strconv.Quote("("+strings.Join(patterns, "|")+")"))
 	}
-	query := fmt.Sprintf(`{%s}`, selectors)
-	if filter != "" {
-		f := filter
-		if !strings.HasPrefix(f, "(?") {
-			f = "(?i)" + f
-		}
-		query += fmt.Sprintf(` |~ %s`, strconv.Quote(f))
-	}
-	return query
+	return appendLogQLFilters(selectors, filter)
 }
 
 func BuildLogQL(namespace, pod, filter string) string {
@@ -208,6 +168,10 @@ func BuildLogQL(namespace, pod, filter string) string {
 		podPattern := regexp.QuoteMeta(pod) + "($|[-.]).*"
 		selectors += fmt.Sprintf(`, kubernetes_pod_name=~%s`, strconv.Quote(podPattern))
 	}
+	return appendLogQLFilters(selectors, filter)
+}
+
+func appendLogQLFilters(selectors, filter string) string {
 	query := fmt.Sprintf(`{%s}`, selectors)
 	if filter != "" {
 		f := filter
@@ -223,21 +187,7 @@ func BuildLogQL(namespace, pod, filter string) string {
 // (not /ready) because that path is also proxied by the loki-gateway nginx
 // config that the Helm chart deploys in front of Loki.
 func (c *Client) Health(ctx context.Context) error {
-	u := fmt.Sprintf("%s/loki/api/v1/labels?limit=1", c.baseURL)
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("loki health check failed: %w", err)
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("loki unhealthy: status %d", resp.StatusCode)
-	}
-	return nil
+	return httpclient.ProbeHealth(ctx, c.client, fmt.Sprintf("%s/loki/api/v1/labels?limit=1", c.baseURL), "loki")
 }
 
 // normalizeLogLine unwraps structured log envelopes. Fluent Bit forwards some
@@ -260,10 +210,9 @@ type lokiMatrixResponse struct {
 	Status string `json:"status"`
 	Error  string `json:"error,omitempty"`
 	Data   struct {
-		ResultType string `json:"resultType"`
-		Result     []struct {
+		Result []struct {
 			Metric map[string]string `json:"metric"`
-			Values [][]interface{}   `json:"values"`
+			Values [][]any           `json:"values"`
 		} `json:"result"`
 	} `json:"data"`
 }
@@ -288,11 +237,6 @@ func ResolveLogVolumeStep(startSec, endSec int64, step string) (string, int64, e
 		return "", 0, fmt.Errorf("invalid log volume step %q: must be between 1s and 24h", step)
 	}
 	return dur.String(), int64(dur.Seconds()), nil
-}
-
-// GetLogVolume returns log entry volume and error counts bucketed over time across a time window.
-func (c *Client) GetLogVolume(ctx context.Context, namespace, service string, startSec, endSec int64, step string) ([]models.LogVolumeBucket, error) {
-	return c.GetLogVolumeWithPods(ctx, namespace, service, nil, startSec, endSec, step)
 }
 
 // GetLogVolumeWithPods computes log volume using explicit pod names when resolved, falling back to service matching.
@@ -323,24 +267,8 @@ func (c *Client) GetLogVolumeWithPods(ctx context.Context, namespace, service st
 		params.Set("step", step)
 
 		u := fmt.Sprintf("%s/loki/api/v1/query_range?%s", c.baseURL, params.Encode())
-		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		matrixResp, err := httpclient.GetJSON[lokiMatrixResponse](ctx, c.client, u, "Loki query_range")
 		if err != nil {
-			return nil, err
-		}
-		resp, err := c.client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-			return nil, fmt.Errorf("loki query_range status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-		var matrixResp lokiMatrixResponse
-		if err := json.Unmarshal(body, &matrixResp); err != nil {
 			return nil, err
 		}
 		if matrixResp.Status != "" && matrixResp.Status != "success" {
@@ -386,7 +314,7 @@ func (c *Client) GetLogVolumeWithPods(ctx context.Context, namespace, service st
 	for ts := range totalCounts {
 		timestamps = append(timestamps, ts)
 	}
-	sort.Slice(timestamps, func(i, j int) bool { return timestamps[i] < timestamps[j] })
+	slices.Sort(timestamps)
 
 	buckets := make([]models.LogVolumeBucket, len(timestamps))
 	for i, ts := range timestamps {

@@ -1,12 +1,15 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/kubevision/backend/internal/clients/k8s"
@@ -23,7 +26,7 @@ func (h *Handlers) GetClusterInfo(c *gin.Context) {
 
 	info, err := h.k8sClient.GetClusterInfo(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondInternalError(c, "get cluster info", err)
 		return
 	}
 	namespace, ok := h.requestNamespace(c)
@@ -51,17 +54,13 @@ func (h *Handlers) GetClusterInfo(c *gin.Context) {
 			wg         sync.WaitGroup
 		)
 		if len(info.Pods) > 0 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				podRes, _ = h.promClient.FetchPodResources(ctx, namespace)
-			}()
+			})
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			clusterRes, clusterErr = h.promClient.FetchClusterResources(ctx)
-		}()
+		})
 		wg.Wait()
 
 		for i := range info.Pods {
@@ -102,14 +101,14 @@ func (h *Handlers) activeNamespaces(ctx context.Context) []string {
 		if list, err := h.k8sClient.GetNamespaces(ctx); err == nil {
 			filtered := k8s.FilterUserNamespaces(list, h.defaultNamespace)
 			if len(filtered) > 0 {
-				sort.Slice(filtered, func(i, j int) bool {
-					if filtered[i] == h.defaultNamespace {
-						return true
+				slices.SortFunc(filtered, func(a, b string) int {
+					if a == h.defaultNamespace {
+						return -1
 					}
-					if filtered[j] == h.defaultNamespace {
-						return false
+					if b == h.defaultNamespace {
+						return 1
 					}
-					return filtered[i] < filtered[j]
+					return cmp.Compare(a, b)
 				})
 				return filtered
 			}
@@ -140,7 +139,7 @@ func (h *Handlers) GetBaselines(c *gin.Context) {
 	}
 	baselines, err := h.baseliner.GetBaselines(namespace, service, window)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondInternalError(c, "list baselines", err)
 		return
 	}
 	c.JSON(http.StatusOK, baselines)
@@ -160,11 +159,41 @@ func (h *Handlers) GetK8sEvents(c *gin.Context) {
 		}
 		limit = parsed
 	}
+	var startSec, endSec int64
+	rawStart := strings.TrimSpace(c.Query("start"))
+	rawEnd := strings.TrimSpace(c.Query("end"))
+	if rawStart != "" || rawEnd != "" {
+		if rawStart == "" || rawEnd == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "both start and end Unix-second timestamps must be provided together"})
+			return
+		}
+		var err1, err2 error
+		startSec, err1 = strconv.ParseInt(rawStart, 10, 64)
+		endSec, err2 = strconv.ParseInt(rawEnd, 10, 64)
+		if err1 != nil || err2 != nil || startSec <= 0 || endSec <= startSec {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "start and end must be valid increasing Unix-second timestamps"})
+			return
+		}
+	}
 
 	events, err := h.store.ListK8sEvents(namespace, limit)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondInternalError(c, "list kubernetes events", err)
 		return
+	}
+	if startSec > 0 && endSec > startSec {
+		filtered := make([]models.KubernetesEvent, 0, len(events))
+		for _, ev := range events {
+			ts, parseErr := time.Parse(time.RFC3339, ev.LastObservedAt)
+			if parseErr != nil {
+				continue
+			}
+			sec := ts.Unix()
+			if sec >= startSec && sec <= endSec {
+				filtered = append(filtered, ev)
+			}
+		}
+		events = filtered
 	}
 	c.JSON(http.StatusOK, events)
 }
@@ -180,7 +209,7 @@ func (h *Handlers) RecalculateBaselines(c *gin.Context) {
 	}
 	force := c.Query("force") != "false"
 	if err := h.baseliner.CalculateBaselinesWithOptions(c.Request.Context(), namespace, window, services.BaselineOptions{Force: force}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondInternalError(c, "recalculate baselines", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "message": "baselines recalculated"})

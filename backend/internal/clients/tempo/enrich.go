@@ -1,7 +1,8 @@
 package tempo
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strings"
 	"time"
 
@@ -110,8 +111,8 @@ func enrichGenericRPCNames(spans []models.Span) {
 			candidates = append(candidates, candidate{generic: gi, source: si, score: score})
 		}
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		return candidates[i].score < candidates[j].score
+	slices.SortStableFunc(candidates, func(a, b candidate) int {
+		return cmp.Compare(a.score, b.score)
 	})
 
 	usedGeneric := make(map[int]bool, len(generic))

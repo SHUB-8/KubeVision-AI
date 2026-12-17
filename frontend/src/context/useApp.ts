@@ -9,11 +9,19 @@ export interface LogSeed {
   fromNs?: number;
   toNs?: number;
   label?: string;
+  callerPivot?: boolean;
+  callerIdentifiers?: string[];
 }
 
 export interface TraceSeed {
   minDurationMs?: number;
   status?: 'error';
+  targetService?: string;
+}
+
+export interface CustomTimeRange {
+  startMs: number;
+  endMs: number;
 }
 
 export interface OpenLogsOptions extends LogSeed {
@@ -37,6 +45,8 @@ export interface AppContextType {
   setActiveNamespace: (ns: string) => void;
   timeWindow: string;
   setTimeWindow: (w: string) => void;
+  customRange: CustomTimeRange | null;
+  setCustomRange: (range: CustomTimeRange | null) => void;
   refreshInterval: number;
   setRefreshInterval: (sec: number) => void;
   refreshCount: number;
@@ -61,7 +71,6 @@ export interface AppContextType {
   openTraces: (opts: OpenTracesOptions) => void;
   openServiceView: (service: string) => void;
   navResetCount: number;
-  triggerNavReset: () => void;
   configReady: boolean;
   persistToasts: boolean;
   setPersistToasts: (persist: boolean) => void;

@@ -515,7 +515,7 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
               {hasAnyBaselines && (
                 <span
                   className="flex items-center gap-1.5"
-                  title="Dashed cyan marker shows that endpoint's BadgerDB P95 baseline when it falls inside this trace window (skipped for spans <= 5 ms min-bucket floor and off-chart P95s)."
+                  title="Dashed cyan marker shows that endpoint's stored P95 baseline when it falls inside this trace window (skipped for spans <= 5 ms min-bucket floor and off-chart P95s)."
                 >
                   <span className="inline-block w-0.5 h-3 border-l border-dashed border-cyan-300 shrink-0" />
                   <span>baseline p95</span>
@@ -601,7 +601,7 @@ export const TraceWaterfall: React.FC<TraceWaterfallProps> = ({ trace, onBack })
                       ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300'
                       : 'border-slate-700 bg-slate-800/80 text-slate-400 hover:text-slate-200'
                   }`}
-                  title="Overlay historical BadgerDB P95 latency baselines onto span bars"
+                  title="Overlay stored P95 latency baselines onto span bars"
                 >
                   {showBaselines ? 'Baselines: On' : 'Baselines: Off'}
                 </button>

@@ -2,6 +2,8 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
 import { usePolledResource } from '../../hooks/usePolledResource';
+import { useUrlQueryState } from '../../hooks/useUrlQueryState';
+import { toEpochSecondsRange } from '../../lib/urlState';
 import { Trace } from '../../types/api';
 import { TraceWaterfall } from './TraceWaterfall';
 import { traceDurationMs, traceSpanCount, traceStartNs, traceHasError, isFailingSpan } from '../../lib/trace';
@@ -19,6 +21,10 @@ import {
   Copy,
   Check,
   X,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
+  Hash,
 } from 'lucide-react';
 
 const MIN_DURATIONS = [
@@ -29,10 +35,36 @@ const MIN_DURATIONS = [
   { label: '≥ 500 ms', value: 500 },
 ];
 
+type TraceSortKey =
+  | 'newest'
+  | 'oldest'
+  | 'duration_desc'
+  | 'duration_asc'
+  | 'spans_desc'
+  | 'spans_asc'
+  | 'errors_first';
+
+const SORT_OPTIONS: readonly { label: string; value: TraceSortKey }[] = [
+  { label: 'Newest first', value: 'newest' },
+  { label: 'Oldest first', value: 'oldest' },
+  { label: 'Slowest first', value: 'duration_desc' },
+  { label: 'Fastest first', value: 'duration_asc' },
+  { label: 'Most spans', value: 'spans_desc' },
+  { label: 'Fewest spans', value: 'spans_asc' },
+  { label: 'Errors first', value: 'errors_first' },
+];
+
+const TRACE_ID_HEX_RE = /^[0-9a-fA-F]{16,32}$/;
+
+function isValidSort(val: string | null): val is TraceSortKey {
+  return Boolean(val && SORT_OPTIONS.some((opt) => opt.value === val));
+}
+
 export const TracesView: React.FC = () => {
   const {
     activeNamespace,
     timeWindow,
+    customRange,
     refreshCount,
     selectedService,
     selectedTraceId,
@@ -43,48 +75,125 @@ export const TracesView: React.FC = () => {
     addToast,
   } = useApp();
 
-  const [limit, setLimit] = useState<number>(25);
+  const [urlState, setUrlState] = useUrlQueryState<{
+    service: string;
+    targetService: string;
+    op: string;
+    sort: TraceSortKey;
+    status: '' | 'error';
+    minDur: number;
+    limit: number;
+  }>({
+    service: { defaultValue: '', parse: (v) => v ?? '', serialize: (v) => v || null },
+    targetService: { defaultValue: '', parse: (v) => v ?? '', serialize: (v) => v || null },
+    op: { defaultValue: '', parse: (v) => v ?? '', serialize: (v) => v || null },
+    sort: {
+      defaultValue: 'newest',
+      parse: (v) => (isValidSort(v) ? v : 'newest'),
+      serialize: (v) => (v !== 'newest' ? v : null),
+    },
+    status: {
+      defaultValue: '',
+      parse: (v) => (v === 'error' ? 'error' : ''),
+      serialize: (v) => (v === 'error' ? 'error' : null),
+    },
+    minDur: {
+      defaultValue: 0,
+      parse: (v) => {
+        const n = Number(v);
+        return MIN_DURATIONS.some((d) => d.value === n) ? n : 0;
+      },
+      serialize: (v) => (v > 0 ? String(v) : null),
+    },
+    limit: {
+      defaultValue: 25,
+      parse: (v) => {
+        const n = Number(v);
+        return [10, 25, 50].includes(n) ? n : 25;
+      },
+      serialize: (v) => (v !== 25 ? String(v) : null),
+    },
+  });
 
-  // Debounced copy of the filter so typing doesn't fire one query per keystroke.
-  const [serviceFilter, setServiceFilter] = useState<string>(selectedService || '');
+  const limit = urlState.limit;
+  const sortBy = urlState.sort;
+  const statusFilter = urlState.status;
+  const errorsOnly = statusFilter === 'error';
+  const minDurMs = urlState.minDur;
+  const targetServiceFilter = urlState.targetService;
+
+  // Debounced copies of text inputs so typing doesn't fire one query per keystroke.
+  const [serviceFilter, setServiceFilter] = useState<string>(
+    () => selectedService || urlState.service,
+  );
   const [debouncedService, setDebouncedService] = useState<string>(serviceFilter);
-
-  // Client-side result filters: error spans only, and a minimum duration.
-  const [errorsOnly, setErrorsOnly] = useState<boolean>(false);
-  const [statusFilter, setStatusFilter] = useState<'' | 'error'>('');
-  const [minDurMs, setMinDurMs] = useState<number>(0);
+  const [operationFilter, setOperationFilter] = useState<string>(() => urlState.op);
+  const [debouncedOperation, setDebouncedOperation] = useState<string>(operationFilter);
+  const [traceIdInput, setTraceIdInput] = useState<string>('');
+  const [traceIdError, setTraceIdError] = useState<string | null>(null);
 
   const { data: traces, loading, error, reload: fetchTraces } = usePolledResource<Trace[]>(
-    (signal) =>
-      api.getTraces(
-        debouncedService || undefined,
-        limit,
-        timeWindow || undefined,
-        statusFilter || undefined,
-        minDurMs > 0 ? minDurMs : undefined,
-        activeNamespace || undefined,
-        signal
-      ),
+    (signal) => {
+      const rangeBounds = toEpochSecondsRange(customRange);
+      return api.getTraces(
+        {
+          namespace: activeNamespace || undefined,
+          serviceName: debouncedService || undefined,
+          targetService: targetServiceFilter || undefined,
+          operation: debouncedOperation || undefined,
+          sort: sortBy,
+          limit,
+          window: customRange ? undefined : timeWindow || undefined,
+          start: rangeBounds.start,
+          end: rangeBounds.end,
+          status: statusFilter || undefined,
+          minDurationMs: minDurMs > 0 ? minDurMs : undefined,
+        },
+        signal,
+      );
+    },
     {
       initialData: [],
       refreshCount,
-      deps: [debouncedService, limit, timeWindow, statusFilter, minDurMs, activeNamespace],
+      deps: [
+        debouncedService,
+        targetServiceFilter,
+        debouncedOperation,
+        sortBy,
+        limit,
+        timeWindow,
+        customRange,
+        statusFilter,
+        minDurMs,
+        activeNamespace,
+      ],
       enabled: !selectedTraceId,
     }
   );
 
-  // One-shot seed: a cross-view navigation (e.g. topology "Slow traces") may
-  // preset the minimum-duration filter. Apply once, then clear.
+  // One-shot seed: a cross-view navigation (e.g. topology "Slow traces" or edge drawer) may
+  // preset filters. Apply once, then clear.
   useEffect(() => {
-    if (traceSeed?.minDurationMs !== undefined) {
-      setMinDurMs((prev) => Math.max(prev, traceSeed.minDurationMs ?? 0));
+    if (!traceSeed) return;
+    const patch: Partial<{
+      minDur: number;
+      status: '' | 'error';
+      targetService: string;
+    }> = {};
+    if (traceSeed.minDurationMs !== undefined) {
+      patch.minDur = Math.max(minDurMs, traceSeed.minDurationMs);
     }
-    if (traceSeed?.status === 'error') {
-      setStatusFilter('error');
-      setErrorsOnly(true);
+    if (traceSeed.status === 'error') {
+      patch.status = 'error';
     }
-    if (traceSeed) setTraceSeed(null);
-  }, [traceSeed, setTraceSeed]);
+    if (traceSeed.targetService !== undefined) {
+      patch.targetService = traceSeed.targetService;
+    }
+    if (Object.keys(patch).length > 0) {
+      setUrlState(patch);
+    }
+    setTraceSeed(null);
+  }, [traceSeed, setTraceSeed, setUrlState, minDurMs]);
 
   // Service names for the search autocomplete (datalist), from the services API.
   const [serviceNames, setServiceNames] = useState<string[]>([]);
@@ -111,29 +220,73 @@ export const TracesView: React.FC = () => {
     initialNavResetRef.current = navResetCount;
     setServiceFilter('');
     setDebouncedService('');
-    setErrorsOnly(false);
-    setStatusFilter('');
-    setMinDurMs(0);
+    setOperationFilter('');
+    setDebouncedOperation('');
+    setTraceIdInput('');
+    setTraceIdError(null);
+    setUrlState({
+      service: '',
+      targetService: '',
+      op: '',
+      sort: 'newest',
+      status: '',
+      minDur: 0,
+      limit: 25,
+    });
     setActiveTrace(null);
-  }, [navResetCount]);
+  }, [navResetCount, setUrlState]);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedService(serviceFilter), 300);
+    const t = setTimeout(() => {
+      setDebouncedService(serviceFilter);
+      setUrlState({ service: serviceFilter });
+    }, 300);
     return () => clearTimeout(t);
-  }, [serviceFilter]);
+  }, [serviceFilter, setUrlState]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedOperation(operationFilter);
+      setUrlState({ op: operationFilter });
+    }, 300);
+    return () => clearTimeout(t);
+  }, [operationFilter, setUrlState]);
 
   useEffect(() => {
     if (selectedService && selectedService !== serviceFilter) {
       setServiceFilter(selectedService);
+      setDebouncedService(selectedService);
+      setUrlState({ service: selectedService });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedService]);
+  }, [selectedService, serviceFilter, setUrlState]);
 
   useEffect(() => {
-    api.getServices(activeNamespace, timeWindow)
+    api.getServices(activeNamespace, timeWindow, undefined, toEpochSecondsRange(customRange))
       .then((svcs) => setServiceNames(svcs.map((s) => s.name)))
       .catch(() => {});
-  }, [activeNamespace, timeWindow]);
+  }, [activeNamespace, timeWindow, customRange]);
+
+  const handleTraceIdLookup = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = traceIdInput.trim();
+    if (!trimmed) return;
+    if (!TRACE_ID_HEX_RE.test(trimmed)) {
+      setTraceIdError('Enter a 16–32 character hex Trace ID.');
+      return;
+    }
+    setTraceIdError(null);
+    setSelectedTraceId(trimmed.toLowerCase());
+  };
+
+  const toggleHeaderSort = (column: 'time' | 'duration' | 'spans') => {
+    if (column === 'time') {
+      setUrlState({ sort: sortBy === 'newest' ? 'oldest' : 'newest' });
+    } else if (column === 'duration') {
+      setUrlState({ sort: sortBy === 'duration_desc' ? 'duration_asc' : 'duration_desc' });
+    } else {
+      setUrlState({ sort: sortBy === 'spans_desc' ? 'spans_asc' : 'spans_desc' });
+    }
+  };
 
   // The two result filters are applied client-side: the fetched set already
   // carries spans (status codes) and durations, so filtering stays instant.
@@ -160,7 +313,6 @@ export const TracesView: React.FC = () => {
     } else {
       setActiveTrace(null);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTraceId]);
 
   const loadTraceDetail = async (traceId: string) => {
@@ -192,83 +344,167 @@ export const TracesView: React.FC = () => {
 
   return (
     <div className="p-4 lg:p-8 space-y-4">
-      {/* Search & Filter Controls */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 rounded-md bg-slate-900/60 border border-slate-800">
-        <div className="relative w-full sm:w-80">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            id="traces-service-filter"
-            name="traceServiceFilter"
-            type="text"
-            list="trace-services"
-            placeholder="Filter by service name..."
-            aria-label="Filter traces by service name"
-            value={serviceFilter}
-            onChange={(e) => setServiceFilter(e.target.value)}
-            className="w-full pl-9 pr-8 py-2 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
-          />
-          {serviceFilter && (
-            <IconButton
-              onClick={() => setServiceFilter('')}
-              label="Clear service filter"
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+      {/* Search, Trace ID Lookup & Filter Controls */}
+      <div className="flex flex-col gap-3 p-4 rounded-md bg-slate-900/60 border border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">
+            <div className="relative w-full sm:w-56">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                id="traces-service-filter"
+                name="traceServiceFilter"
+                type="text"
+                list="trace-services"
+                placeholder="Filter by service..."
+                aria-label="Filter traces by service name"
+                value={serviceFilter}
+                onChange={(e) => setServiceFilter(e.target.value)}
+                className="w-full pl-9 pr-8 py-1.5 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
+              />
+              {serviceFilter && (
+                <IconButton
+                  onClick={() => setServiceFilter('')}
+                  label="Clear service filter"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </IconButton>
+              )}
+              <datalist id="trace-services">
+                {serviceNames.map((name) => (
+                  <option key={name} value={name} />
+                ))}
+              </datalist>
+            </div>
+
+            <div className="relative w-full sm:w-56">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                id="traces-operation-filter"
+                name="traceOperationFilter"
+                type="text"
+                placeholder="Filter operation (e.g. POST /cart)..."
+                aria-label="Filter traces by operation or endpoint"
+                value={operationFilter}
+                onChange={(e) => setOperationFilter(e.target.value)}
+                className="w-full pl-9 pr-8 py-1.5 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
+              />
+              {operationFilter && (
+                <IconButton
+                  onClick={() => setOperationFilter('')}
+                  label="Clear operation filter"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </IconButton>
+              )}
+            </div>
+
+            <form onSubmit={handleTraceIdLookup} className="flex items-center gap-1.5">
+              <div className="relative w-48 sm:w-56">
+                <Hash className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  id="traces-id-lookup"
+                  name="traceIdLookup"
+                  type="text"
+                  placeholder="Jump to Trace ID..."
+                  aria-label="Jump directly to a Trace ID"
+                  value={traceIdInput}
+                  onChange={(e) => {
+                    setTraceIdInput(e.target.value);
+                    if (traceIdError) setTraceIdError(null);
+                  }}
+                  className="w-full pl-8 pr-2 py-1.5 rounded-md bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-400 focus:border-cyan-500 font-mono"
+                />
+              </div>
+              <button
+                type="submit"
+                className="min-h-7 px-2.5 py-1 rounded-md border border-slate-700 bg-slate-800 text-[11px] font-mono text-slate-200 hover:border-cyan-500/50 hover:text-cyan-200 cursor-pointer"
+              >
+                Open
+              </button>
+            </form>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 justify-end text-xs font-mono">
+            <ToggleButton
+              pressed={errorsOnly}
+              onClick={() => setUrlState({ status: errorsOnly ? '' : 'error' })}
+              className={`btn-press flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium ${
+                errorsOnly
+                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                  : 'bg-slate-800/80 border-[var(--color-control-border)] text-slate-400 hover:text-slate-200'
+              }`}
+              title="Show only traces containing an error span"
             >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </IconButton>
-          )}
-          <datalist id="trace-services">
-            {serviceNames.map((name) => (
-              <option key={name} value={name} />
-            ))}
-          </datalist>
+              <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Errors</span>
+            </ToggleButton>
+
+            <select
+              id="traces-min-duration"
+              name="traceMinDuration"
+              aria-label="Minimum trace duration"
+              value={minDurMs}
+              onChange={(e) => setUrlState({ minDur: Number(e.target.value) })}
+              className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
+              title="Minimum trace duration"
+            >
+              {MIN_DURATIONS.map((d) => (
+                <option key={d.value} value={d.value}>{d.label}</option>
+              ))}
+            </select>
+
+            <select
+              id="traces-sort"
+              name="traceSort"
+              aria-label="Sort traces"
+              value={sortBy}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (isValidSort(val)) setUrlState({ sort: val });
+              }}
+              className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
+              title="Sort traces"
+            >
+              {SORT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
+            </select>
+
+            <label htmlFor="traces-limit" className="text-slate-400">Limit:</label>
+            <select
+              id="traces-limit"
+              name="traceLimit"
+              value={limit}
+              onChange={(e) => setUrlState({ limit: Number(e.target.value) })}
+              className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
+            >
+              <option value={10}>10 Traces</option>
+              <option value={25}>25 Traces</option>
+              <option value={50}>50 Traces</option>
+            </select>
+          </div>
         </div>
 
-        <div className="flex items-center gap-3 w-full sm:w-auto justify-end text-xs font-mono">
-          <ToggleButton
-            pressed={errorsOnly}
-            onClick={() => {
-              const next = !errorsOnly;
-              setErrorsOnly(next);
-              setStatusFilter(next ? 'error' : '');
-            }}
-            className={`btn-press flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-[11px] font-medium ${
-              errorsOnly
-                ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                : 'bg-slate-800/80 border-[var(--color-control-border)] text-slate-400 hover:text-slate-200'
-            }`}
-            title="Show only traces containing an error span"
-          >
-            <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Errors</span>
-          </ToggleButton>
-
-          <select
-            id="traces-min-duration"
-            name="traceMinDuration"
-            aria-label="Minimum trace duration"
-            value={minDurMs}
-            onChange={(e) => setMinDurMs(Number(e.target.value))}
-            className="bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
-            title="Minimum trace duration"
-          >
-            {MIN_DURATIONS.map((d) => (
-              <option key={d.value} value={d.value}>{d.label}</option>
-            ))}
-          </select>
-
-          <label htmlFor="traces-limit" className="text-slate-400">Limit:</label>
-          <select
-            id="traces-limit"
-            name="traceLimit"
-            value={limit}
-            onChange={(e) => setLimit(Number(e.target.value))}
-            className="bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-slate-200 focus:border-cyan-500 cursor-pointer"
-          >
-            <option value={10}>10 Traces</option>
-            <option value={25}>25 Traces</option>
-            <option value={50}>50 Traces</option>
-          </select>
-        </div>
+        {(traceIdError || targetServiceFilter) && (
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+            {targetServiceFilter && (
+              <span className="inline-flex items-center gap-1.5 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-cyan-200">
+                <span>Target: {targetServiceFilter}</span>
+                <button
+                  type="button"
+                  aria-label="Clear target service filter"
+                  onClick={() => setUrlState({ targetService: '' })}
+                  className="text-cyan-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+            {traceIdError && <span className="text-rose-400">{traceIdError}</span>}
+          </div>
+        )}
       </div>
 
       {statusFilter === 'error' && (
@@ -278,11 +514,8 @@ export const TracesView: React.FC = () => {
             usually exist as span/status evidence, not as log lines.
           </span>
           <button
-            onClick={() => {
-              setStatusFilter('');
-              setErrorsOnly(false);
-            }}
-            className="shrink-0 font-semibold text-rose-300 hover:text-rose-100 transition"
+            onClick={() => setUrlState({ status: '' })}
+            className="shrink-0 font-semibold text-rose-300 hover:text-rose-100 transition cursor-pointer"
           >
             Show all
           </button>
@@ -319,10 +552,10 @@ export const TracesView: React.FC = () => {
                 : 'Refresh'
           }
           onAction={() => {
-            if (traces.length > 0 || statusFilter === 'error' || minDurMs > 0) {
-              setErrorsOnly(false);
-              setStatusFilter('');
-              setMinDurMs(0);
+            if (traces.length > 0 || statusFilter === 'error' || minDurMs > 0 || debouncedOperation || targetServiceFilter) {
+              setOperationFilter('');
+              setDebouncedOperation('');
+              setUrlState({ status: '', minDur: 0, op: '', targetService: '' });
             } else if (serviceFilter) {
               setServiceFilter('');
             } else {
@@ -339,12 +572,69 @@ export const TracesView: React.FC = () => {
                   <th scope="col" className="p-4 text-center">
                     <span className="sr-only">Status</span>
                   </th>
-                  <th scope="col" className="p-4">Time</th>
+                  <th
+                    scope="col"
+                    className="p-4"
+                    aria-sort={sortBy === 'newest' ? 'descending' : sortBy === 'oldest' ? 'ascending' : 'none'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleHeaderSort('time')}
+                      className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-cyan-300 cursor-pointer"
+                    >
+                      <span>Time</span>
+                      {sortBy === 'newest' ? (
+                        <ArrowDown className="w-3 h-3 text-cyan-400" aria-hidden="true" />
+                      ) : sortBy === 'oldest' ? (
+                        <ArrowUp className="w-3 h-3 text-cyan-400" aria-hidden="true" />
+                      ) : (
+                        <ArrowUpDown className="w-3 h-3 opacity-50" aria-hidden="true" />
+                      )}
+                    </button>
+                  </th>
                   <th scope="col" className="p-4">Root Service</th>
                   <th scope="col" className="p-4">Operation / Endpoint</th>
                   <th scope="col" className="p-4">Trace ID</th>
-                  <th scope="col" className="p-4 text-right">Duration</th>
-                  <th scope="col" className="p-4 text-right">Spans</th>
+                  <th
+                    scope="col"
+                    className="p-4 text-right"
+                    aria-sort={sortBy === 'duration_desc' ? 'descending' : sortBy === 'duration_asc' ? 'ascending' : 'none'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleHeaderSort('duration')}
+                      className="inline-flex items-center justify-end gap-1 uppercase tracking-wider hover:text-cyan-300 cursor-pointer"
+                    >
+                      <span>Duration</span>
+                      {sortBy === 'duration_desc' ? (
+                        <ArrowDown className="w-3 h-3 text-cyan-400" aria-hidden="true" />
+                      ) : sortBy === 'duration_asc' ? (
+                        <ArrowUp className="w-3 h-3 text-cyan-400" aria-hidden="true" />
+                      ) : (
+                        <ArrowUpDown className="w-3 h-3 opacity-50" aria-hidden="true" />
+                      )}
+                    </button>
+                  </th>
+                  <th
+                    scope="col"
+                    className="p-4 text-right"
+                    aria-sort={sortBy === 'spans_desc' ? 'descending' : sortBy === 'spans_asc' ? 'ascending' : 'none'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleHeaderSort('spans')}
+                      className="inline-flex items-center justify-end gap-1 uppercase tracking-wider hover:text-cyan-300 cursor-pointer"
+                    >
+                      <span>Spans</span>
+                      {sortBy === 'spans_desc' ? (
+                        <ArrowDown className="w-3 h-3 text-cyan-400" aria-hidden="true" />
+                      ) : sortBy === 'spans_asc' ? (
+                        <ArrowUp className="w-3 h-3 text-cyan-400" aria-hidden="true" />
+                      ) : (
+                        <ArrowUpDown className="w-3 h-3 opacity-50" aria-hidden="true" />
+                      )}
+                    </button>
+                  </th>
                   <th scope="col" className="p-4 text-center">Action</th>
                 </tr>
               </thead>

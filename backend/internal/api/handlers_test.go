@@ -93,17 +93,17 @@ func TestValidServiceNameAllowsDotsAndUnderscores(t *testing.T) {
 }
 
 func TestTTLResponseCacheBoundedAndExpires(t *testing.T) {
-	cache := &ttlResponseCache{entries: make(map[string]cachedResponseEntry)}
-	cache.set("expired", []byte("old"), -time.Second)
-	if _, ok := cache.get("expired"); ok {
+	responseCache := newResponseCache()
+	responseCache.Set("expired", []byte("old"), -time.Second)
+	if _, ok := responseCache.Get("expired"); ok {
 		t.Fatal("expected expired entry to be evicted on get")
 	}
 
-	for i := 0; i < maxResponseCacheEntries+10; i++ {
-		cache.set(fmt.Sprintf("k-%d", i), []byte("v"), time.Minute)
+	for i := range maxResponseCacheEntries + 10 {
+		responseCache.Set(fmt.Sprintf("k-%d", i), []byte("v"), time.Minute)
 	}
-	if len(cache.entries) > maxResponseCacheEntries {
-		t.Fatalf("cache size = %d, want <= %d", len(cache.entries), maxResponseCacheEntries)
+	if responseCache.Len() > maxResponseCacheEntries {
+		t.Fatalf("cache size = %d, want <= %d", responseCache.Len(), maxResponseCacheEntries)
 	}
 }
 
@@ -186,7 +186,9 @@ func (s *stubInventory) GetClusterInfo(context.Context) (*models.ClusterInfo, er
 	}
 	return &models.ClusterInfo{Name: "test-cluster", Version: "v1.30.0", Status: "Ready"}, nil
 }
-func (s *stubInventory) GetNamespaces(context.Context) ([]string, error) { return []string{"boutique"}, nil }
+func (s *stubInventory) GetNamespaces(context.Context) ([]string, error) {
+	return []string{"boutique"}, nil
+}
 func (s *stubInventory) GetPods(context.Context, string) ([]models.PodInfo, error) {
 	return s.inv.Pods, nil
 }
@@ -202,10 +204,12 @@ func (s *stubInventory) GetDeclaredServiceEndpoints(context.Context, string, str
 func (s *stubInventory) GetNamespaceInventory(context.Context, string) (k8s.NamespaceInventory, error) {
 	return s.inv, nil
 }
+func (s *stubInventory) GetDeploymentRollouts(context.Context, string, string) ([]models.DeploymentRollout, error) {
+	return nil, nil
+}
 
 func TestGetServicesUsesPodReadyAndExcludesSucceededJobs(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	responseCache = &ttlResponseCache{entries: make(map[string]cachedResponseEntry)}
 
 	inv := &stubInventory{
 		inv: k8s.NamespaceInventory{
@@ -327,12 +331,116 @@ func TestHandlersValidationNilGuardsAndHealthProbe(t *testing.T) {
 	if recLive.Code != http.StatusOK || !strings.Contains(recLive.Body.String(), `"status":"degraded"`) {
 		t.Fatalf("GetHealth live = (%d, %s)", recLive.Code, recLive.Body.String())
 	}
+	if strings.Contains(recLive.Body.String(), "k8s unreachable") {
+		t.Fatalf("GetHealth leaked raw dependency error: %s", recLive.Body.String())
+	}
 	recReady := httptest.NewRecorder()
 	r.ServeHTTP(recReady, httptest.NewRequest(http.MethodGet, "/api/v1/health?probe=readiness", nil))
 	if recReady.Code != http.StatusServiceUnavailable {
 		t.Fatalf("GetHealth readiness = %d, want 503", recReady.Code)
 	}
 
+	// GetLogs rejects invalid extraPods entries.
+	recBadExtra := httptest.NewRecorder()
+	r.ServeHTTP(recBadExtra, httptest.NewRequest(http.MethodGet, "/api/v1/logs?namespace=boutique&pod=adservice&extraPods=BAD_POD!", nil))
+	if recBadExtra.Code != http.StatusBadRequest {
+		t.Fatalf("GetLogs invalid extraPods = %d, want 400", recBadExtra.Code)
+	}
+
+	// Custom time range & ServiceMetrics / SearchTraces parameter validation.
+	r.GET("/api/v1/services", h.GetServices)
+	r.GET("/api/v1/services/:name/metrics", h.GetServiceMetrics)
+
+	recBadRange := httptest.NewRecorder()
+	r.ServeHTTP(recBadRange, httptest.NewRequest(http.MethodGet, "/api/v1/services?namespace=boutique&start=1700000000", nil))
+	if recBadRange.Code != http.StatusBadRequest {
+		t.Fatalf("lone start param status = %d, want 400", recBadRange.Code)
+	}
+
+	recTooLong := httptest.NewRecorder()
+	r.ServeHTTP(recTooLong, httptest.NewRequest(http.MethodGet, "/api/v1/services?namespace=boutique&start=1700000000&end=1703000000", nil))
+	if recTooLong.Code != http.StatusBadRequest {
+		t.Fatalf(">30d range status = %d, want 400", recTooLong.Code)
+	}
+
+	recValidCustom := httptest.NewRecorder()
+	r.ServeHTTP(recValidCustom, httptest.NewRequest(http.MethodGet, "/api/v1/services?namespace=boutique&start=1700000000&end=1700003600", nil))
+	if recValidCustom.Code != http.StatusOK {
+		t.Fatalf("valid custom range GetServices = %d, body=%s", recValidCustom.Code, recValidCustom.Body.String())
+	}
+
+	recMetrics := httptest.NewRecorder()
+	r.ServeHTTP(recMetrics, httptest.NewRequest(http.MethodGet, "/api/v1/services/checkout/metrics?namespace=boutique&window=1h", nil))
+	if recMetrics.Code != http.StatusOK || !strings.Contains(recMetrics.Body.String(), `"markersAvailable":true`) {
+		t.Fatalf("GetServiceMetrics = (%d, %s)", recMetrics.Code, recMetrics.Body.String())
+	}
+
+	hNilK8s := NewHandlers(store, nil, nil, nil, nil, "boutique", []string{"boutique"}, false)
+	rNilK8s := gin.New()
+	rNilK8s.GET("/api/v1/services/:name/metrics", hNilK8s.GetServiceMetrics)
+	recMetricsNil := httptest.NewRecorder()
+	rNilK8s.ServeHTTP(recMetricsNil, httptest.NewRequest(http.MethodGet, "/api/v1/services/checkout/metrics?namespace=boutique&window=1h", nil))
+	if recMetricsNil.Code != http.StatusOK || !strings.Contains(recMetricsNil.Body.String(), `"markersAvailable":false`) {
+		t.Fatalf("GetServiceMetrics nil k8s = (%d, %s)", recMetricsNil.Code, recMetricsNil.Body.String())
+	}
+
+	recBadSort := httptest.NewRecorder()
+	r.ServeHTTP(recBadSort, httptest.NewRequest(http.MethodGet, "/api/v1/traces?namespace=boutique&sort=bogus", nil))
+	if recBadSort.Code != http.StatusBadRequest {
+		t.Fatalf("invalid sort status = %d, want 400", recBadSort.Code)
+	}
+
+	recBadTarget := httptest.NewRecorder()
+	r.ServeHTTP(recBadTarget, httptest.NewRequest(http.MethodGet, "/api/v1/traces?namespace=boutique&targetService=bad!svc", nil))
+	if recBadTarget.Code != http.StatusBadRequest {
+		t.Fatalf("invalid targetService status = %d, want 400", recBadTarget.Code)
+	}
+
 	// Ensure prometheus import stays used if needed in future or check Endpoints nil-safe.
 	_ = prometheus.WorkloadREDSnapshot{}
+}
+
+type failingMetricsReader struct {
+	prometheus.MetricsReader
+	err error
+}
+
+func (f failingMetricsReader) FetchServiceTimeSeries(context.Context, string, string, int64, int64, int64) (prometheus.ServiceTimeSeriesData, error) {
+	return prometheus.ServiceTimeSeriesData{}, f.err
+}
+
+func TestInternalErrorsDoNotLeakUpstreamDetails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Direct helper check.
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/traces/abc", nil)
+	respondInternalError(c, "load trace", fmt.Errorf(`tempo trace failed: Get "http://tempo.monitoring.svc:3200/api/traces/abc": dial tcp 10.0.0.1:3200: connection refused`))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if body := rec.Body.String(); strings.Contains(body, "tempo.monitoring") || strings.Contains(body, "10.0.0.1") {
+		t.Fatalf("internal error leaked upstream details: %s", body)
+	}
+	if !strings.Contains(rec.Body.String(), `"error":"internal server error"`) {
+		t.Fatalf("unexpected body: %s", rec.Body.String())
+	}
+
+	// Service metrics must report a stable error instead of upstream URL text.
+	h := NewHandlers(nil, nil, failingMetricsReader{err: fmt.Errorf(`prometheus query failed: Get "http://prometheus.monitoring.svc:9090/api/v1/query_range": context deadline exceeded`)}, nil, nil, "boutique", []string{"boutique"}, false)
+	r := gin.New()
+	r.GET("/api/v1/services/:name/metrics", h.GetServiceMetrics)
+	recMetrics := httptest.NewRecorder()
+	r.ServeHTTP(recMetrics, httptest.NewRequest(http.MethodGet, "/api/v1/services/checkout/metrics?namespace=boutique&window=1h", nil))
+	if recMetrics.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", recMetrics.Code)
+	}
+	body := recMetrics.Body.String()
+	if strings.Contains(body, "prometheus.monitoring") || strings.Contains(body, "deadline exceeded") {
+		t.Fatalf("metrics response leaked upstream details: %s", body)
+	}
+	if !strings.Contains(body, `"metricsError":"upstream metrics query failed"`) {
+		t.Fatalf("metrics response missing sanitized error: %s", body)
+	}
 }

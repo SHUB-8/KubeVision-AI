@@ -275,15 +275,12 @@ func (c *Client) FetchWorkloadRED(ctx context.Context, namespace, window string,
 		clientErrFail error
 		wg            sync.WaitGroup
 	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		raws, errs = fetchParallelWithErrors(queries...)
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		clientErrs, clientErrFail = c.fetchClientErrorsByServer(ctx, namespace, window, opts.KnownServices)
-	}()
+	})
 	wg.Wait()
 
 	latencyOK := errs[0] == nil
@@ -478,10 +475,9 @@ func (c *Client) FetchEndpointTelemetry(ctx context.Context, namespace, service,
 		rpcErrs  map[string]float64
 		wg       sync.WaitGroup
 	)
-	wg.Add(3)
-	go func() { defer wg.Done(); results, errs = fetchParallelWithErrors(queries...) }()
-	go func() { defer wg.Done(); rpcRates = c.fetchEndpointRPCRates(ctx, namespace, service, window, knownServices) }()
-	go func() { defer wg.Done(); rpcErrs = c.fetchEndpointRPCErrors(ctx, namespace, service, window, knownServices) }()
+	wg.Go(func() { results, errs = fetchParallelWithErrors(queries...) })
+	wg.Go(func() { rpcRates = c.fetchEndpointRPCRates(ctx, namespace, service, window, knownServices) })
+	wg.Go(func() { rpcErrs = c.fetchEndpointRPCErrors(ctx, namespace, service, window, knownServices) })
 	wg.Wait()
 
 	out := EndpointTelemetry{

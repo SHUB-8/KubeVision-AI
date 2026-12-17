@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useApp } from '../../context/useApp';
 import { api } from '../../services/api';
+import { classifyThreshold, resolveThresholds, severityTextClass } from '../../lib/thresholds';
 import { usePolledResource } from '../../hooks/usePolledResource';
 import { Service, Endpoint, MetricSource } from '../../types/api';
 import { formatMs, formatErrorRate, formatRate } from '../../lib/format';
+import { toEpochSecondsRange } from '../../lib/urlState';
 import { StatusBadge } from '../common/StatusBadge';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
@@ -11,6 +13,7 @@ import { LanguageBadge } from '../common/LanguageBadge';
 import { IconButton } from '../common/IconButton';
 import { ThresholdValue } from '../common/ThresholdValue';
 import { EndpointList } from './EndpointList';
+import { ServiceRedCharts } from './ServiceRedCharts';
 import { BaselinesModal } from './BaselinesModal';
 import {
   Server,
@@ -39,6 +42,7 @@ export const ServicesView: React.FC = () => {
   const {
     activeNamespace,
     timeWindow,
+    customRange,
     refreshCount,
     config,
     openLogs,
@@ -47,14 +51,22 @@ export const ServicesView: React.FC = () => {
     navResetCount,
     addToast,
   } = useApp();
-  const errorWarningThreshold = config?.thresholds.errorRateWarning ?? 0.01;
-  const errorCriticalThreshold = config?.thresholds.errorRateCritical ?? 0.05;
-  const latencyWarningThreshold = config?.thresholds.latencyWarning ?? 0.5;
-  const latencyCriticalThreshold = config?.thresholds.latencyCritical ?? 1.0;
+  const {
+    errorRateWarning: errorWarningThreshold,
+    errorRateCritical: errorCriticalThreshold,
+    latencyWarning: latencyWarningThreshold,
+    latencyCritical: latencyCriticalThreshold,
+  } = resolveThresholds(config?.thresholds);
 
   const { data: services, loading, error, reload: fetchServices } = usePolledResource<Service[]>(
-    (signal) => api.getServices(activeNamespace, timeWindow, signal),
-    { initialData: [], refreshCount, deps: [activeNamespace, timeWindow] }
+    (signal) =>
+      api.getServices(
+        activeNamespace,
+        timeWindow,
+        signal,
+        toEpochSecondsRange(customRange),
+      ),
+    { initialData: [], refreshCount, deps: [activeNamespace, timeWindow, customRange] }
   );
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<'name' | 'rate' | 'latency' | 'error'>('name');
@@ -98,7 +110,6 @@ export const ServicesView: React.FC = () => {
         toggleEndpoints(selectedService);
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedService, services]);
 
   const toggleEndpoints = async (serviceName: string) => {
@@ -111,7 +122,13 @@ export const ServicesView: React.FC = () => {
 
     setLoadingEndpoints((prev) => ({ ...prev, [serviceName]: true }));
     try {
-      const epData = await api.getServiceEndpoints(serviceName, activeNamespace, timeWindow);
+      const epData = await api.getServiceEndpoints(
+        serviceName,
+        activeNamespace,
+        timeWindow,
+        undefined,
+        toEpochSecondsRange(customRange),
+      );
       setExpandedEndpoints((prev) => ({ ...prev, [serviceName]: epData }));
     } catch (err: any) {
       addToast('error', `Failed to load endpoints for ${serviceName}: ${err.message}`);
@@ -253,10 +270,8 @@ export const ServicesView: React.FC = () => {
           {filteredAndSortedServices.map((svc) => {
             const isExpanded = !!expandedEndpoints[svc.name];
             const isLoadingEp = !!loadingEndpoints[svc.name];
-            const hasErrors = svc.errorRate > errorWarningThreshold;
-            const isCriticalError = svc.errorRate > errorCriticalThreshold;
-            const isHighLatency = svc.latencyP95 > latencyWarningThreshold;
-            const isCriticalLatency = svc.latencyP95 > latencyCriticalThreshold;
+            const errorSeverity = classifyThreshold(svc.errorRate, errorWarningThreshold, errorCriticalThreshold);
+            const latencySeverity = classifyThreshold(svc.latencyP95, latencyWarningThreshold, latencyCriticalThreshold);
             const hasRate = svc.rate > 0;
             const hasMeasuredError =
               (hasRate && svc.rateSource === 'metrics') ||
@@ -352,16 +367,12 @@ export const ServicesView: React.FC = () => {
                         className={`text-sm font-semibold ${
                           !hasMeasuredError
                             ? 'text-slate-400'
-                            : isCriticalError
-                              ? 'text-rose-400'
-                              : hasErrors
-                                ? 'text-amber-400'
-                                : 'text-slate-300'
+                            : severityTextClass(errorSeverity, 'text-slate-300')
                         }`}
                         title={hasMeasuredError ? undefined : NO_METRIC_HINT}
                       >
                         {hasMeasuredError ? (
-                          <ThresholdValue severity={isCriticalError ? 'crit' : hasErrors ? 'warn' : 'normal'}>
+                          <ThresholdValue severity={errorSeverity}>
                             {formatErrorRate(svc.errorRate)}
                           </ThresholdValue>
                         ) : (
@@ -381,16 +392,12 @@ export const ServicesView: React.FC = () => {
                         className={`text-sm font-semibold ${
                           !hasLatency
                             ? 'text-slate-400'
-                            : isCriticalLatency
-                              ? 'text-rose-400'
-                              : isHighLatency
-                                ? 'text-amber-400'
-                                : 'text-slate-200'
+                            : severityTextClass(latencySeverity, 'text-slate-200')
                         }`}
                         title={hasLatency ? undefined : NO_METRIC_HINT}
                       >
                         {hasLatency ? (
-                          <ThresholdValue severity={isCriticalLatency ? 'crit' : isHighLatency ? 'warn' : 'normal'}>
+                          <ThresholdValue severity={latencySeverity}>
                             {formatMs(svc.latencyP95 * 1000)}
                           </ThresholdValue>
                         ) : (
@@ -410,7 +417,7 @@ export const ServicesView: React.FC = () => {
                       onClick={() => setBaselineModalService(svc.name)}
                       aria-label={`Baselines for ${svc.name}`}
                       className="btn-press min-h-6 flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
-                      title="View BadgerDB Historical Baselines"
+                      title="View Historical Baselines"
                     >
                       <Database className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
                       <span>Baselines</span>
@@ -440,23 +447,32 @@ export const ServicesView: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Inline Endpoints Drilldown */}
+                {/* Inline RED Charts + Rollouts + Endpoints Drilldown */}
                 {isExpanded && (
-                  <div id={epPanelId} className="p-4 bg-slate-950/60 border-t border-slate-800/80 space-y-2">
-                    <div className="flex items-center justify-between text-xs text-slate-400">
-                      <span className="font-semibold uppercase tracking-wider text-[11px]">
-                        Service Endpoints ({expandedEndpoints[svc.name]?.length || 0})
-                      </span>
-                      <span className="font-mono text-[10px]">P50 / P95 / P99 quantiles</span>
-                    </div>
-                    <EndpointList
-                      endpoints={expandedEndpoints[svc.name] || []}
-                      loading={isLoadingEp}
-                      errorWarningThreshold={errorWarningThreshold}
-                      errorCriticalThreshold={errorCriticalThreshold}
-                      latencyWarningThreshold={latencyWarningThreshold}
-                      latencyCriticalThreshold={latencyCriticalThreshold}
+                  <div id={epPanelId} className="p-4 bg-slate-950/60 border-t border-slate-800/80 space-y-4">
+                    <ServiceRedCharts
+                      serviceName={svc.name}
+                      namespace={svc.namespace || activeNamespace}
+                      timeWindow={timeWindow}
+                      customRange={customRange}
+                      refreshCount={refreshCount}
                     />
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-xs text-slate-400">
+                        <span className="font-semibold uppercase tracking-wider text-[11px]">
+                          Service Endpoints ({expandedEndpoints[svc.name]?.length || 0})
+                        </span>
+                        <span className="font-mono text-[10px]">P50 / P95 / P99 quantiles</span>
+                      </div>
+                      <EndpointList
+                        endpoints={expandedEndpoints[svc.name] || []}
+                        loading={isLoadingEp}
+                        errorWarningThreshold={errorWarningThreshold}
+                        errorCriticalThreshold={errorCriticalThreshold}
+                        latencyWarningThreshold={latencyWarningThreshold}
+                        latencyCriticalThreshold={latencyCriticalThreshold}
+                      />
+                    </div>
                   </div>
                 )}
               </div>

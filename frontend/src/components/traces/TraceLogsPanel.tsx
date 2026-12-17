@@ -1,18 +1,19 @@
-import React, { useEffect, useId, useState } from 'react';
-import { X, Terminal } from 'lucide-react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
+import { X, Terminal, Search, ArrowUpRight } from 'lucide-react';
 import { api } from '../../services/api';
 import { useApp } from '../../context/useApp';
 import { TraceLogs } from '../../types/api';
 import { LoadingSpinner } from '../common/LoadingSpinner';
-import { unwrapLogLine } from '../../lib/logs';
+import { ToggleButton } from '../common/ToggleButton';
+import { unwrapLogLine, matchesSuspiciousLog } from '../../lib/logs';
+import { SUSPICIOUS_LOG_PATTERN } from '../../lib/logPatterns';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
+import { usePolledResource } from '../../hooks/usePolledResource';
 
 interface TraceLogsPanelProps {
   traceId: string;
   onClose: () => void;
 }
-
-const displayLine = (line: string): string => unwrapLogLine(line).message.trim();
 
 /** Nanosecond strings exceed Number precision; keep only the millisecond prefix. */
 const nsToMs = (ns: string): number => Number(ns.slice(0, 13));
@@ -23,18 +24,18 @@ const formatTime = (ns: string): string => {
   return new Date(ms).toLocaleTimeString();
 };
 
-/** Lines that plausibly explain a failure: error words, 4xx/5xx statuses, stack traces. */
-const SUSPICIOUS = /(\berror\b|\bfail(ed|ure)?\b|\bexception\b|\bpanic\b|\bdenied\b|\brefused\b|\btimeout\b|code:\s*[45]\d\d|status["']?\s*[:=]\s*["']?[45]\d\d|\bat\s+process\.)/i;
-
 export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose }) => {
-  const { activeNamespace } = useApp();
+  const { activeNamespace, openLogs } = useApp();
   const dialogRef = useDialogFocus(onClose);
   const titleId = useId();
-  const [data, setData] = useState<TraceLogs | null>(null);
-  const [loadedTraceId, setLoadedTraceId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [onlySuspicious, setOnlySuspicious] = useState<boolean>(true);
-  const loading = loadedTraceId !== traceId;
+  const [userFilterChoice, setUserFilterChoice] = useState<{ traceId: string; value: boolean } | null>(null);
+  const [keyword, setKeyword] = useState<string>('');
+  const [selectedServices, setSelectedServices] = useState<Set<string>>(() => new Set());
+
+  const { data, loading, error } = usePolledResource<TraceLogs | null>(
+    (signal) => api.getTraceLogs(traceId, activeNamespace || undefined, signal),
+    { initialData: null, deps: [traceId, activeNamespace] },
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -44,36 +45,56 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  useEffect(() => {
-    let mounted = true;
-    api.getTraceLogs(traceId, activeNamespace || undefined)
-      .then((result) => {
-        if (mounted) {
-          setData(result);
-          setError(null);
-          const entries = result?.entries ?? [];
-          const count = entries.filter((entry) => SUSPICIOUS.test(displayLine(entry.line))).length;
-          setOnlySuspicious(!(count === 0 && entries.length > 0));
-        }
-      })
-      .catch((err: Error) => {
-        if (mounted) setError(err.message);
-      })
-      .finally(() => {
-        if (mounted) setLoadedTraceId(traceId);
-      });
-    return () => {
-      mounted = false;
-    };
-  }, [traceId, activeNamespace]);
-
   const windowSeconds =
     data && data.endNs > data.startNs ? Math.round((data.endNs - data.startNs) / 1_000_000_000) : 0;
 
-  const suspiciousCount = (data?.entries ?? []).filter((entry) => SUSPICIOUS.test(displayLine(entry.line))).length;
-  const visibleEntries = (data?.entries ?? []).filter(
-    (entry) => !onlySuspicious || SUSPICIOUS.test(displayLine(entry.line))
-  );
+  const entries = data?.entries ?? [];
+  const suspiciousCount = entries.filter((entry) => matchesSuspiciousLog(entry.line, SUSPICIOUS_LOG_PATTERN)).length;
+  const defaultOnlySuspicious = !(suspiciousCount === 0 && entries.length > 0);
+  const onlySuspicious = userFilterChoice?.traceId === traceId ? userFilterChoice.value : defaultOnlySuspicious;
+  const setOnlySuspicious = (value: boolean) => setUserFilterChoice({ traceId, value });
+  const visibleEntries = useMemo(() => {
+    const kw = keyword.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (onlySuspicious && !matchesSuspiciousLog(entry.line, SUSPICIOUS_LOG_PATTERN)) {
+        return false;
+      }
+      if (selectedServices.size > 0) {
+        const svc = entry.service || entry.labels?.kubernetes_pod_name || '';
+        if (!selectedServices.has(svc)) return false;
+      }
+      if (kw) {
+        const unwrapped = unwrapLogLine(entry.line);
+        const hay = `${unwrapped.message} ${unwrapped.errorDetail ?? ''} ${entry.line}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+  }, [entries, onlySuspicious, selectedServices, keyword]);
+
+  const toggleServiceChip = (service: string) => {
+    setSelectedServices((prev) => {
+      const next = new Set(prev);
+      if (next.has(service)) next.delete(service);
+      else next.add(service);
+      return next;
+    });
+  };
+
+  const handleOpenInLogs = () => {
+    const targetSvc = selectedServices.size === 1 ? Array.from(selectedServices)[0] : null;
+    openLogs({
+      service: targetSvc,
+      pod: targetSvc ?? undefined,
+      keyword: keyword.trim() || undefined,
+      fromNs: data?.startNs,
+      toNs: data?.endNs,
+      label: 'trace window',
+      callerPivot: Boolean(targetSvc),
+      callerIdentifiers: [traceId],
+    });
+    onClose();
+  };
 
   return (
     <div
@@ -105,12 +126,12 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
               </p>
             )}
             {data && data.entries.length > 0 && (
-              <div className="mt-2 flex items-center gap-1.5" role="group" aria-label="Filter trace log lines">
+              <div className="mt-2 flex flex-wrap items-center gap-2" role="group" aria-label="Filter trace log lines">
                 <button
                   type="button"
                   aria-pressed={onlySuspicious}
                   onClick={() => setOnlySuspicious(true)}
-                  className={`px-2 py-0.5 min-h-[24px] rounded border text-[10px] font-mono transition ${
+                  className={`px-2 py-0.5 min-h-[24px] rounded border text-[10px] font-mono transition cursor-pointer ${
                     onlySuspicious
                       ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
                       : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
@@ -123,7 +144,7 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
                   type="button"
                   aria-pressed={!onlySuspicious}
                   onClick={() => setOnlySuspicious(false)}
-                  className={`px-2 py-0.5 min-h-[24px] rounded border text-[10px] font-mono transition ${
+                  className={`px-2 py-0.5 min-h-[24px] rounded border text-[10px] font-mono transition cursor-pointer ${
                     !onlySuspicious
                       ? 'bg-slate-700 border-slate-600 text-slate-200'
                       : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
@@ -132,18 +153,55 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
                 >
                   all {data.entries.length}
                 </button>
+                <div className="relative">
+                  <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+                  <input
+                    type="text"
+                    value={keyword}
+                    onChange={(e) => setKeyword(e.target.value)}
+                    placeholder="Filter lines..."
+                    aria-label="Filter trace log lines by keyword"
+                    className="h-6 pl-6 pr-2 rounded border border-slate-700 bg-slate-950 text-[11px] font-mono text-slate-200 placeholder:text-slate-500 focus:border-cyan-500"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenInLogs}
+                  className="min-h-6 inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 text-[10px] font-mono text-cyan-200 hover:bg-cyan-500/20 cursor-pointer"
+                >
+                  <span>Open in Logs</span>
+                  <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
+                </button>
               </div>
             )}
             {data && data.services.length > 0 && (
-              <div className="mt-2 flex flex-wrap gap-1">
-                {data.services.map((service) => (
-                  <span
-                    key={service}
-                    className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-300"
+              <div className="mt-2 flex flex-wrap gap-1" role="group" aria-label="Filter by trace service">
+                {data.services.map((service) => {
+                  const active = selectedServices.has(service);
+                  return (
+                    <ToggleButton
+                      key={service}
+                      pressed={active}
+                      onClick={() => toggleServiceChip(service)}
+                      className={`px-1.5 py-0.5 rounded border text-[10px] font-mono transition cursor-pointer ${
+                        active
+                          ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200'
+                          : 'bg-slate-800 border-slate-700 text-slate-300 hover:border-slate-500'
+                      }`}
+                    >
+                      {service}
+                    </ToggleButton>
+                  );
+                })}
+                {selectedServices.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedServices(new Set())}
+                    className="px-1.5 py-0.5 text-[10px] font-mono text-cyan-300 hover:text-cyan-200 cursor-pointer"
                   >
-                    {service}
-                  </span>
-                ))}
+                    clear services
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -179,17 +237,23 @@ export const TraceLogsPanel: React.FC<TraceLogsPanelProps> = ({ traceId, onClose
               <p>Switch to “all” to read everything the trace's services logged around it.</p>
             </div>
           ) : (
-            visibleEntries.map((entry, index) => (
-              <div key={index} className="flex gap-3 px-3 py-1.5 hover:bg-slate-800/40">
-                <span className="shrink-0 text-slate-400">{formatTime(entry.timestamp)}</span>
-                <span className="shrink-0 w-32 truncate text-cyan-300" title={entry.service}>
-                  {entry.service || entry.labels?.kubernetes_pod_name || 'unknown'}
-                </span>
-                <span className="min-w-0 whitespace-pre-wrap break-words text-slate-200">
-                  {displayLine(entry.line)}
-                </span>
-              </div>
-            ))
+            visibleEntries.map((entry, index) => {
+              const unwrapped = unwrapLogLine(entry.line);
+              return (
+                <div key={index} className="flex gap-3 px-3 py-1.5 hover:bg-slate-800/40">
+                  <span className="shrink-0 text-slate-400">{formatTime(entry.timestamp)}</span>
+                  <span className="shrink-0 w-32 truncate text-cyan-300" title={entry.service}>
+                    {entry.service || entry.labels?.kubernetes_pod_name || 'unknown'}
+                  </span>
+                  <span className="min-w-0 whitespace-pre-wrap break-words text-slate-200">
+                    <span>{unwrapped.message}</span>
+                    {unwrapped.errorDetail && (
+                      <span className="ml-2 text-rose-300">{unwrapped.errorDetail}</span>
+                    )}
+                  </span>
+                </div>
+              );
+            })
           )}
         </div>
 

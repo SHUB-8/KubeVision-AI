@@ -3,7 +3,7 @@ import { isAbortError } from '../services/api';
 
 interface UsePolledResourceOptions<T> {
   initialData: T;
-  refreshCount: number;
+  refreshCount?: number;
   deps: readonly unknown[];
   enabled?: boolean;
 }
@@ -52,27 +52,25 @@ export function usePolledResource<T>(
   useEffect(() => {
     if (!enabled) {
       controllerRef.current?.abort();
+      setLoading(false);
       return;
     }
     void run(false);
     return () => {
       controllerRef.current?.abort();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [...deps, enabled]);
+  }, [...deps, enabled, run]);
 
   useEffect(() => {
     if (isFirstRender.current) {
       isFirstRender.current = false;
       return;
     }
-    if (!enabled) return;
+    if (!enabled || refreshCount === undefined) return;
     void run(true);
   }, [refreshCount, run, enabled]);
 
-  const reload = useCallback(() => {
-    void run(false);
-  }, [run]);
+  const reload = useCallback(() => run(false), [run]);
 
   return { data, setData, loading, error, setError, reload };
 }

@@ -4,8 +4,8 @@ package models
 // OBSERVED_NAMESPACE and CLUSTER_NAME override the namespace / cluster defaults
 // via the environment (see cmd/server/main.go).
 const (
-	DefaultNamespace = "boutique"
-	DefaultCluster   = "k3s"
+	DefaultNamespace = "default"
+	DefaultCluster   = "default"
 	DefaultWindow    = "5m"
 )
 

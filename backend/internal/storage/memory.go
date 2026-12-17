@@ -2,7 +2,7 @@ package storage
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -82,13 +82,6 @@ func (m *memoryBackend) get(key string) ([]byte, error) {
 	return append([]byte(nil), e.data...), nil
 }
 
-func (m *memoryBackend) delete(key string) error {
-	m.mu.Lock()
-	delete(m.entries, key)
-	m.mu.Unlock()
-	return nil
-}
-
 func (m *memoryBackend) list(prefix string) (map[string][]byte, error) {
 	now := time.Now()
 	m.mu.RLock()
@@ -115,7 +108,7 @@ func (m *memoryBackend) iterate(prefix string, fn func(val []byte) error) error 
 	for k := range items {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, k := range keys {
 		if err := fn(items[k]); err != nil {
 			if err == ErrStopIteration {

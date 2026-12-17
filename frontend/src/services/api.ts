@@ -12,6 +12,7 @@ import {
   TraceLogs,
   LogVolumeBucket,
   Incident,
+  ServiceTimeSeries,
 } from '../types/api';
 
 const BASE_URL = '/api/v1';
@@ -55,34 +56,89 @@ async function handleResponse<T>(res: Response): Promise<T> {
   return res.json();
 }
 
+export interface TimeRangeBounds {
+  start?: number;
+  end?: number;
+}
+
+export interface TraceSearchOptions extends TimeRangeBounds {
+  serviceName?: string;
+  targetService?: string;
+  operation?: string;
+  sort?: string;
+  limit?: number;
+  window?: string;
+  status?: string;
+  minDurationMs?: number;
+  namespace?: string;
+}
+
+function appendTimeRange(params: URLSearchParams, window?: string, range?: TimeRangeBounds) {
+  if (range?.start !== undefined && range?.end !== undefined) {
+    params.set('start', Math.floor(range.start).toString());
+    params.set('end', Math.ceil(range.end).toString());
+  } else if (window) {
+    params.set('window', window);
+  }
+}
+
 export const api = {
   async getHealth(signal?: AbortSignal): Promise<HealthResponse> {
     const res = await fetch(`${BASE_URL}/health`, { signal });
     return handleResponse<HealthResponse>(res);
   },
 
-  async getTopology(namespace?: string, window?: string, signal?: AbortSignal): Promise<Topology> {
+  async getTopology(
+    namespace?: string,
+    window?: string,
+    signal?: AbortSignal,
+    range?: TimeRangeBounds,
+  ): Promise<Topology> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
-    if (window) params.set('window', window);
+    appendTimeRange(params, window, range);
     const res = await fetch(`${BASE_URL}/topology?${params.toString()}`, { signal });
     return handleResponse<Topology>(res);
   },
 
-  async getServices(namespace?: string, window?: string, signal?: AbortSignal): Promise<Service[]> {
+  async getServices(
+    namespace?: string,
+    window?: string,
+    signal?: AbortSignal,
+    range?: TimeRangeBounds,
+  ): Promise<Service[]> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
-    if (window) params.set('window', window);
+    appendTimeRange(params, window, range);
     const res = await fetch(`${BASE_URL}/services?${params.toString()}`, { signal });
     return handleResponse<Service[]>(res).then((d) => d ?? []);
   },
 
-  async getServiceEndpoints(name: string, namespace?: string, window?: string, signal?: AbortSignal): Promise<Endpoint[]> {
+  async getServiceEndpoints(
+    name: string,
+    namespace?: string,
+    window?: string,
+    signal?: AbortSignal,
+    range?: TimeRangeBounds,
+  ): Promise<Endpoint[]> {
     const params = new URLSearchParams();
     if (namespace) params.set('namespace', namespace);
-    if (window) params.set('window', window);
+    appendTimeRange(params, window, range);
     const res = await fetch(`${BASE_URL}/services/${encodeURIComponent(name)}/endpoints?${params.toString()}`, { signal });
     return handleResponse<Endpoint[]>(res).then((d) => d ?? []);
+  },
+
+  async getServiceMetrics(
+    name: string,
+    opts: { namespace?: string; window?: string; start?: number; end?: number; step?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<ServiceTimeSeries> {
+    const params = new URLSearchParams();
+    if (opts.namespace) params.set('namespace', opts.namespace);
+    appendTimeRange(params, opts.window, opts);
+    if (opts.step) params.set('step', opts.step);
+    const res = await fetch(`${BASE_URL}/services/${encodeURIComponent(name)}/metrics?${params.toString()}`, { signal });
+    return handleResponse<ServiceTimeSeries>(res);
   },
 
   async getBaselines(serviceName: string, namespace?: string, window?: string, signal?: AbortSignal): Promise<Baseline[]> {
@@ -104,24 +160,41 @@ export const api = {
   },
 
   async getTraces(
-    serviceName?: string,
-    limit: number = 25,
+    serviceNameOrOpts?: string | TraceSearchOptions,
+    limitOrSignal?: number | AbortSignal,
     window?: string,
     status?: string,
     minDurationMs?: number,
     namespace?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
   ): Promise<Trace[]> {
+    const isOptsObj = typeof serviceNameOrOpts === 'object' && serviceNameOrOpts !== null;
+    const opts: TraceSearchOptions = isOptsObj
+      ? serviceNameOrOpts
+      : {
+          serviceName: serviceNameOrOpts,
+          limit: typeof limitOrSignal === 'number' ? limitOrSignal : 25,
+          window,
+          status,
+          minDurationMs,
+          namespace,
+        };
+    const effSignal = isOptsObj
+      ? (limitOrSignal instanceof AbortSignal ? limitOrSignal : signal)
+      : signal;
     const params = new URLSearchParams();
-    if (namespace) params.set('namespace', namespace);
-    if (serviceName) params.set('serviceName', serviceName);
-    params.set('limit', limit.toString());
-    if (window) params.set('window', window);
-    if (status) params.set('status', status);
-    if (minDurationMs && minDurationMs > 0) {
-      params.set('minDuration', `${minDurationMs}ms`);
+    if (opts.namespace) params.set('namespace', opts.namespace);
+    if (opts.serviceName) params.set('serviceName', opts.serviceName);
+    if (opts.targetService) params.set('targetService', opts.targetService);
+    if (opts.operation) params.set('operation', opts.operation);
+    if (opts.sort) params.set('sort', opts.sort);
+    params.set('limit', (opts.limit ?? 25).toString());
+    appendTimeRange(params, opts.window, opts);
+    if (opts.status) params.set('status', opts.status);
+    if (opts.minDurationMs && opts.minDurationMs > 0) {
+      params.set('minDuration', `${opts.minDurationMs}ms`);
     }
-    const res = await fetch(`${BASE_URL}/traces?${params.toString()}`, { signal });
+    const res = await fetch(`${BASE_URL}/traces?${params.toString()}`, { signal: effSignal });
     return handleResponse<Trace[]>(res).then((d) => d ?? []);
   },
 
@@ -142,6 +215,7 @@ export const api = {
     params: {
       namespace?: string;
       pod?: string;
+      extraPods?: string[];
       filter?: string;
       limit?: number;
       start?: string;
@@ -152,6 +226,7 @@ export const api = {
     const query = new URLSearchParams();
     if (params.namespace) query.set('namespace', params.namespace);
     if (params.pod) query.set('pod', params.pod);
+    if (params.extraPods && params.extraPods.length > 0) query.set('extraPods', params.extraPods.join(','));
     if (params.filter) query.set('filter', params.filter);
     if (params.limit) query.set('limit', params.limit.toString());
     if (params.start) query.set('start', params.start);
@@ -220,9 +295,15 @@ export const api = {
     return handleResponse<string[]>(res).then((d) => d ?? []);
   },
 
-  async getKubernetesEvents(namespace?: string, limit: number = 100, signal?: AbortSignal): Promise<KubernetesEvent[]> {
+  async getKubernetesEvents(
+    namespace?: string,
+    limit: number = 100,
+    signal?: AbortSignal,
+    range?: TimeRangeBounds,
+  ): Promise<KubernetesEvent[]> {
     const params = new URLSearchParams({ limit: limit.toString() });
     if (namespace) params.set('namespace', namespace);
+    appendTimeRange(params, undefined, range);
     const res = await fetch(`${BASE_URL}/events?${params.toString()}`, { signal });
     return handleResponse<KubernetesEvent[]>(res).then((d) => d ?? []);
   },

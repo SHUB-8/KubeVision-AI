@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/useApp';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
+import { usePolledResource } from '../../hooks/usePolledResource';
 import { api } from '../../services/api';
 import { Baseline } from '../../types/api';
 import { X, RefreshCw, Database, TrendingUp } from 'lucide-react';
@@ -20,13 +21,13 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
   onClose,
 }) => {
   const { activeNamespace, timeWindow, addToast } = useApp();
-  const [baselines, setBaselines] = useState<Baseline[]>([]);
-  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [recalculating, setRecalculating] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
-  const currentKey = `${activeNamespace}:${serviceName}:${timeWindow}`;
-  const loading = loadedKey !== currentKey;
   const dialogRef = useDialogFocus(onClose);
+
+  const { data: baselines, loading, error, reload: fetchBaselines } = usePolledResource<Baseline[]>(
+    (signal) => api.getBaselines(serviceName, activeNamespace, timeWindow, signal),
+    { initialData: [], deps: [activeNamespace, serviceName, timeWindow] },
+  );
 
   const quantilePeers = useMemo(() => {
     const map = new Map<string, { p50?: number; p95?: number }>();
@@ -43,43 +44,11 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
     return map;
   }, [baselines]);
 
-  const fetchBaselines = useCallback(async () => {
-    setError(null);
-    try {
-      const data = await api.getBaselines(serviceName, activeNamespace, timeWindow);
-      setBaselines(data);
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setLoadedKey(`${activeNamespace}:${serviceName}:${timeWindow}`);
-    }
-  }, [activeNamespace, serviceName, timeWindow]);
-
-  useEffect(() => {
-    let active = true;
-    const key = `${activeNamespace}:${serviceName}:${timeWindow}`;
-    api.getBaselines(serviceName, activeNamespace, timeWindow)
-      .then((data) => {
-        if (!active) return;
-        setBaselines(data);
-        setError(null);
-      })
-      .catch((err: any) => {
-        if (active) setError(err.message);
-      })
-      .finally(() => {
-        if (active) setLoadedKey(key);
-      });
-    return () => {
-      active = false;
-    };
-  }, [activeNamespace, serviceName, timeWindow]);
-
   const handleRecalculate = async () => {
     setRecalculating(true);
     try {
       const res = await api.recalculateBaselines(activeNamespace, timeWindow);
-      addToast('success', res.message || 'Baselines recalculated successfully in BadgerDB');
+      addToast('success', res.message || 'Baselines recalculated successfully');
       await fetchBaselines();
     } catch (err: any) {
       addToast('error', `Recalculation failed: ${err.message}`);
@@ -114,7 +83,7 @@ export const BaselinesModal: React.FC<BaselinesModalProps> = ({
                 <span className="font-mono text-cyan-400">({serviceName})</span>
               </h3>
               <p className="text-xs text-slate-400 font-mono">
-                Prometheus RED snapshots persisted in BadgerDB (7-day retention)
+                Prometheus RED snapshots saved for historical baseline comparison
               </p>
             </div>
           </div>

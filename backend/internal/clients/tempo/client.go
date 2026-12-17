@@ -1,20 +1,22 @@
 package tempo
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/kubevision/backend/internal/cache"
+	"github.com/kubevision/backend/internal/clients/httpclient"
 	"github.com/kubevision/backend/models"
 )
 
@@ -22,33 +24,43 @@ import (
 type TraceReader interface {
 	Health(ctx context.Context) error
 	SearchTraces(ctx context.Context, namespace, serviceName string, limit int, startSec, endSec int64, status, minDuration string) ([]models.Trace, error)
+	SearchTracesWithOptions(ctx context.Context, opts SearchOptions) ([]models.Trace, error)
 	GetTrace(ctx context.Context, traceID string) ([]models.Span, error)
 	SampleRootTraces(ctx context.Context, maxRoots int) ([][]models.Span, error)
 }
 
-type traceFlightCall struct {
-	wg    sync.WaitGroup
-	spans []models.Span
-	err   error
+// SearchOptions configures TraceQL querying, bounded enrichment, and result sorting.
+type SearchOptions struct {
+	Namespace     string
+	ServiceName   string
+	TargetService string
+	Operation     string
+	Sort          string
+	Limit         int
+	StartSec      int64
+	EndSec        int64
+	Status        string
+	MinDuration   string
 }
 
 type Client struct {
 	baseURL       string
 	client        *http.Client
-	traceCacheMu  sync.RWMutex
-	traceCache    map[string]cachedTrace
-	traceFlightMu sync.Mutex
-	traceFlights  map[string]*traceFlightCall
+	traceCache    *cache.TTLSingleflight[[]models.Span]
+	rejectedCache *cache.TTLSingleflight[struct{}]
 }
 
 const (
-	traceFetchWorkers     = 16
-	traceCacheTTL         = 45 * time.Second
-	maxTraceCacheEntries  = 256
-	maxParentlessSpans    = 12
-	minSearchDuration     = "2ms"
-	traceSearchOversample = 6
-	minSearchCandidates   = 120
+	traceFetchWorkers       = 8
+	traceCacheTTL           = 45 * time.Second
+	maxTraceCacheEntries    = 256
+	maxParentlessSpans      = 12
+	minSearchDuration       = "2ms"
+	traceSearchOversample   = 6
+	minSearchCandidates     = 120
+	maxUncachedFetches      = 80
+	traceEnrichBudget       = 2 * time.Second
+	singleTraceFetchTimeout = 10 * time.Second
 )
 
 var bareHTTPMethod = regexp.MustCompile(`^[A-Z]{3,7}$`)
@@ -63,7 +75,6 @@ type tempoTrace struct {
 	RootTraceName     string `json:"rootTraceName"`
 	StartTimeUnixNano string `json:"startTimeUnixNano"`
 	DurationMs        int64  `json:"durationMs"`
-	SpanCount         int    `json:"spanCount"`
 }
 
 type traceResponse struct {
@@ -128,12 +139,26 @@ func (v attrValue) String() string {
 	return ""
 }
 
+func newTraceCache() *cache.TTLSingleflight[[]models.Span] {
+	return cache.NewTTLSingleflight[[]models.Span](cache.Options[[]models.Span]{
+		MaxEntries:      maxTraceCacheEntries,
+		DetachedTimeout: singleTraceFetchTimeout,
+		Clone:           cloneSpans,
+	})
+}
+
+func newRejectedCache() *cache.TTLSingleflight[struct{}] {
+	return cache.NewTTLSingleflight[struct{}](cache.Options[struct{}]{
+		MaxEntries: maxTraceCacheEntries,
+	})
+}
+
 func NewClient(baseURL string) *Client {
 	return &Client{
-		baseURL:      baseURL,
-		client:       &http.Client{Timeout: 30 * time.Second},
-		traceCache:   make(map[string]cachedTrace),
-		traceFlights: make(map[string]*traceFlightCall),
+		baseURL:       baseURL,
+		client:        httpclient.NewDefaultClient(),
+		traceCache:    newTraceCache(),
+		rejectedCache: newRejectedCache(),
 	}
 }
 
@@ -169,44 +194,44 @@ func isSystemOrHealthSpan(s models.Span) bool {
 
 func (c *Client) executeSearch(ctx context.Context, params url.Values) (*searchResponse, error) {
 	u := fmt.Sprintf("%s/api/search?%s", c.baseURL, params.Encode())
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	searchResp, err := httpclient.GetJSON[searchResponse](ctx, c.client, u, "tempo search")
 	if err != nil {
 		return nil, err
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("tempo search failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("tempo search status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var searchResp searchResponse
-	if err := json.Unmarshal(body, &searchResp); err != nil {
-		return nil, fmt.Errorf("failed to parse tempo response: %w", err)
 	}
 	return &searchResp, nil
 }
 
 func filterAndSortCandidates(raw []tempoTrace) []tempoTrace {
+	return filterAndSortCandidatesForMode(raw, "")
+}
+
+func filterAndSortCandidatesForMode(raw []tempoTrace, sortMode string) []tempoTrace {
 	candidates := make([]tempoTrace, 0, len(raw))
 	for _, t := range raw {
 		if !isSystemOrHealthOperation(t.RootTraceName) {
 			candidates = append(candidates, t)
 		}
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		si, sj := candidateStartUnixNano(candidates[i]), candidateStartUnixNano(candidates[j])
-		if si == sj {
-			return candidates[i].TraceID < candidates[j].TraceID
+	slices.SortStableFunc(candidates, func(a, b tempoTrace) int {
+		switch sortMode {
+		case "oldest":
+			if c := cmp.Compare(candidateStartUnixNano(a), candidateStartUnixNano(b)); c != 0 {
+				return c
+			}
+		case "duration_desc":
+			if c := cmp.Compare(b.DurationMs, a.DurationMs); c != 0 {
+				return c
+			}
+		case "duration_asc":
+			if c := cmp.Compare(a.DurationMs, b.DurationMs); c != 0 {
+				return c
+			}
+		default:
+			if c := cmp.Compare(candidateStartUnixNano(b), candidateStartUnixNano(a)); c != 0 {
+				return c
+			}
 		}
-		return si > sj
+		return cmp.Compare(a.TraceID, b.TraceID)
 	})
 	return candidates
 }
@@ -242,50 +267,122 @@ func (c *Client) SampleRootTraces(ctx context.Context, maxRoots int) ([][]models
 	out := make([][]models.Span, len(sample))
 	var wg sync.WaitGroup
 	for i, id := range sample {
-		wg.Add(1)
-		go func(idx int, traceID string) {
-			defer wg.Done()
-			spans, err := c.GetTrace(ctx, traceID)
+		wg.Go(func() {
+			spans, err := c.GetTrace(ctx, id)
 			if err != nil {
-				slog.Warn("trace sample fetch failed", "trace_id", traceID, "error", err)
+				slog.Warn("trace sample fetch failed", "trace_id", id, "error", err)
 				return
 			}
-			out[idx] = spans
-		}(i, id)
+			out[i] = spans
+		})
 	}
 	wg.Wait()
 	return out, nil
 }
 
+func (c *Client) evaluateCandidateTrace(cand tempoTrace, spans []models.Span, opts SearchOptions) (trace models.Trace, rejectedStructurally bool, matched bool) {
+	if len(spans) == 0 {
+		return models.Trace{}, false, false
+	}
+	cleanSpans := make([]models.Span, 0, len(spans))
+	for _, s := range spans {
+		if !isSystemOrHealthSpan(s) {
+			cleanSpans = append(cleanSpans, s)
+		}
+	}
+	if len(cleanSpans) == 0 {
+		return models.Trace{}, true, false
+	}
+	earliest := &cleanSpans[0]
+	parentlessCount := 0
+	for j := range cleanSpans {
+		span := &cleanSpans[j]
+		if span.ParentSpanID == "" {
+			parentlessCount++
+		}
+		if span.StartTime > 0 && (earliest.StartTime == 0 || span.StartTime < earliest.StartTime) {
+			earliest = span
+		}
+	}
+	rootInferred := earliest.StartTime == 0 || earliest.ParentSpanID != "" || parentlessCount != 1
+	if isSystemOrHealthSpan(*earliest) || parentlessCount > maxParentlessSpans {
+		return models.Trace{}, true, false
+	}
+	if opts.Status != "" && !traceMatchesStatus(cleanSpans, opts.Status) {
+		return models.Trace{}, false, false
+	}
+	if opts.Operation != "" && !traceMatchesOperation(cleanSpans, opts.Operation) {
+		return models.Trace{}, false, false
+	}
+	if opts.TargetService != "" && !traceMatchesEdge(cleanSpans, opts.ServiceName, opts.TargetService) {
+		return models.Trace{}, false, false
+	}
+	return models.Trace{
+		TraceID:         cand.TraceID,
+		RootServiceName: earliest.ServiceName,
+		RootTraceName:   earliest.OperationName,
+		RootInferred:    rootInferred,
+		DurationMs:      cand.DurationMs,
+		SpanCount:       len(cleanSpans),
+		Spans:           cleanSpans,
+	}, false, true
+}
+
+func serviceTraceQLClause(service string) string {
+	rpcPattern := strings.ReplaceAll(regexp.QuoteMeta(service), `\-`, `[-_]?`)
+	return fmt.Sprintf(`(resource.service.name = %q || span.peer.service = %q || span.server.address =~ "(?i)%s.*" || span.rpc.method =~ "(?i)(^|.*[./])%s(/.*|$)")`,
+		service, service, regexp.QuoteMeta(service), rpcPattern)
+}
+
 func (c *Client) SearchTraces(ctx context.Context, namespace, serviceName string, limit int, startSec, endSec int64, status, minDuration string) ([]models.Trace, error) {
+	return c.SearchTracesWithOptions(ctx, SearchOptions{
+		Namespace:   namespace,
+		ServiceName: serviceName,
+		Limit:       limit,
+		StartSec:    startSec,
+		EndSec:      endSec,
+		Status:      status,
+		MinDuration: minDuration,
+	})
+}
+
+func (c *Client) SearchTracesWithOptions(ctx context.Context, opts SearchOptions) ([]models.Trace, error) {
+	limit := opts.Limit
 	if limit <= 0 {
 		limit = 20
 	}
 	fetchLimit := max(limit*traceSearchOversample, minSearchCandidates)
+	remainingUncached := min(max(limit*2, 40), maxUncachedFetches)
+	enrichCtx, cancelEnrich := context.WithTimeout(ctx, traceEnrichBudget)
+	defer cancelEnrich()
 
-	searchWithQuery := func(minDur string) ([]models.Trace, error) {
+	searchWindow := func(minDur string, startSec, endSec int64, seen map[string]bool, collected []models.Trace) ([]models.Trace, error) {
 		params := url.Values{}
 		var conditions []string
-		if namespace != "" {
-			conditions = append(conditions, fmt.Sprintf(`resource.k8s.namespace.name = %q`, namespace))
+		if opts.Namespace != "" {
+			conditions = append(conditions, fmt.Sprintf(`resource.k8s.namespace.name = %q`, opts.Namespace))
 		}
-		if serviceName != "" {
-			rpcPattern := strings.ReplaceAll(regexp.QuoteMeta(serviceName), `\-`, `[-_]?`)
-			serviceFilter := fmt.Sprintf(`(resource.service.name = %q || span.peer.service = %q || span.server.address =~ "(?i)%s.*" || span.rpc.method =~ "(?i)(^|.*[./])%s(/.*|$)")`,
-				serviceName, serviceName, regexp.QuoteMeta(serviceName), rpcPattern)
-			conditions = append(conditions, serviceFilter)
+		if opts.ServiceName != "" {
+			conditions = append(conditions, serviceTraceQLClause(opts.ServiceName))
+		}
+		if opts.TargetService != "" {
+			conditions = append(conditions, serviceTraceQLClause(opts.TargetService))
+		}
+		if opts.Operation != "" {
+			opRegex := "(?i).*" + regexp.QuoteMeta(opts.Operation) + ".*"
+			conditions = append(conditions, fmt.Sprintf(`name =~ %q`, opRegex))
 		}
 
-		if status == "error" {
+		if opts.Status == "error" {
 			conditions = append(conditions, traceErrorPredicate())
-		} else if status != "" {
-			conditions = append(conditions, fmt.Sprintf(`status = %s`, status))
+		} else if opts.Status != "" {
+			conditions = append(conditions, fmt.Sprintf(`status = %s`, opts.Status))
 		}
 
 		if minDur != "" {
 			dur, err := time.ParseDuration(minDur)
 			if err != nil || dur < 0 {
-				return nil, fmt.Errorf("invalid minDuration %q", minDur)
+				return collected, fmt.Errorf("invalid minDuration %q", minDur)
 			}
 			safeDur := dur.String()
 			conditions = append(conditions, fmt.Sprintf(`(duration >= %s || trace:duration >= %s)`, safeDur, safeDur))
@@ -301,14 +398,14 @@ func (c *Client) SearchTraces(ctx context.Context, namespace, serviceName string
 		}
 
 		searchResp, err := c.executeSearch(ctx, params)
-		if err != nil && params.Get("q") != "" && status == "" {
+		if err != nil && params.Get("q") != "" && opts.Status == "" {
 			fallbackParams := url.Values{}
 			var tags []string
-			if namespace != "" {
-				tags = append(tags, fmt.Sprintf("k8s.namespace.name=%s", namespace))
+			if opts.Namespace != "" {
+				tags = append(tags, fmt.Sprintf("k8s.namespace.name=%s", opts.Namespace))
 			}
-			if serviceName != "" {
-				tags = append(tags, fmt.Sprintf("service.name=%s", serviceName))
+			if opts.ServiceName != "" {
+				tags = append(tags, fmt.Sprintf("service.name=%s", opts.ServiceName))
 			}
 			if len(tags) > 0 {
 				fallbackParams.Set("tags", strings.Join(tags, " "))
@@ -327,91 +424,183 @@ func (c *Client) SearchTraces(ctx context.Context, namespace, serviceName string
 			}
 		}
 		if err != nil {
-			return nil, err
+			return collected, err
 		}
 
-		candidates := filterAndSortCandidates(searchResp.Traces)
-		traces := []models.Trace{}
-		for start := 0; start < len(candidates) && len(traces) < limit; start += traceFetchWorkers {
-			end := min(start+traceFetchWorkers, len(candidates))
-			traceSpans := make([][]models.Span, end-start)
-			var workers sync.WaitGroup
-			for i := start; i < end; i++ {
-				workers.Add(1)
-				go func(traceIndex int) {
-					defer workers.Done()
-					traceID := candidates[traceIndex].TraceID
-					spans, err := c.GetTrace(ctx, traceID)
-					if err == nil {
-						traceSpans[traceIndex-start] = spans
-					} else {
-						slog.Warn("could not load Tempo trace details", "trace_id", traceID, "error", err)
+		candidates := filterAndSortCandidatesForMode(searchResp.Traces, opts.Sort)
+		idx := 0
+		for idx < len(candidates) && len(collected) < limit {
+			var pending []tempoTrace
+			for idx < len(candidates) && len(collected) < limit && len(pending) < traceFetchWorkers {
+				cand := candidates[idx]
+				idx++
+				if seen[cand.TraceID] {
+					continue
+				}
+				seen[cand.TraceID] = true
+				if c.rejectedCache != nil {
+					if _, rejected := c.rejectedCache.Get(cand.TraceID); rejected {
+						continue
 					}
-				}(i)
+				}
+				if c.traceCache != nil {
+					if spans, ok := c.traceCache.Get(cand.TraceID); ok {
+						if tr, structRejected, ok := c.evaluateCandidateTrace(cand, spans, opts); structRejected {
+							c.cacheRejectedTrace(cand.TraceID)
+						} else if ok {
+							collected = append(collected, tr)
+						}
+						continue
+					}
+				}
+				if remainingUncached > 0 && enrichCtx.Err() == nil {
+					remainingUncached--
+					pending = append(pending, cand)
+				}
+			}
+			if len(collected) >= limit || len(pending) == 0 {
+				continue
+			}
+
+			traceSpans := make([][]models.Span, len(pending))
+			var workers sync.WaitGroup
+			for i, cand := range pending {
+				workers.Go(func() {
+					spans, err := c.GetTrace(enrichCtx, cand.TraceID)
+					if err == nil {
+						traceSpans[i] = spans
+					} else {
+						slog.Warn("could not load Tempo trace details", "trace_id", cand.TraceID, "error", err)
+					}
+				})
 			}
 			workers.Wait()
 
-			for i, t := range candidates[start:end] {
-				spans := traceSpans[i]
-				if len(spans) == 0 {
+			for i, cand := range pending {
+				tr, structRejected, ok := c.evaluateCandidateTrace(cand, traceSpans[i], opts)
+				if structRejected {
+					c.cacheRejectedTrace(cand.TraceID)
 					continue
 				}
-				cleanSpans := make([]models.Span, 0, len(spans))
-				for _, s := range spans {
-					if !isSystemOrHealthSpan(s) {
-						cleanSpans = append(cleanSpans, s)
-					}
-				}
-				if len(cleanSpans) == 0 {
+				if !ok {
 					continue
 				}
-				if status != "" && !traceMatchesStatus(cleanSpans, status) {
-					continue
-				}
-				earliest := &cleanSpans[0]
-				parentlessCount := 0
-				for j := range cleanSpans {
-					span := &cleanSpans[j]
-					if span.ParentSpanID == "" {
-						parentlessCount++
-					}
-					if span.StartTime > 0 && (earliest.StartTime == 0 || span.StartTime < earliest.StartTime) {
-						earliest = span
-					}
-				}
-				rootInferred := earliest.StartTime == 0 || earliest.ParentSpanID != "" || parentlessCount != 1
-				if isSystemOrHealthSpan(*earliest) || parentlessCount > maxParentlessSpans {
-					continue
-				}
-				traces = append(traces, models.Trace{
-					TraceID:         t.TraceID,
-					RootServiceName: earliest.ServiceName,
-					RootTraceName:   earliest.OperationName,
-					RootInferred:    rootInferred,
-					DurationMs:      t.DurationMs,
-					SpanCount:       len(cleanSpans),
-					Spans:           cleanSpans,
-				})
-				if len(traces) >= limit {
+				collected = append(collected, tr)
+				if len(collected) >= limit {
 					break
 				}
 			}
+			if remainingUncached <= 0 || enrichCtx.Err() != nil {
+				break
+			}
 		}
-		sortTracesByStartDesc(traces)
-		return traces, nil
+		return collected, nil
 	}
 
-	if minDuration != "" {
-		return searchWithQuery(minDuration)
+	// Tempo /api/search returns the first `limit` traces from whichever block finishes first,
+	// so querying a multi-minute window when newest-first sorting is active can jump back
+	// to older compacted blocks between refreshes. Probe the trailing 60s slice first, then
+	// backfill from the earlier range only when fewer than `limit` traces were found.
+	const newestTailProbeSeconds int64 = 60
+	searchWithQuery := func(minDur string) ([]models.Trace, error) {
+		seen := make(map[string]bool)
+		isNewestSort := opts.Sort == "" || opts.Sort == "newest"
+		if isNewestSort && opts.StartSec > 0 && opts.EndSec-opts.StartSec > newestTailProbeSeconds {
+			tailStart := max(opts.StartSec, opts.EndSec-newestTailProbeSeconds)
+			collected, err := searchWindow(minDur, tailStart, opts.EndSec, seen, nil)
+			if err != nil {
+				return nil, err
+			}
+			if len(collected) < limit && tailStart > opts.StartSec && remainingUncached > 0 && enrichCtx.Err() == nil && ctx.Err() == nil {
+				if backfilled, bfErr := searchWindow(minDur, opts.StartSec, tailStart, seen, collected); bfErr == nil || len(backfilled) > 0 {
+					collected = backfilled
+				}
+			}
+			sortTracesByMode(collected, opts.Sort)
+			return collected, nil
+		}
+
+		collected, err := searchWindow(minDur, opts.StartSec, opts.EndSec, seen, nil)
+		if err != nil {
+			return nil, err
+		}
+		sortTracesByMode(collected, opts.Sort)
+		return collected, nil
+	}
+
+	if opts.MinDuration != "" {
+		return searchWithQuery(opts.MinDuration)
 	}
 
 	res, err := searchWithQuery(minSearchDuration)
 	var fallbackRes []models.Trace
 	var fallbackErr error
-	if err != nil || len(res) == 0 {
+	if (err != nil || len(res) == 0) && remainingUncached > 0 && enrichCtx.Err() == nil && ctx.Err() == nil {
 		fallbackRes, fallbackErr = searchWithQuery("")
 	}
 	return chooseSearchResult(res, err, fallbackRes, fallbackErr)
+}
+
+func traceMatchesOperation(spans []models.Span, op string) bool {
+	needle := strings.ToLower(op)
+	for _, s := range spans {
+		if strings.Contains(strings.ToLower(s.OperationName), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func spanReferencesService(s models.Span, target string) bool {
+	if strings.EqualFold(s.ServiceName, target) {
+		return true
+	}
+	lowerTarget := strings.ToLower(target)
+	for _, k := range []string{"peer.service", "server.address", "rpc.service"} {
+		if v := strings.ToLower(s.Attributes[k]); v != "" && (v == lowerTarget || strings.HasPrefix(v, lowerTarget+".") || strings.Contains(v, "."+lowerTarget)) {
+			return true
+		}
+	}
+	return false
+}
+
+func traceMatchesEdge(spans []models.Span, source, target string) bool {
+	if target == "" {
+		return true
+	}
+	if source == "" {
+		for _, s := range spans {
+			if spanReferencesService(s, target) {
+				return true
+			}
+		}
+		return false
+	}
+	byID := make(map[string]models.Span, len(spans))
+	hasSource := false
+	hasTarget := false
+	for _, s := range spans {
+		byID[s.SpanID] = s
+		if strings.EqualFold(s.ServiceName, source) {
+			hasSource = true
+		}
+		if spanReferencesService(s, target) {
+			hasTarget = true
+		}
+	}
+	if !hasSource || !hasTarget {
+		return false
+	}
+	// Prefer explicit parent -> child edge adjacency when present.
+	for _, s := range spans {
+		if spanReferencesService(s, target) && s.ParentSpanID != "" {
+			if parent, ok := byID[s.ParentSpanID]; ok && strings.EqualFold(parent.ServiceName, source) {
+				return true
+			}
+		}
+	}
+	// Fallback when spans across the trace co-occur with inferred/detached parents.
+	return true
 }
 
 func traceErrorPredicate() string {
@@ -463,12 +652,53 @@ func candidateStartUnixNano(t tempoTrace) int64 {
 }
 
 func sortTracesByStartDesc(traces []models.Trace) {
-	sort.SliceStable(traces, func(i, j int) bool {
-		si, sj := traceEarliestSpanStart(traces[i]), traceEarliestSpanStart(traces[j])
-		if si == sj {
-			return traces[i].TraceID < traces[j].TraceID
+	sortTracesByMode(traces, "newest")
+}
+
+func sortTracesByMode(traces []models.Trace, sortMode string) {
+	slices.SortStableFunc(traces, func(a, b models.Trace) int {
+		switch sortMode {
+		case "oldest":
+			if c := cmp.Compare(traceEarliestSpanStart(a), traceEarliestSpanStart(b)); c != 0 {
+				return c
+			}
+		case "duration_desc":
+			if c := cmp.Compare(b.DurationMs, a.DurationMs); c != 0 {
+				return c
+			}
+		case "duration_asc":
+			if c := cmp.Compare(a.DurationMs, b.DurationMs); c != 0 {
+				return c
+			}
+		case "spans_desc":
+			if c := cmp.Compare(b.SpanCount, a.SpanCount); c != 0 {
+				return c
+			}
+		case "spans_asc":
+			if c := cmp.Compare(a.SpanCount, b.SpanCount); c != 0 {
+				return c
+			}
+		case "errors_first":
+			ae := 0
+			if traceMatchesStatus(a.Spans, "error") {
+				ae = 1
+			}
+			be := 0
+			if traceMatchesStatus(b.Spans, "error") {
+				be = 1
+			}
+			if c := cmp.Compare(be, ae); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(traceEarliestSpanStart(b), traceEarliestSpanStart(a)); c != 0 {
+				return c
+			}
+		default:
+			if c := cmp.Compare(traceEarliestSpanStart(b), traceEarliestSpanStart(a)); c != 0 {
+				return c
+			}
 		}
-		return si > sj
+		return cmp.Compare(a.TraceID, b.TraceID)
 	})
 }
 
@@ -498,84 +728,45 @@ func chooseSearchResult(primary []models.Trace, primaryErr error, fallback []mod
 	return primary, nil
 }
 
+func (c *Client) cacheRejectedTrace(traceID string) {
+	if c.rejectedCache == nil {
+		c.rejectedCache = newRejectedCache()
+	}
+	c.rejectedCache.Set(traceID, struct{}{}, traceCacheTTL)
+}
+
+func cloneSpans(spans []models.Span) []models.Span {
+	if spans == nil {
+		return nil
+	}
+	cloned := make([]models.Span, len(spans))
+	for i, span := range spans {
+		cloned[i] = span
+		if span.Attributes != nil {
+			cloned[i].Attributes = maps.Clone(span.Attributes)
+		}
+	}
+	return cloned
+}
+
 func (c *Client) Health(ctx context.Context) error {
-	u := fmt.Sprintf("%s/ready", c.baseURL)
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("tempo health check failed: %w", err)
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("tempo unhealthy: status %d", resp.StatusCode)
-	}
-	return nil
+	return httpclient.ProbeHealth(ctx, c.client, fmt.Sprintf("%s/ready", c.baseURL), "tempo")
 }
 
 func (c *Client) GetTrace(ctx context.Context, traceID string) ([]models.Span, error) {
-	if spans, ok := c.cachedTrace(traceID); ok {
-		return spans, nil
+	if c.traceCache == nil {
+		c.traceCache = newTraceCache()
 	}
-
-	c.traceFlightMu.Lock()
-	if c.traceFlights == nil {
-		c.traceFlights = make(map[string]*traceFlightCall)
-	}
-	if fl, ok := c.traceFlights[traceID]; ok {
-		c.traceFlightMu.Unlock()
-		fl.wg.Wait()
-		if fl.err != nil {
-			return nil, fl.err
-		}
-		return cloneSpans(fl.spans), nil
-	}
-	fl := &traceFlightCall{}
-	fl.wg.Add(1)
-	c.traceFlights[traceID] = fl
-	c.traceFlightMu.Unlock()
-
-	spans, err := c.fetchTraceRemote(ctx, traceID)
-	c.traceFlightMu.Lock()
-	fl.spans = spans
-	fl.err = err
-	delete(c.traceFlights, traceID)
-	c.traceFlightMu.Unlock()
-	fl.wg.Done()
-
-	if err != nil {
-		return nil, err
-	}
-	return cloneSpans(spans), nil
+	return c.traceCache.GetOrLoad(ctx, traceID, traceCacheTTL, func(fetchCtx context.Context) ([]models.Span, error) {
+		return c.fetchTraceRemote(fetchCtx, traceID)
+	})
 }
 
 func (c *Client) fetchTraceRemote(ctx context.Context, traceID string) ([]models.Span, error) {
-
 	u := fmt.Sprintf("%s/api/traces/%s", c.baseURL, traceID)
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	traceResp, err := httpclient.GetJSON[traceResponse](ctx, c.client, u, "tempo trace")
 	if err != nil {
 		return nil, err
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("tempo trace fetch failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("tempo returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	var traceResp traceResponse
-	if err := json.Unmarshal(body, &traceResp); err != nil {
-		return nil, fmt.Errorf("failed to parse trace response: %w", err)
 	}
 
 	var spans []models.Span
@@ -672,7 +863,6 @@ func (c *Client) fetchTraceRemote(ctx context.Context, traceID string) ([]models
 	}
 	reparentOrphanSpans(spans)
 	enrichGenericRPCNames(spans)
-	c.cacheTrace(traceID, spans)
 	return spans, nil
 }
 

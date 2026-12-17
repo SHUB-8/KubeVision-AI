@@ -54,6 +54,7 @@ func SetupRoutes(ctx context.Context, store *storage.Store, k8sClient k8s.Invent
 		api.GET("/topology", handlers.GetTopology)
 		api.GET("/services", handlers.GetServices)
 		api.GET("/services/:name/endpoints", handlers.GetServiceEndpoints)
+		api.GET("/services/:name/metrics", handlers.GetServiceMetrics)
 		api.GET("/services/:name/baselines", handlers.GetBaselines)
 		api.POST("/baselines/recalculate", handlers.RecalculateBaselines)
 		api.GET("/traces/:trace_id", handlers.GetTraces)
@@ -100,7 +101,7 @@ func corsMiddleware(origins []string) gin.HandlerFunc {
 			c.Writer.Header().Set("Access-Control-Expose-Headers", "X-Log-Volume-Step-Seconds, X-Telemetry-Warning")
 			c.Writer.Header().Set("Access-Control-Max-Age", "86400")
 		}
-		if c.Request.Method == "OPTIONS" {
+		if c.Request.Method == http.MethodOptions {
 			if origin == "" || !originAllowed {
 				c.AbortWithStatus(http.StatusForbidden)
 				return

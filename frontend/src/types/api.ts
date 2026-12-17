@@ -48,6 +48,8 @@ export interface Edge {
   bytesRate?: number;
   rateSource?: MetricSource;
   latencySource?: MetricSource;
+  rpcServices?: string[];
+  serverAddresses?: string[];
 }
 
 export interface Topology {
@@ -180,6 +182,7 @@ export interface PodInfo {
   restarts: number;
   age: string;
   workloadName?: string;
+  images?: string[];
   waitingReason?: string;
   terminatedReason?: string;
   cpuUsageCores?: number;
@@ -287,4 +290,42 @@ export interface Incident {
   acknowledgedAt?: string;
   resolvedAt?: string;
   evidence?: IncidentEvidence;
+}
+
+export interface ServiceMetricsPoint {
+  timestamp: number;
+  rate: number;
+  errorRate: number;
+  latencyP50: number;
+  latencyP95: number;
+  latencyP99: number;
+}
+
+export interface LatencyHeatmapSeries {
+  buckets: string[];
+  timestamps: number[];
+  counts: number[][];
+}
+
+export interface DeploymentRollout {
+  revision: string;
+  timestamp: string;
+  deployment: string;
+  oldImages?: string[];
+  newImages?: string[];
+  summary?: string;
+}
+
+export interface ServiceTimeSeries {
+  service: string;
+  namespace: string;
+  window: string;
+  startSec: number;
+  endSec: number;
+  stepSec: number;
+  points: ServiceMetricsPoint[];
+  heatmap?: LatencyHeatmapSeries;
+  markers: DeploymentRollout[];
+  markersAvailable: boolean;
+  metricsError?: string;
 }

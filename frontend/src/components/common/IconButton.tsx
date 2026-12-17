@@ -8,44 +8,39 @@ export interface IconButtonProps
   expanded?: boolean;
   /** When true, fades button in on group hover OR keyboard focus (WCAG 2.4.7). */
   revealOnHoverOrFocus?: boolean;
+  ref?: React.Ref<HTMLButtonElement>;
 }
 
 /**
  * Native icon-only `<button type="button">` that guarantees a 24x24px minimum
  * hit target (`min-h-6 min-w-6`) and requires an explicit accessible label.
  */
-export const IconButton = React.forwardRef<HTMLButtonElement, IconButtonProps>(
-  (
-    {
-      label,
-      title,
-      expanded,
-      revealOnHoverOrFocus = false,
-      className = '',
-      children,
-      type = 'button',
-      ...rest
-    },
-    ref,
-  ) => {
-    const revealClass = revealOnHoverOrFocus
-      ? 'opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100'
-      : '';
+export const IconButton: React.FC<IconButtonProps> = ({
+  label,
+  title,
+  expanded,
+  revealOnHoverOrFocus = false,
+  className = '',
+  children,
+  type = 'button',
+  ref,
+  ...rest
+}) => {
+  const revealClass = revealOnHoverOrFocus
+    ? 'opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100'
+    : '';
 
-    return (
-      <button
-        ref={ref}
-        type={type}
-        aria-label={label}
-        aria-expanded={expanded}
-        title={title ?? label}
-        className={`btn-press min-h-6 min-w-6 inline-flex items-center justify-center rounded-sm transition ${revealClass} ${className}`}
-        {...rest}
-      >
-        {children}
-      </button>
-    );
-  },
-);
-
-IconButton.displayName = 'IconButton';
+  return (
+    <button
+      ref={ref}
+      type={type}
+      aria-label={label}
+      aria-expanded={expanded}
+      title={title ?? label}
+      className={`btn-press min-h-6 min-w-6 inline-flex items-center justify-center rounded-sm transition ${revealClass} ${className}`}
+      {...rest}
+    >
+      {children}
+    </button>
+  );
+};

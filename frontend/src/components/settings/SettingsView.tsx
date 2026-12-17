@@ -177,7 +177,7 @@ export const SettingsView: React.FC = () => {
   if (!config) {
     return (
       <div className="p-12 flex justify-center">
-        <LoadingSpinner message="Loading configuration from BadgerDB…" />
+        <LoadingSpinner message="Loading saved configuration…" />
       </div>
     );
   }

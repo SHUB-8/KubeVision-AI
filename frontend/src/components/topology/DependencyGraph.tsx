@@ -15,14 +15,19 @@ import {
   type NodeChange,
 } from '@xyflow/react';
 import { useApp } from '../../context/useApp';
-import { api, isAbortError } from '../../services/api';
+import { usePolledResource } from '../../hooks/usePolledResource';
+import { api } from '../../services/api';
 import { analyzeTopologyCascade, type TopologyCascade } from '../../lib/topologyCascade';
+import { toEpochSecondsRange } from '../../lib/urlState';
 import type { MetricSource } from '../../types/api';
 import { formatBytesRate, formatErrorRate } from '../../lib/format';
+import { resolveThresholds } from '../../lib/thresholds';
 import { ServiceNode } from './ServiceNode';
 import { NodeDetailPanel } from './NodeDetailPanel';
+import { EdgeDetailPanel, type EdgeDetailData } from './EdgeDetailPanel';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import { EmptyState } from '../common/EmptyState';
+import { ToggleButton } from '../common/ToggleButton';
 import {
   Search,
   Zap,
@@ -30,6 +35,8 @@ import {
   X,
   Lock,
   Unlock,
+  Filter,
+  RotateCcw,
 } from 'lucide-react';
 
 // Dagre layered layout with responsive direction and viewport-adaptive spacing.
@@ -158,21 +165,29 @@ const nodeTypes: any = {
   serviceNode: ServiceNode,
 };
 
+type EdgeMetricMode = 'default' | 'rate' | 'latency' | 'errors' | 'throughput';
+
 export const DependencyGraph: React.FC = () => {
-  const { activeNamespace, timeWindow, refreshCount, config, openTraces } = useApp();
-  const errorWarningThreshold = config?.thresholds.errorRateWarning ?? 0.01;
-  const latencyWarningThreshold = config?.thresholds.latencyWarning ?? 0.5;
+  const { activeNamespace, timeWindow, customRange, refreshCount, config, openTraces } = useApp();
+  const {
+    errorRateWarning: errorWarningThreshold,
+    latencyWarning: latencyWarningThreshold,
+  } = resolveThresholds(config?.thresholds);
   const showProtocolStats = config?.display.showProtocolStats ?? true;
   const showAnnotations = config?.display.showAnnotations ?? true;
   const [nodes, setNodes, onNodesChange] = useNodesState<any>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<any>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [cascade, setCascade] = useState<TopologyCascade | null>(null);
   const [isolatedFlowOrigin, setIsolatedFlowOrigin] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState<string>('');
+  const [protocolFilter, setProtocolFilter] = useState<string>('all');
+  const [failingOnly, setFailingOnly] = useState<boolean>(false);
+  const [hideExternal, setHideExternal] = useState<boolean>(false);
+  const [hideIsolated, setHideIsolated] = useState<boolean>(false);
+  const [edgeMetric, setEdgeMetric] = useState<EdgeMetricMode>('default');
   // Edge traffic animation: respect prefers-reduced-motion by default; user toggle overrides.
   const [showTrafficAnim, setShowTrafficAnim] = useState<boolean>(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true;
@@ -186,8 +201,6 @@ export const DependencyGraph: React.FC = () => {
   // fetch callback without making it a dependency.
   const structureKeyRef = useRef<string | null>(null);
   const layoutDirectionRef = useRef<'LR' | 'TB'>('LR');
-  const fetchControllerRef = useRef<AbortController | null>(null);
-  const fetchSeqRef = useRef(0);
 
   const getContainerSize = useCallback(() => {
     if (containerRef.current) {
@@ -202,36 +215,31 @@ export const DependencyGraph: React.FC = () => {
     };
   }, []);
 
-  const fetchTopologyData = useCallback(() => {
-    fetchControllerRef.current?.abort();
-    const controller = new AbortController();
-    fetchControllerRef.current = controller;
-    const seq = ++fetchSeqRef.current;
+  const { loading, error, reload: fetchTopologyData } = usePolledResource<boolean>(
+    async (signal) => {
+      const rangeBounds = toEpochSecondsRange(customRange);
+      const [topoData, servicesData] = await Promise.all([
+        api.getTopology(activeNamespace, timeWindow, signal, rangeBounds),
+        api.getServices(activeNamespace, timeWindow, signal, rangeBounds),
+      ]);
+      if (signal.aborted) return false;
+      const serviceMap = new Map(servicesData.map((s) => [s.name, s]));
 
-    return Promise.all([
-      api.getTopology(activeNamespace, timeWindow, controller.signal),
-      api.getServices(activeNamespace, timeWindow, controller.signal),
-    ])
-      .then(([topoData, servicesData]) => {
-        if (seq !== fetchSeqRef.current || controller.signal.aborted) return;
-        setError(null);
-        const serviceMap = new Map(servicesData.map((s) => [s.name, s]));
-
-        const rawNodes = topoData.nodes || [];
-        const rawEdges = topoData.edges || [];
-        // Attribute on the same effective values the nodes render with: the
-        // topology payload omits a zero rate, so a node can still show an error
-        // rate sourced from the services endpoint. Analysing only the raw nodes
-        // made the strip undercount the failing services the badges displayed.
-        const effectiveNodes = rawNodes.map((node) => ({
-          ...node,
-          errorRate: node.errorRate ?? serviceMap.get(node.id)?.errorRate,
-        }));
-        const cascadeInfo = analyzeTopologyCascade(effectiveNodes, rawEdges);
-        setCascade(cascadeInfo);
-        setIsolatedFlowOrigin((prev) =>
-          prev && cascadeInfo.flows.some((flow) => flow.origin === prev) ? prev : null
-        );
+      const rawNodes = topoData.nodes || [];
+      const rawEdges = topoData.edges || [];
+      // Attribute on the same effective values the nodes render with: the
+      // topology payload omits a zero rate, so a node can still show an error
+      // rate sourced from the services endpoint. Analysing only the raw nodes
+      // made the strip undercount the failing services the badges displayed.
+      const effectiveNodes = rawNodes.map((node) => ({
+        ...node,
+        errorRate: node.errorRate ?? serviceMap.get(node.id)?.errorRate,
+      }));
+      const cascadeInfo = analyzeTopologyCascade(effectiveNodes, rawEdges);
+      setCascade(cascadeInfo);
+      setIsolatedFlowOrigin((prev) =>
+        prev && cascadeInfo.flows.some((flow) => flow.origin === prev) ? prev : null
+      );
 
         // A refresh must not reshuffle the graph: layout (and the auto
         // LR/TB choice) recompute only when the node/edge STRUCTURE changes.
@@ -308,7 +316,6 @@ export const DependencyGraph: React.FC = () => {
               bytesRate: node.bytesRate,
               rateSource,
               latencySource,
-              status: svc?.status || 'Running',
               errorRole: cascadeInfo.roles.get(node.id),
               errorCause: cascadeInfo.cause.get(node.id),
               errorCauses: cascadeInfo.causes.get(node.id),
@@ -395,6 +402,14 @@ export const DependencyGraph: React.FC = () => {
             // hover/selection/animation logic in displayedEdges.
             _label: fullLabel || compactLabel,
             _compactLabel: compactLabel,
+            _protocol: (edge.protocol || '').trim(),
+            _rate: edge.rate,
+            _latencyP95: edge.latencyP95,
+            _bytesRate: edge.bytesRate,
+            _rateSource: edge.rateSource,
+            _latencySource: edge.latencySource,
+            _rpcServices: edge.rpcServices,
+            _serverAddresses: edge.serverAddresses,
             _hasErrors: hasErrors,
             _errorRate: edge.errorRate || 0,
             _hasRate: (edge.rate || 0) > 0,
@@ -417,41 +432,29 @@ export const DependencyGraph: React.FC = () => {
             flowInstanceRef.current?.fitView({ padding: 0.15, maxZoom: 1, duration: 350 });
           }, 50);
         }
-      })
-      .catch((err: any) => {
-        if (seq !== fetchSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
-        console.error('Error fetching topology:', err);
-        setError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (seq === fetchSeqRef.current && !controller.signal.aborted) {
-          setLoading(false);
-        }
-      });
-  }, [
-    activeNamespace,
-    timeWindow,
-    setNodes,
-    setEdges,
-    getContainerSize,
-    latencyWarningThreshold,
-    showProtocolStats,
-    showAnnotations,
-    openTraces,
-  ]);
+        return true;
+    },
+    {
+      initialData: false,
+      refreshCount,
+      deps: [
+        activeNamespace,
+        timeWindow,
+        customRange,
+        setNodes,
+        setEdges,
+        getContainerSize,
+        latencyWarningThreshold,
+        showProtocolStats,
+        showAnnotations,
+        openTraces,
+      ],
+    },
+  );
 
   const handleRetry = () => {
-    setLoading(true);
-    setError(null);
     void fetchTopologyData();
   };
-
-  useEffect(() => {
-    void fetchTopologyData();
-    return () => {
-      fetchControllerRef.current?.abort();
-    };
-  }, [fetchTopologyData, refreshCount]);
 
   const onNodeClick = (_: React.MouseEvent, node: FlowNode) => {
     setSelectedNodeId(node.id);
@@ -510,13 +513,66 @@ export const DependencyGraph: React.FC = () => {
   }, [searchFocus]);
 
   useEffect(() => {
-    if (!isolatedFlowOrigin || selectedNodeId) return;
+    if (!isolatedFlowOrigin && !selectedEdgeId) return;
+    if (selectedNodeId) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setIsolatedFlowOrigin(null);
+      if (event.key === 'Escape') {
+        if (selectedEdgeId) setSelectedEdgeId(null);
+        else if (isolatedFlowOrigin) setIsolatedFlowOrigin(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isolatedFlowOrigin, selectedNodeId]);
+  }, [isolatedFlowOrigin, selectedNodeId, selectedEdgeId]);
+
+  const availableProtocols = useMemo(() => {
+    const protos = new Set<string>();
+    edges.forEach((e: any) => {
+      if (e._protocol) protos.add(String(e._protocol).toLowerCase());
+    });
+    return Array.from(protos).sort();
+  }, [edges]);
+
+  const selectedEdge = useMemo<EdgeDetailData | null>(() => {
+    if (!selectedEdgeId) return null;
+    const found = edges.find((e: any) => e.id === selectedEdgeId);
+    if (!found) return null;
+    return {
+      id: found.id,
+      source: found.source,
+      target: found.target,
+      protocol: found._protocol || undefined,
+      rate: found._rate,
+      errorRate: found._errorRate,
+      latencyP95: found._latencyP95,
+      bytesRate: found._bytesRate,
+      rateSource: found._rateSource,
+      latencySource: found._latencySource,
+      rpcServices: found._rpcServices,
+      serverAddresses: found._serverAddresses,
+    };
+  }, [edges, selectedEdgeId]);
+
+  useEffect(() => {
+    if (selectedEdgeId && !edges.some((e: any) => e.id === selectedEdgeId)) {
+      setSelectedEdgeId(null);
+    }
+  }, [edges, selectedEdgeId]);
+
+  const hasActiveFilters =
+    protocolFilter !== 'all' ||
+    failingOnly ||
+    hideExternal ||
+    hideIsolated ||
+    edgeMetric !== 'default';
+
+  const resetToolbarFilters = useCallback(() => {
+    setProtocolFilter('all');
+    setFailingOnly(false);
+    setHideExternal(false);
+    setHideIsolated(false);
+    setEdgeMetric('default');
+  }, []);
 
   const activeFlow = useMemo(() => {
     if (!cascade || cascade.flows.length === 0) return null;
@@ -548,27 +604,89 @@ export const DependencyGraph: React.FC = () => {
     return s;
   }, [activeId, edges]);
 
+  const filterVisibility = useMemo(() => {
+    const hiddenNodeIds = new Set<string>();
+    if (hideExternal) {
+      nodes.forEach((n: any) => {
+        if (n.data?.type === 'external' || String(n.id).startsWith('external:')) {
+          hiddenNodeIds.add(n.id);
+        }
+      });
+    }
+
+    const filteredEdgesList = edges.filter((e: any) => {
+      if (hiddenNodeIds.has(e.source) || hiddenNodeIds.has(e.target)) return false;
+      if (protocolFilter !== 'all' && String(e._protocol || '').toLowerCase() !== protocolFilter) {
+        return false;
+      }
+      if (failingOnly && !e._hasErrors && (e._errorRate || 0) <= errorWarningThreshold) {
+        return false;
+      }
+      return true;
+    });
+    const visibleEdgeIds = new Set(filteredEdgesList.map((e: any) => e.id));
+    const connectedIds = new Set<string>();
+    filteredEdgesList.forEach((e: any) => {
+      connectedIds.add(e.source);
+      connectedIds.add(e.target);
+    });
+
+    nodes.forEach((n: any) => {
+      if (hiddenNodeIds.has(n.id)) return;
+      const anyIncidentEdgeInRaw = edges.some((e: any) => e.source === n.id || e.target === n.id);
+      if (hideIsolated && !anyIncidentEdgeInRaw) {
+        hiddenNodeIds.add(n.id);
+        return;
+      }
+      if ((failingOnly || protocolFilter !== 'all') && !connectedIds.has(n.id) && n.id !== selectedNodeId) {
+        hiddenNodeIds.add(n.id);
+      }
+    });
+
+    return { hiddenNodeIds, visibleEdgeIds };
+  }, [nodes, edges, hideExternal, hideIsolated, protocolFilter, failingOnly, errorWarningThreshold, selectedNodeId]);
+
   const displayedNodes = useMemo(() => {
-    if (neighborIds) {
-      return nodes.map((n: any) => ({
+    return nodes.map((n: any) => {
+      const hidden = filterVisibility.hiddenNodeIds.has(n.id);
+      let opacity = 1;
+      if (neighborIds) {
+        opacity = neighborIds.has(n.id) ? 1 : 0.3;
+      } else if (selectedEdge) {
+        opacity = n.id === selectedEdge.source || n.id === selectedEdge.target ? 1 : 0.25;
+      } else if (isolatedHighlight) {
+        opacity = isolatedHighlight.nodeIds.has(n.id) ? 1 : 0.22;
+      } else if (searchFocus) {
+        opacity = searchFocus.focusIds.has(n.id) ? 1 : 0.2;
+      }
+      return {
         ...n,
-        style: { ...(n.style || {}), opacity: neighborIds.has(n.id) ? 1 : 0.3 },
-      }));
-    }
-    if (isolatedHighlight) {
-      return nodes.map((n: any) => ({
-        ...n,
-        style: { ...(n.style || {}), opacity: isolatedHighlight.nodeIds.has(n.id) ? 1 : 0.22 },
-      }));
-    }
-    if (searchFocus) {
-      return nodes.map((n: any) => ({
-        ...n,
-        style: { ...(n.style || {}), opacity: searchFocus.focusIds.has(n.id) ? 1 : 0.2 },
-      }));
-    }
-    return nodes;
-  }, [nodes, neighborIds, isolatedHighlight, searchFocus]);
+        hidden,
+        style: { ...(n.style || {}), opacity },
+      };
+    });
+  }, [nodes, filterVisibility.hiddenNodeIds, neighborIds, selectedEdge, isolatedHighlight, searchFocus]);
+
+  const formatMetricLabel = useCallback(
+    (e: any) => {
+      if (edgeMetric === 'rate') {
+        return e._rate && e._rate > 0
+          ? `${e._rate.toFixed(1)}/s${e._rateSource === 'estimated' ? ' est.' : ''}`
+          : '—';
+      }
+      if (edgeMetric === 'latency') {
+        return e._latencyP95 && e._latencyP95 > 0 ? `${(e._latencyP95 * 1000).toFixed(1)}ms` : '—';
+      }
+      if (edgeMetric === 'errors') {
+        return `${((e._errorRate || 0) * 100).toFixed(1)}% err`;
+      }
+      if (edgeMetric === 'throughput') {
+        return e._bytesRate && e._bytesRate > 0 ? formatBytesRate(e._bytesRate) : '—';
+      }
+      return e._compactLabel;
+    },
+    [edgeMetric],
+  );
 
   const displayedEdges = useMemo(() => {
     const stripLabel = (e: any) => ({
@@ -578,32 +696,61 @@ export const DependencyGraph: React.FC = () => {
       labelBgStyle: undefined,
     });
     return edges.map((e: any) => {
+      const hidden = !filterVisibility.visibleEdgeIds.has(e.id);
       const animated = showTrafficAnim && Boolean(e._hasRate);
+      const metricLabel = formatMetricLabel(e);
+
+      if (selectedEdge) {
+        const isSelected = e.id === selectedEdge.id;
+        if (!isSelected) {
+          return {
+            ...stripLabel(e),
+            hidden,
+            animated,
+            style: { ...(e.style || {}), opacity: 0.08 },
+          };
+        }
+        return {
+          ...e,
+          hidden,
+          animated,
+          label: e._label || metricLabel,
+          style: { ...(e.style || {}), strokeWidth: 3.2, opacity: 1 },
+        };
+      }
       if (activeId) {
         const keep = e.source === activeId || e.target === activeId;
         if (!keep) {
-          return { ...stripLabel(e), animated, style: { ...(e.style || {}), opacity: 0.06 } };
+          return { ...stripLabel(e), hidden, animated, style: { ...(e.style || {}), opacity: 0.06 } };
         }
-        return { ...e, animated, label: e._label ?? e.label };
+        return { ...e, hidden, animated, label: e._label ?? metricLabel };
       }
       if (isolatedHighlight) {
         const keep = isolatedHighlight.hopKeys.has(`${e.source}->${e.target}`);
         if (!keep) {
-          return { ...stripLabel(e), animated, style: { ...(e.style || {}), opacity: 0.06 } };
+          return { ...stripLabel(e), hidden, animated, style: { ...(e.style || {}), opacity: 0.06 } };
         }
-        return { ...e, animated, label: e._label ?? e.label };
+        return { ...e, hidden, animated, label: e._label ?? metricLabel };
       }
       if (searchFocus) {
         const keep = searchFocus.matchedIds.has(e.source) || searchFocus.matchedIds.has(e.target);
         if (!keep) {
-          return { ...stripLabel(e), animated, style: { ...(e.style || {}), opacity: 0.06 } };
+          return { ...stripLabel(e), hidden, animated, style: { ...(e.style || {}), opacity: 0.06 } };
         }
-        return { ...e, animated, label: e._label ?? e.label };
+        return { ...e, hidden, animated, label: e._label ?? metricLabel };
       }
-      // Idle: every edge shows its compact rate/latency summary.
-      return { ...e, animated };
+      return { ...e, hidden, animated, label: metricLabel };
     });
-  }, [edges, activeId, isolatedHighlight, searchFocus, showTrafficAnim]);
+  }, [
+    edges,
+    filterVisibility.visibleEdgeIds,
+    selectedEdge,
+    activeId,
+    isolatedHighlight,
+    searchFocus,
+    showTrafficAnim,
+    formatMetricLabel,
+  ]);
 
   const selectedNode = useMemo(
     () => (selectedNodeId ? nodes.find((node) => node.id === selectedNodeId) ?? null : null),
@@ -611,6 +758,7 @@ export const DependencyGraph: React.FC = () => {
   );
   const handleCloseDetail = useCallback(() => {
     setSelectedNodeId(null);
+    setSelectedEdgeId(null);
     setNodes((nds) => nds.map((n) => (n.selected ? { ...n, selected: false } : n)));
   }, [setNodes]);
 
@@ -619,6 +767,7 @@ export const DependencyGraph: React.FC = () => {
       onNodesChange(changes);
       for (const change of changes) {
         if (change.type === 'select' && change.selected) {
+          setSelectedEdgeId(null);
           setSelectedNodeId(change.id);
           return;
         }
@@ -659,7 +808,7 @@ export const DependencyGraph: React.FC = () => {
           NodeDetailPanel when open so neither toolbar nor cascade strip slides under it. */}
       <div
         className={`absolute top-3 left-4 z-20 flex flex-col items-start gap-2 pointer-events-none ${
-          selectedNode
+          selectedNode || selectedEdge
             ? 'max-w-[calc(100%-2rem)] sm:max-w-[min(60rem,calc(100%-27rem))]'
             : 'max-w-[min(60rem,calc(100%-2rem))]'
         }`}
@@ -731,7 +880,7 @@ export const DependencyGraph: React.FC = () => {
             type="button"
             aria-pressed={showTrafficAnim}
             onClick={() => setShowTrafficAnim((v) => !v)}
-            className={`btn-press flex items-center gap-1.5 px-2.5 py-1.5 min-h-[24px] rounded-md border text-[11px] font-mono ${
+            className={`btn-press flex items-center gap-1.5 px-2.5 py-1.5 min-h-[24px] rounded-md border text-[11px] font-mono cursor-pointer ${
               showTrafficAnim
                 ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
                 : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700/80 text-slate-300 hover:text-cyan-400'
@@ -741,6 +890,92 @@ export const DependencyGraph: React.FC = () => {
             <Zap className="w-3.5 h-3.5" />
             <span>{showTrafficAnim ? 'Traffic: On' : 'Traffic: Off'}</span>
           </button>
+
+          {/* Protocol Filter */}
+          <div className="flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/90 px-2 py-1 text-[11px] font-mono text-slate-300">
+            <Filter className="w-3 h-3 text-slate-400" aria-hidden="true" />
+            <select
+              id="topology-protocol-filter"
+              aria-label="Filter topology edges by protocol"
+              value={protocolFilter}
+              onChange={(e) => setProtocolFilter(e.target.value)}
+              className="bg-transparent text-slate-200 focus:outline-none cursor-pointer"
+            >
+              <option value="all" className="bg-slate-900">All protocols</option>
+              {availableProtocols.map((p) => (
+                <option key={p} value={p} className="bg-slate-900">
+                  {p.toUpperCase()}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <ToggleButton
+            pressed={failingOnly}
+            onClick={() => setFailingOnly((v) => !v)}
+            className={`btn-press flex items-center gap-1 px-2.5 py-1.5 min-h-[24px] rounded-md border text-[11px] font-mono cursor-pointer ${
+              failingOnly
+                ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                : 'bg-slate-900/90 border-slate-700/80 text-slate-300 hover:text-white'
+            }`}
+            title="Show only failing edges and their endpoints"
+          >
+            <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+            <span>Failing only</span>
+          </ToggleButton>
+
+          <ToggleButton
+            pressed={hideExternal}
+            onClick={() => setHideExternal((v) => !v)}
+            className={`btn-press px-2.5 py-1.5 min-h-[24px] rounded-md border text-[11px] font-mono cursor-pointer ${
+              hideExternal
+                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                : 'bg-slate-900/90 border-slate-700/80 text-slate-300 hover:text-white'
+            }`}
+            title="Hide external egress targets"
+          >
+            Hide external
+          </ToggleButton>
+
+          <ToggleButton
+            pressed={hideIsolated}
+            onClick={() => setHideIsolated((v) => !v)}
+            className={`btn-press px-2.5 py-1.5 min-h-[24px] rounded-md border text-[11px] font-mono cursor-pointer ${
+              hideIsolated
+                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                : 'bg-slate-900/90 border-slate-700/80 text-slate-300 hover:text-white'
+            }`}
+            title="Hide isolated services with no active peer edges"
+          >
+            Hide isolated
+          </ToggleButton>
+
+          <select
+            id="topology-edge-metric"
+            aria-label="Select edge metric label"
+            value={edgeMetric}
+            onChange={(e) => setEdgeMetric(e.target.value as EdgeMetricMode)}
+            className="min-h-7 rounded-md border border-slate-700/80 bg-slate-900/90 px-2 py-1 text-[11px] font-mono text-slate-200 focus:border-cyan-500 cursor-pointer"
+            title="Choose which metric to display on edges"
+          >
+            <option value="default" className="bg-slate-900">Label: Summary</option>
+            <option value="rate" className="bg-slate-900">Label: RPS</option>
+            <option value="latency" className="bg-slate-900">Label: P95</option>
+            <option value="errors" className="bg-slate-900">Label: Errors</option>
+            <option value="throughput" className="bg-slate-900">Label: Throughput</option>
+          </select>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetToolbarFilters}
+              className="inline-flex items-center gap-1 px-2 py-1.5 min-h-[24px] rounded-md border border-slate-700 bg-slate-900/90 text-[11px] font-mono text-cyan-300 hover:text-cyan-200 cursor-pointer"
+              title="Reset topology filters and edge metric"
+            >
+              <RotateCcw className="w-3 h-3" aria-hidden="true" />
+              <span>Reset</span>
+            </button>
+          )}
         </div>
 
         {/* Cascade strip: summarizes active error flows and lets the user isolate
@@ -839,6 +1074,11 @@ export const DependencyGraph: React.FC = () => {
             onNodesChange={handleNodesChange}
             onEdgesChange={onEdgesChange}
             onNodeClick={onNodeClick}
+            onEdgeClick={(_, edge) => {
+              setIsolatedFlowOrigin(null);
+              setSelectedNodeId(null);
+              setSelectedEdgeId(edge.id);
+            }}
             onPaneClick={() => {
               handleCloseDetail();
               setIsolatedFlowOrigin(null);
@@ -858,13 +1098,13 @@ export const DependencyGraph: React.FC = () => {
           >
             <Background color="var(--color-slate-800)" gap={24} size={1} />
             {orphanCount > 0 && (
-              <Panel position="bottom-center" className="!text-[10px] font-mono text-slate-400">
+              <Panel position="bottom-center" className="text-[10px]! font-mono text-slate-400">
                 isolated · no eBPF peer telemetry
               </Panel>
             )}
             <Controls
               showInteractive={false}
-              className="!bg-slate-900/90 !border !border-slate-700 !rounded-md overflow-hidden"
+              className="bg-slate-900/90! border! border-slate-700! rounded-md! overflow-hidden"
             >
               <ControlButton
                 onClick={() => setLayoutLocked((v) => !v)}
@@ -878,7 +1118,7 @@ export const DependencyGraph: React.FC = () => {
               nodeStrokeWidth={3}
               zoomable
               pannable
-              className="!bg-slate-900/90 !border !border-slate-800 !rounded-md overflow-hidden"
+              className="bg-slate-900/90! border! border-slate-800! rounded-md! overflow-hidden"
               nodeColor={(node: any) => {
                 if ((node.data?.errorRate || 0) > errorWarningThreshold) return 'var(--color-rose-500)';
                 if (showAnnotations && (node.data?.latencyP95 || 0) > latencyWarningThreshold) return 'var(--color-amber-500)';
@@ -913,11 +1153,36 @@ export const DependencyGraph: React.FC = () => {
               edges
                 .filter((e: any) => e.target === selectedNode.id && (e._errorRate || 0) > 0)
                 .sort((a: any, b: any) => (b._errorRate || 0) - (a._errorRate || 0))
+                .slice(0, 5)
                 .map((e: any) => e.source)
             )
           )}
-          onSelectService={(id) => setSelectedNodeId(id)}
+          targetIdentifiers={Array.from(
+            new Set(
+              edges
+                .filter((e: any) => e.target === selectedNode.id)
+                .flatMap((e: any) => [
+                  ...(e._rpcServices || []),
+                  ...(e._serverAddresses || []),
+                ])
+            )
+          )}
+          onSelectService={(id) => {
+            setSelectedEdgeId(null);
+            setSelectedNodeId(id);
+          }}
           onFocusCause={selectedNode.data?.onFocusCause}
+        />
+      )}
+
+      {selectedEdge && (
+        <EdgeDetailPanel
+          edge={selectedEdge}
+          onClose={() => setSelectedEdgeId(null)}
+          onSelectService={(id) => {
+            setSelectedEdgeId(null);
+            setSelectedNodeId(id);
+          }}
         />
       )}
     </div>

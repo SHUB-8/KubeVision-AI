@@ -20,7 +20,7 @@ func (h *Handlers) GetServices(c *gin.Context) {
 	if !ok {
 		return
 	}
-	window, ok := h.requestWindow(c)
+	tr, ok := h.requestTimeRange(c)
 	if !ok {
 		return
 	}
@@ -32,8 +32,8 @@ func (h *Handlers) GetServices(c *gin.Context) {
 
 	h.langCatalog.WarmAsync()
 
-	serveCachedJSON(c, "services:"+namespace+":"+window, 5*time.Second, func() (any, error) {
-		reqCtx := c.Request.Context()
+	h.serveCachedJSON(c, "services:"+namespace+":"+tr.CacheKey, 5*time.Second, func() (any, error) {
+		reqCtx := prometheus.WithEvalTime(c.Request.Context(), tr.EvalSec)
 		inv, err := h.k8sClient.GetNamespaceInventory(reqCtx, namespace)
 		if err != nil {
 			return nil, err
@@ -81,11 +81,9 @@ func (h *Handlers) GetServices(c *gin.Context) {
 			promErr error
 			wg      sync.WaitGroup
 		)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			langMap = h.langCatalog.ForNamespace(reqCtx, namespace)
-		}()
+		})
 
 		if h.promClient != nil {
 			knownServices := prometheus.BuildServiceLookup()
@@ -95,12 +93,12 @@ func (h *Handlers) GetServices(c *gin.Context) {
 			for svcName := range inv.ServiceProtocols {
 				prometheus.RegisterServiceLookupNames(knownServices, svcName)
 			}
-			snap, promErr = h.promClient.FetchWorkloadRED(reqCtx, namespace, window, prometheus.WorkloadREDOptions{
+			snap, promErr = h.promClient.FetchWorkloadRED(reqCtx, namespace, tr.Window, prometheus.WorkloadREDOptions{
 				KnownServices: knownServices,
 				Quantiles:     []string{"0.95"},
 			})
 			if promErr != nil {
-				slog.Warn("service RED telemetry failed", "namespace", namespace, "window", window, "error", promErr)
+				slog.Warn("service RED telemetry failed", "namespace", namespace, "window", tr.Window, "error", promErr)
 			}
 			for name, w := range services.AggregateWorkloadRED(snap) {
 				svc, ok := serviceMap[name]
@@ -129,7 +127,7 @@ func (h *Handlers) GetServices(c *gin.Context) {
 			}
 		}
 		if needsTopologyEnrichment && h.topologySvc != nil {
-			if topo := h.cachedOrFetchTopology(reqCtx, namespace, window); topo != nil {
+			if topo := h.cachedOrFetchTopology(reqCtx, namespace, tr.Window, tr.CacheKey); topo != nil {
 				enrichMissingServiceRatesFromTopology(serviceMap, topo.Edges)
 			}
 		}
@@ -142,10 +140,10 @@ func (h *Handlers) GetServices(c *gin.Context) {
 	})
 }
 
-func (h *Handlers) cachedOrFetchTopology(ctx context.Context, namespace, window string) *models.Topology {
-	key := "topology:" + namespace + ":" + window
-	body, err := responseCache.getOrCompute(key, 5*time.Second, func() ([]byte, error) {
-		fetched, err := h.topologySvc.GetTopology(ctx, namespace, window)
+func (h *Handlers) cachedOrFetchTopology(ctx context.Context, namespace, window, cacheKey string) *models.Topology {
+	key := "topology:" + namespace + ":" + cacheKey
+	body, err := h.ensureResponseCache().GetOrLoad(ctx, key, 5*time.Second, func(loadCtx context.Context) ([]byte, error) {
+		fetched, err := h.topologySvc.GetTopology(loadCtx, namespace, window)
 		if err != nil {
 			return nil, err
 		}
@@ -160,6 +158,79 @@ func (h *Handlers) cachedOrFetchTopology(ctx context.Context, namespace, window 
 		return nil
 	}
 	return &cachedTopo
+}
+
+// GetServiceMetrics returns on-demand Prometheus RED time-series, latency heatmap
+// buckets, and live AppsV1 Deployment rollout markers for a single service.
+func (h *Handlers) GetServiceMetrics(c *gin.Context) {
+	serviceName := c.Param("name")
+	if !validServiceName(serviceName) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "service name must be a valid Kubernetes name"})
+		return
+	}
+	namespace, ok := h.requestNamespace(c)
+	if !ok {
+		return
+	}
+	tr, ok := h.requestTimeRange(c)
+	if !ok {
+		return
+	}
+	stepSec := prometheus.ResolveServiceSeriesStep(tr.StartSec, tr.EndSec)
+	cacheKey := "svcmetrics:" + namespace + ":" + serviceName + ":" + tr.CacheKey
+
+	h.serveCachedJSON(c, cacheKey, 5*time.Second, func() (any, error) {
+		ctx := c.Request.Context()
+		var (
+			tsData       prometheus.ServiceTimeSeriesData
+			tsErr        error
+			markers      []models.DeploymentRollout
+			markersErr   error
+			markersAvail bool
+			wg           sync.WaitGroup
+		)
+		if h.promClient != nil {
+			wg.Go(func() {
+				tsData, tsErr = h.promClient.FetchServiceTimeSeries(ctx, namespace, serviceName, tr.StartSec, tr.EndSec, stepSec)
+			})
+		}
+		if h.k8sClient != nil {
+			wg.Go(func() {
+				markers, markersErr = h.k8sClient.GetDeploymentRollouts(ctx, namespace, serviceName)
+			})
+		}
+		wg.Wait()
+
+		if markersErr == nil && h.k8sClient != nil {
+			markersAvail = true
+		} else if markersErr != nil {
+			slog.Warn("deployment rollout lookup failed", "namespace", namespace, "service", serviceName, "error", markersErr)
+		}
+		if markers == nil {
+			markers = []models.DeploymentRollout{}
+		}
+		if tsData.Points == nil {
+			tsData.Points = []models.ServiceMetricsPoint{}
+		}
+		var metricsErr string
+		if tsErr != nil {
+			slog.Warn("service time-series failed", "namespace", namespace, "service", serviceName, "error", tsErr)
+			metricsErr = "upstream metrics query failed"
+		}
+		return models.ServiceTimeSeries{
+			Service:          serviceName,
+			Namespace:        namespace,
+			Window:           tr.Window,
+			StartSec:         tr.StartSec,
+			EndSec:           tr.EndSec,
+			StepSec:          stepSec,
+			Points:           tsData.Points,
+			Heatmap:          tsData.Heatmap,
+			Markers:          markers,
+			MarkersAvailable: markersAvail,
+			MetricsError:     metricsErr,
+		}, nil
+	})
 }
 
 func setServiceRate(svc *models.Service, value float64, source string) {

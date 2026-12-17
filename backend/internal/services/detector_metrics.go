@@ -9,20 +9,6 @@ import (
 	"github.com/kubevision/backend/models"
 )
 
-func (d *Detector) evaluatePrometheusSignatures(
-	ctx context.Context,
-	namespace, window string,
-	thresholds models.ThresholdSettings,
-	podToWorkload map[string]string,
-	knownServices map[string]string,
-	emit func(models.Incident),
-) (redErrorsOK bool, redLatencyOK bool, resOK bool) {
-	podRes, _ := d.promClient.FetchPodResources(ctx, namespace)
-	return d.evaluatePrometheusSignaturesWithPodResources(
-		ctx, namespace, window, thresholds, podToWorkload, knownServices, podRes, emit,
-	)
-}
-
 func (d *Detector) evaluatePrometheusSignaturesWithPodResources(
 	ctx context.Context,
 	namespace, window string,

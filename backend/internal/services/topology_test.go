@@ -214,3 +214,29 @@ func TestProcessFlowsDeduplicatesIntraNamespaceBytes(t *testing.T) {
 		t.Fatalf("expected 1 edge with 1024 bytesRate, got %+v", edges)
 	}
 }
+
+func TestEdgeBuilderPreservesVerbatimRPCAndServerAddresses(t *testing.T) {
+	nodeMap := map[string]models.Node{
+		"frontend":  {ID: "frontend", Type: "service"},
+		"adservice": {ID: "adservice", Type: "service"},
+	}
+	b := newEdgeBuilder("boutique", map[string]string{}, map[string]string{"adservice": "gRPC"}, nodeMap)
+	b.addClientRates([]rawMetricEntry{{
+		Metric: map[string]string{
+			"service_name":   "frontend",
+			"server_address": "adservice",
+			"rpc_method":     "/hipstershop.AdService/GetAds",
+		},
+		Value: []any{1700000000, "2.5"},
+	}}, "gRPC", true, true)
+	edges := b.finalizeEdges(map[string]float64{})
+	if len(edges) != 1 {
+		t.Fatalf("expected 1 edge, got %+v", edges)
+	}
+	if len(edges[0].RPCServices) != 1 || edges[0].RPCServices[0] != "hipstershop.AdService" {
+		t.Fatalf("expected verbatim rpcServices [hipstershop.AdService], got %+v", edges[0].RPCServices)
+	}
+	if len(edges[0].ServerAddresses) != 1 || edges[0].ServerAddresses[0] != "adservice" {
+		t.Fatalf("expected verbatim serverAddresses [adservice], got %+v", edges[0].ServerAddresses)
+	}
+}

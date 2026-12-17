@@ -19,8 +19,6 @@ export interface TopologyCascade {
   cause: Map<string, string>;
   /** Inherited service id → all failing downstream services (highest error rate first). */
   causes: Map<string, string[]>;
-  /** Upstream → … → origin service chains, real cascades only (length ≥ 2). */
-  chains: string[][];
   /** Every distinct failure flow (including standalone origins), worst severity first. */
   flows: TopologyErrorFlow[];
 }
@@ -92,10 +90,6 @@ export function analyzeTopologyCascade(nodes: Node[], edges: Edge[]): TopologyCa
   }
 
   flows.sort((a, b) => b.severity - a.severity || b.path.length - a.path.length || a.origin.localeCompare(b.origin));
-  const chains = flows
-    .filter((flow) => flow.path.length > 1)
-    .map((flow) => flow.path)
-    .sort((a, b) => b.length - a.length);
 
-  return { failing, roles, cause, causes, chains, flows };
+  return { failing, roles, cause, causes, flows };
 }

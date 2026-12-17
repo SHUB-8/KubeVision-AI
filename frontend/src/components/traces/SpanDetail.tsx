@@ -3,6 +3,7 @@ import { Span } from '../../types/api';
 import { X, GitBranch, Copy, Check, Terminal } from 'lucide-react';
 import { useApp } from '../../context/useApp';
 import { formatNs } from '../../lib/format';
+import { DEFAULT_FAILURE_KEYWORD } from '../../lib/logPatterns';
 import { isFailingSpan, type SpanBaselineMatch } from '../../lib/trace';
 import type { ErrorRole } from '../../lib/cascade';
 
@@ -99,7 +100,7 @@ export const SpanDetail: React.FC<SpanDetailProps> = ({
     const pad = 5_000_000_000; // 5s either side, in nanoseconds
     openLogs({
       service: culpritService,
-      keyword: 'error|deadline|timeout|refused',
+      keyword: DEFAULT_FAILURE_KEYWORD,
       fromNs: Math.max(0, anchor.startTime - pad),
       toNs: anchor.startTime + (anchor.duration || 0) + pad,
       label: 'around failure',

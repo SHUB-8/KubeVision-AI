@@ -34,12 +34,6 @@ export function formatRate(ratePerSecond: number | null | undefined, digits = 2)
   return `${ratePerSecond.toFixed(digits)}/s`;
 }
 
-/** Formats a 0..1 ratio as a percentage. */
-export function formatPercent(ratio: number | null | undefined, digits = 1): string {
-  if (ratio === null || ratio === undefined || Number.isNaN(ratio)) return '—';
-  return `${(ratio * 100).toFixed(digits)}%`;
-}
-
 export function formatBytesRate(bytesPerSec: number | null | undefined): string {
   if (bytesPerSec === null || bytesPerSec === undefined || Number.isNaN(bytesPerSec) || bytesPerSec <= 0) return '—';
   if (bytesPerSec < 1024) return `${bytesPerSec.toFixed(0)} B/s`;

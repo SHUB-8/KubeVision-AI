@@ -11,7 +11,7 @@ import {
   isMinBucketQuantileFloor,
 } from '../src/lib/trace.ts';
 import { analyzeCascade } from '../src/lib/cascade.ts';
-import { unwrapLogLine, windowDurationMs } from '../src/lib/logs.ts';
+import { unwrapLogLine, matchesSuspiciousLog, windowDurationMs } from '../src/lib/logs.ts';
 import type { Baseline, Span, Trace } from '../src/types/api.ts';
 
 function makeSpan(overrides: Partial<Span> & { spanId: string }): Span {
@@ -131,6 +131,24 @@ describe('shared log and window utilities', () => {
     const empty = unwrapLogLine('{"log":"   "}');
     assert.equal(empty.isEmpty, true);
     assert.equal(empty.message, '(empty stdout line)');
+
+    const structuredErr = unwrapLogLine(
+      '{"severity":"warning","message":"failed to retrieve ads","error":"rpc error: code = DeadlineExceeded desc = context deadline exceeded","kubernetes":{"labels":{"app":"frontend"}}}',
+    );
+    assert.equal(structuredErr.message, 'failed to retrieve ads');
+    assert.equal(structuredErr.errorDetail, 'rpc error: code = DeadlineExceeded desc = context deadline exceeded');
+    assert.equal(structuredErr.level, 'WARN');
+
+    const neutralWithErr = '{"level":"info","message":"request completed","error":"dial tcp: refused","kubernetes":{"pod":"api-1"}}';
+    assert.equal(matchesSuspiciousLog(neutralWithErr, /error|fail|refused/i), true);
+
+    const healthyPodNamedError = '{"level":"info","message":"ready on :8080","kubernetes":{"labels":{"app":"error-sink"}}}';
+    assert.equal(matchesSuspiciousLog(healthyPodNamedError, /error|fail|refused/i), false);
+
+    const nestedEnvelope = unwrapLogLine('{"log":"{\\"level\\":\\"error\\",\\"msg\\":\\"db write\\",\\"err\\":\\"timeout\\"}\\n"}');
+    assert.equal(nestedEnvelope.level, 'ERROR');
+    assert.equal(nestedEnvelope.message, 'db write');
+    assert.equal(nestedEnvelope.errorDetail, 'timeout');
   });
 });
 

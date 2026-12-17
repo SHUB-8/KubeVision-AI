@@ -1,19 +1,24 @@
 package k8s
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kubevision/backend/internal/cache"
 	"github.com/kubevision/backend/models"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/cache"
+	k8scache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -24,11 +29,17 @@ type Client struct {
 	clientset   kubernetes.Interface
 	clusterName string
 
-	// Short-TTL caches for pod and service inventories. /services and /topology
+	// Short-TTL caches for pod, service, and rollout inventories. /services and /topology
 	// list pods/services on every request (and every 15s auto-refresh); caching
 	// for 12s eliminates duplicate API server list calls across concurrent views.
-	podsCache *ttlSingleflightCache[[]models.PodInfo]
-	svcCache  *ttlSingleflightCache[serviceInventory]
+	podsCache    *cache.TTLSingleflight[[]models.PodInfo]
+	svcCache     *cache.TTLSingleflight[serviceInventory]
+	rolloutCache *cache.TTLSingleflight[rolloutSnapshot]
+}
+
+type rolloutSnapshot struct {
+	deployments []appsv1.Deployment
+	replicaSets []appsv1.ReplicaSet
 }
 
 // Just under the 15s auto-refresh so a scheduled refresh mostly reads cache;
@@ -60,11 +71,26 @@ func NewClient(clusterName string) (*Client, error) {
 // (e.g. client-go/kubernetes/fake in tests).
 func NewClientWithClientset(clientset kubernetes.Interface, clusterName string) *Client {
 	return &Client{
-		clientset:   clientset,
-		clusterName: clusterName,
-		podsCache:   newTTLSingleflightCache[[]models.PodInfo](podsCacheTTL),
-		svcCache:    newTTLSingleflightCache[serviceInventory](podsCacheTTL),
+		clientset:    clientset,
+		clusterName:  clusterName,
+		podsCache:    newPodsCache(),
+		svcCache:     newServiceCache(),
+		rolloutCache: newRolloutCache(),
 	}
+}
+
+func newPodsCache() *cache.TTLSingleflight[[]models.PodInfo] {
+	return cache.NewTTLSingleflight[[]models.PodInfo](cache.Options[[]models.PodInfo]{
+		Clone: slices.Clone[[]models.PodInfo, models.PodInfo],
+	})
+}
+
+func newServiceCache() *cache.TTLSingleflight[serviceInventory] {
+	return cache.NewTTLSingleflight[serviceInventory](cache.Options[serviceInventory]{})
+}
+
+func newRolloutCache() *cache.TTLSingleflight[rolloutSnapshot] {
+	return cache.NewTTLSingleflight[rolloutSnapshot](cache.Options[rolloutSnapshot]{})
 }
 
 func (c *Client) ctx(parent context.Context) (context.Context, context.CancelFunc) {
@@ -76,10 +102,10 @@ func (c *Client) ctx(parent context.Context) (context.Context, context.CancelFun
 
 func (c *Client) GetPods(ctx context.Context, namespace string) ([]models.PodInfo, error) {
 	if c.podsCache == nil {
-		c.podsCache = newTTLSingleflightCache[[]models.PodInfo](podsCacheTTL)
+		c.podsCache = newPodsCache()
 	}
-	pods, err := c.podsCache.getOrLoad(namespace, func() ([]models.PodInfo, error) {
-		listCtx, cancel := c.ctx(ctx)
+	return c.podsCache.GetOrLoad(ctx, namespace, podsCacheTTL, func(loadCtx context.Context) ([]models.PodInfo, error) {
+		listCtx, cancel := c.ctx(loadCtx)
 		defer cancel()
 
 		list, err := c.clientset.CoreV1().Pods(namespace).List(listCtx, metav1.ListOptions{})
@@ -108,6 +134,12 @@ func (c *Client) GetPods(ctx context.Context, namespace string) ([]models.PodInf
 					terminatedReason = cs.LastTerminationState.Terminated.Reason
 				}
 			}
+			images := make([]string, 0, len(p.Spec.Containers))
+			for _, ctr := range p.Spec.Containers {
+				if ctr.Image != "" {
+					images = append(images, ctr.Image)
+				}
+			}
 			pods = append(pods, models.PodInfo{
 				Name:             p.Name,
 				Namespace:        p.Namespace,
@@ -120,14 +152,11 @@ func (c *Client) GetPods(ctx context.Context, namespace string) ([]models.PodInf
 				WorkloadName:     ExtractWorkloadName(p),
 				WaitingReason:    waitingReason,
 				TerminatedReason: terminatedReason,
+				Images:           images,
 			})
 		}
 		return pods, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return append([]models.PodInfo(nil), pods...), nil
 }
 
 func (c *Client) GetClusterInfo(ctx context.Context) (*models.ClusterInfo, error) {
@@ -167,6 +196,14 @@ func (c *Client) GetClusterInfo(ctx context.Context) (*models.ClusterInfo, error
 }
 
 func IsSystemNamespace(namespace string) bool {
+	if raw := strings.TrimSpace(os.Getenv("SYSTEM_NAMESPACES")); raw != "" {
+		for item := range strings.SplitSeq(raw, ",") {
+			if strings.TrimSpace(item) == namespace {
+				return true
+			}
+		}
+		return false
+	}
 	switch namespace {
 	case "kube-system", "kube-public", "kube-node-lease", "monitoring":
 		return true
@@ -254,23 +291,23 @@ func (c *Client) WatchWarningEvents(ctx context.Context, namespaces []string, on
 }
 
 func (c *Client) watchWarningEventScopes(ctx context.Context, scopes []string, onWarning func(*corev1.Event)) error {
-	informers := make([]cache.SharedIndexInformer, 0, len(scopes))
+	informers := make([]k8scache.SharedIndexInformer, 0, len(scopes))
 	for _, scope := range scopes {
-		listWatch := cache.NewFilteredListWatchFromClient(
+		listWatch := k8scache.NewFilteredListWatchFromClient(
 			c.clientset.CoreV1().RESTClient(), "events", scope,
 			func(*metav1.ListOptions) {},
 		)
-		informer := cache.NewSharedIndexInformer(listWatch, &corev1.Event{}, 0, cache.Indexers{})
-		writeWarning := func(obj interface{}) {
+		informer := k8scache.NewSharedIndexInformer(listWatch, &corev1.Event{}, 0, k8scache.Indexers{})
+		writeWarning := func(obj any) {
 			event, ok := obj.(*corev1.Event)
 			if !ok || event.Type != corev1.EventTypeWarning || onWarning == nil {
 				return
 			}
 			onWarning(event.DeepCopy())
 		}
-		if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		if _, err := informer.AddEventHandler(k8scache.ResourceEventHandlerFuncs{
 			AddFunc:    writeWarning,
-			UpdateFunc: func(_, newObj interface{}) { writeWarning(newObj) },
+			UpdateFunc: func(_, newObj any) { writeWarning(newObj) },
 		}); err != nil {
 			return fmt.Errorf("register Kubernetes Event informer for scope %q: %w", scope, err)
 		}
@@ -278,13 +315,13 @@ func (c *Client) watchWarningEventScopes(ctx context.Context, scopes []string, o
 	}
 
 	for _, informer := range informers {
-		go informer.Run(ctx.Done())
+		go informer.RunWithContext(ctx)
 	}
-	cacheSyncs := make([]cache.InformerSynced, 0, len(informers))
+	cacheSyncs := make([]k8scache.InformerSynced, 0, len(informers))
 	for _, informer := range informers {
 		cacheSyncs = append(cacheSyncs, informer.HasSynced)
 	}
-	if !cache.WaitForCacheSync(ctx.Done(), cacheSyncs...) {
+	if !k8scache.WaitForCacheSync(ctx.Done(), cacheSyncs...) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -344,26 +381,143 @@ func EventRecord(event *corev1.Event) models.KubernetesEvent {
 	}
 }
 
-func (c *Client) GetServiceClusterIPs(ctx context.Context, namespace string) (map[string]string, error) {
-	inv, err := c.getServiceInventory(ctx, namespace)
+func deploymentMatchesService(dep *appsv1.Deployment, service string) bool {
+	if dep.Name == service {
+		return true
+	}
+	if dep.Labels["app.kubernetes.io/name"] == service || dep.Labels["app"] == service {
+		return true
+	}
+	if dep.Spec.Template.Labels["app.kubernetes.io/name"] == service || dep.Spec.Template.Labels["app"] == service {
+		return true
+	}
+	return false
+}
+
+func replicaSetImages(rs *appsv1.ReplicaSet) []string {
+	images := make([]string, 0, len(rs.Spec.Template.Spec.Containers))
+	for _, ctr := range rs.Spec.Template.Spec.Containers {
+		if ctr.Image != "" {
+			images = append(images, ctr.Image)
+		}
+	}
+	return images
+}
+
+func rolloutDiffSummary(oldImages, newImages []string) string {
+	if len(newImages) == 0 {
+		return ""
+	}
+	if len(oldImages) == 0 {
+		return strings.Join(newImages, ", ")
+	}
+	var diffs []string
+	for i, img := range newImages {
+		if i < len(oldImages) && oldImages[i] != img {
+			diffs = append(diffs, fmt.Sprintf("%s -> %s", shortImageRef(oldImages[i]), shortImageRef(img)))
+		}
+	}
+	if len(diffs) == 0 {
+		return shortImageRef(newImages[0]) + " (config/env change)"
+	}
+	return strings.Join(diffs, ", ")
+}
+
+func shortImageRef(img string) string {
+	if slash := strings.LastIndexByte(img, '/'); slash >= 0 && slash+1 < len(img) {
+		return img[slash+1:]
+	}
+	return img
+}
+
+// GetDeploymentRollouts inspects AppsV1 Deployments and ReplicaSets for a
+// workload and returns revision rollout markers ordered newest-first.
+func (c *Client) GetDeploymentRollouts(ctx context.Context, namespace, service string) ([]models.DeploymentRollout, error) {
+	if c.rolloutCache == nil {
+		c.rolloutCache = newRolloutCache()
+	}
+	snap, err := c.rolloutCache.GetOrLoad(ctx, namespace, podsCacheTTL, func(loadCtx context.Context) (rolloutSnapshot, error) {
+		reqCtx, cancel := c.ctx(loadCtx)
+		defer cancel()
+		deps, err := c.clientset.AppsV1().Deployments(namespace).List(reqCtx, metav1.ListOptions{})
+		if err != nil {
+			return rolloutSnapshot{}, fmt.Errorf("failed to list deployments: %w", err)
+		}
+		rss, err := c.clientset.AppsV1().ReplicaSets(namespace).List(reqCtx, metav1.ListOptions{})
+		if err != nil {
+			return rolloutSnapshot{}, fmt.Errorf("failed to list replicasets: %w", err)
+		}
+		return rolloutSnapshot{deployments: deps.Items, replicaSets: rss.Items}, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return cloneStringMap(inv.clusterIPs), nil
-}
 
-func (c *Client) GetPodIPs(ctx context.Context, namespace string) (map[string]string, error) {
-	pods, err := c.GetPods(ctx, namespace)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list pods for ip mapping: %w", err)
-	}
-	ipMap := make(map[string]string, len(pods))
-	for _, pod := range pods {
-		if pod.IP != "" {
-			ipMap[pod.IP] = PodWorkloadName(pod)
+	matchingDeps := make(map[string]string)
+	for i := range snap.deployments {
+		dep := &snap.deployments[i]
+		if deploymentMatchesService(dep, service) {
+			matchingDeps[dep.Name] = dep.Name
 		}
 	}
-	return ipMap, nil
+
+	type revItem struct {
+		rs       *appsv1.ReplicaSet
+		depName  string
+		revNum   int64
+		revLabel string
+	}
+	var owned []revItem
+	for i := range snap.replicaSets {
+		rs := &snap.replicaSets[i]
+		var ownerDep string
+		for _, ref := range rs.OwnerReferences {
+			if ref.Kind == "Deployment" {
+				if _, ok := matchingDeps[ref.Name]; ok {
+					ownerDep = ref.Name
+					break
+				}
+			}
+		}
+		if ownerDep == "" {
+			continue
+		}
+		revStr := rs.Annotations["deployment.kubernetes.io/revision"]
+		revNum, _ := strconv.ParseInt(revStr, 10, 64)
+		owned = append(owned, revItem{
+			rs:       rs,
+			depName:  ownerDep,
+			revNum:   revNum,
+			revLabel: cmp.Or(revStr, "1"),
+		})
+	}
+	slices.SortFunc(owned, func(a, b revItem) int {
+		if a.revNum != b.revNum {
+			return cmp.Compare(a.revNum, b.revNum)
+		}
+		return a.rs.CreationTimestamp.Time.Compare(b.rs.CreationTimestamp.Time)
+	})
+
+	rollouts := make([]models.DeploymentRollout, 0, len(owned))
+	var prevImages []string
+	for _, item := range owned {
+		curImages := replicaSetImages(item.rs)
+		ts := ""
+		if !item.rs.CreationTimestamp.IsZero() {
+			ts = item.rs.CreationTimestamp.UTC().Format(time.RFC3339)
+		}
+		rollouts = append(rollouts, models.DeploymentRollout{
+			Revision:   item.revLabel,
+			Timestamp:  ts,
+			Deployment: item.depName,
+			OldImages:  prevImages,
+			NewImages:  curImages,
+			Summary:    rolloutDiffSummary(prevImages, curImages),
+		})
+		prevImages = curImages
+	}
+	slices.Reverse(rollouts)
+	return rollouts, nil
 }
 
 // GetDeclaredServiceEndpoints dynamically inspects the Kubernetes Service spec for any namespace and service,
@@ -526,8 +680,16 @@ func DetectProtocolFromPort(name string, appProtocol *string, port int32) string
 		return "Elasticsearch"
 	case 11211:
 		return "Memcached"
-	case 50051, 50052, 9555, 7070, 5050, 7000, 3550:
+	case 50051, 50052:
 		return "gRPC"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("EXTRA_GRPC_PORTS")); raw != "" {
+		for item := range strings.SplitSeq(raw, ",") {
+			if p, err := strconv.ParseInt(strings.TrimSpace(item), 10, 32); err == nil && p == int64(port) {
+				return "gRPC"
+			}
+		}
 	}
 
 	return "TCP"

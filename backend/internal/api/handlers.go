@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/gin-gonic/gin"
+	"github.com/kubevision/backend/internal/cache"
 	"github.com/kubevision/backend/internal/clients/k8s"
 	"github.com/kubevision/backend/internal/clients/loki"
 	"github.com/kubevision/backend/internal/clients/prometheus"
@@ -14,7 +16,8 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
-	"sync"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -32,6 +35,7 @@ type Handlers struct {
 	baseliner          *services.Baseliner
 	detector           *services.Detector
 	langCatalog        *services.LanguageCatalog
+	responseCache      *cache.TTLSingleflight[[]byte]
 }
 
 func isNilInterface(v any) bool {
@@ -40,7 +44,7 @@ func isNilInterface(v any) bool {
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
-	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func:
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func:
 		return rv.IsNil()
 	default:
 		return false
@@ -71,7 +75,21 @@ func NewHandlers(store *storage.Store, k8sClient k8s.Inventory, promClient prome
 		baseliner:          services.NewBaseliner(store, promClient),
 		detector:           services.NewDetector(store, k8sClient, promClient),
 		langCatalog:        services.NewLanguageCatalog(promClient, tempoClient),
+		responseCache:      newResponseCache(),
 	}
+}
+
+func newResponseCache() *cache.TTLSingleflight[[]byte] {
+	return cache.NewTTLSingleflight[[]byte](cache.Options[[]byte]{
+		MaxEntries: maxResponseCacheEntries,
+	})
+}
+
+func (h *Handlers) ensureResponseCache() *cache.TTLSingleflight[[]byte] {
+	if h.responseCache == nil {
+		h.responseCache = newResponseCache()
+	}
+	return h.responseCache
 }
 
 // StartBaselineAutoRecalc keeps baselines fresh without manual triggers.
@@ -152,118 +170,20 @@ func (h *Handlers) StartDetector(ctx context.Context, interval time.Duration) {
 // cachedResponseEntry is the short-lived body cache for the two heaviest
 // dashboard endpoints. TTL below one auto-refresh (15s) so data is at most a
 // few seconds stale; the point is making multi-tab loads, tab switches and
-// the double-fired first fetches free, not replacing live refreshes.
-type cachedResponseEntry struct {
-	body    []byte
-	expires time.Time
-}
-
 const maxResponseCacheEntries = 128
 
-type responseFlight struct {
-	wg   sync.WaitGroup
-	body []byte
-	err  error
-}
-
-type ttlResponseCache struct {
-	mu      sync.Mutex
-	entries map[string]cachedResponseEntry
-	flights map[string]*responseFlight
-}
-
-func (c *ttlResponseCache) get(key string) ([]byte, bool) {
-	now := time.Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[key]
-	if !ok {
-		return nil, false
-	}
-	if !now.Before(e.expires) {
-		delete(c.entries, key)
-		return nil, false
-	}
-	return e.body, true
-}
-
-func (c *ttlResponseCache) set(key string, body []byte, ttl time.Duration) {
-	now := time.Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.entries == nil {
-		c.entries = make(map[string]cachedResponseEntry)
-	}
-	for k, e := range c.entries {
-		if !now.Before(e.expires) {
-			delete(c.entries, k)
-		}
-	}
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxResponseCacheEntries {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, e := range c.entries {
-			if oldestKey == "" || e.expires.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = e.expires
-			}
-		}
-		if oldestKey != "" {
-			delete(c.entries, oldestKey)
-		}
-	}
-	c.entries[key] = cachedResponseEntry{body: body, expires: now.Add(ttl)}
-}
-
-func (c *ttlResponseCache) getOrCompute(key string, ttl time.Duration, compute func() ([]byte, error)) ([]byte, error) {
-	if body, ok := c.get(key); ok {
-		return body, nil
-	}
-
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[string]cachedResponseEntry)
-	}
-	if e, ok := c.entries[key]; ok && time.Now().Before(e.expires) {
-		c.mu.Unlock()
-		return e.body, nil
-	}
-	if c.flights == nil {
-		c.flights = make(map[string]*responseFlight)
-	}
-	if fl, inFlight := c.flights[key]; inFlight {
-		c.mu.Unlock()
-		fl.wg.Wait()
-		return fl.body, fl.err
-	}
-	fl := &responseFlight{}
-	fl.wg.Add(1)
-	c.flights[key] = fl
-	c.mu.Unlock()
-
-	body, err := compute()
-	if err == nil {
-		c.set(key, body, ttl)
-	}
-
-	c.mu.Lock()
-	fl.body = body
-	fl.err = err
-	delete(c.flights, key)
-	c.mu.Unlock()
-	fl.wg.Done()
-	return body, err
-}
-
-var responseCache = &ttlResponseCache{
-	entries: make(map[string]cachedResponseEntry),
-	flights: make(map[string]*responseFlight),
+// respondInternalError logs the underlying cause with request context and
+// returns a generic body so upstream URLs and dependency details never reach
+// the client.
+func respondInternalError(c *gin.Context, operation string, err error) {
+	slog.Error("request failed", "operation", operation, "method", c.Request.Method, "path", c.Request.URL.Path, "error", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 }
 
 // serveCachedJSON serves the cached body for key when fresh; otherwise
 // computes it (coalescing concurrent misses), caches the marshalled body, and serves that.
-func serveCachedJSON(c *gin.Context, key string, ttl time.Duration, compute func() (any, error)) {
-	body, err := responseCache.getOrCompute(key, ttl, func() ([]byte, error) {
+func (h *Handlers) serveCachedJSON(c *gin.Context, key string, ttl time.Duration, compute func() (any, error)) {
+	body, err := h.ensureResponseCache().GetOrLoad(c.Request.Context(), key, ttl, func(context.Context) ([]byte, error) {
 		payload, err := compute()
 		if err != nil {
 			return nil, err
@@ -271,7 +191,7 @@ func serveCachedJSON(c *gin.Context, key string, ttl time.Duration, compute func
 		return json.Marshal(payload)
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondInternalError(c, "cached response", err)
 		return
 	}
 	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
@@ -295,6 +215,83 @@ func (h *Handlers) requestNamespace(c *gin.Context) (string, bool) {
 		return "", false
 	}
 	return namespace, true
+}
+
+type timeRangeQuery struct {
+	Window   string
+	StartSec int64
+	EndSec   int64
+	EvalSec  int64
+	IsCustom bool
+	CacheKey string
+}
+
+const maxCustomRangeSeconds = int64(30 * 24 * 3600)
+
+func (h *Handlers) requestTimeRange(c *gin.Context) (timeRangeQuery, bool) {
+	rawStart := strings.TrimSpace(c.Query("start"))
+	rawEnd := strings.TrimSpace(c.Query("end"))
+	if rawStart != "" || rawEnd != "" {
+		if rawStart == "" || rawEnd == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "both start and end Unix-second timestamps must be provided together"})
+			return timeRangeQuery{}, false
+		}
+		startSec, err1 := strconv.ParseInt(rawStart, 10, 64)
+		endSec, err2 := strconv.ParseInt(rawEnd, 10, 64)
+		if err1 != nil || err2 != nil || startSec <= 0 || endSec <= startSec {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "start and end must be valid increasing Unix-second timestamps"})
+			return timeRangeQuery{}, false
+		}
+		span := endSec - startSec
+		if span > maxCustomRangeSeconds {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "custom time range must not exceed 30 days"})
+			return timeRangeQuery{}, false
+		}
+		promWindow := fmt.Sprintf("%ds", max(60, span))
+		return timeRangeQuery{
+			Window:   promWindow,
+			StartSec: startSec,
+			EndSec:   endSec,
+			EvalSec:  endSec,
+			IsCustom: true,
+			CacheKey: fmt.Sprintf("%d:%d", startSec, endSec),
+		}, true
+	}
+
+	window, ok := h.requestWindow(c)
+	if !ok {
+		return timeRangeQuery{}, false
+	}
+	now := time.Now().Unix()
+	durSec := int64(300)
+	if parsed, err := parsePrometheusWindowSeconds(window); err == nil && parsed > 0 {
+		durSec = parsed
+	}
+	return timeRangeQuery{
+		Window:   window,
+		StartSec: now - durSec,
+		EndSec:   now,
+		EvalSec:  0,
+		IsCustom: false,
+		CacheKey: window,
+	}, true
+}
+
+func parsePrometheusWindowSeconds(window string) (int64, error) {
+	if d, err := time.ParseDuration(window); err == nil {
+		return max(1, int64(d.Seconds())), nil
+	}
+	if nStr, ok := strings.CutSuffix(window, "d"); ok {
+		if n, err := strconv.ParseInt(nStr, 10, 64); err == nil && n > 0 {
+			return n * 24 * 3600, nil
+		}
+	}
+	if nStr, ok := strings.CutSuffix(window, "w"); ok {
+		if n, err := strconv.ParseInt(nStr, 10, 64); err == nil && n > 0 {
+			return n * 7 * 24 * 3600, nil
+		}
+	}
+	return 0, fmt.Errorf("unsupported window %q", window)
 }
 
 func (h *Handlers) requestWindow(c *gin.Context) (string, bool) {
@@ -323,6 +320,7 @@ func (h *Handlers) GetHealth(c *gin.Context) {
 
 	if h.promClient != nil {
 		if _, err := h.promClient.Query(ctx, "up"); err != nil {
+			slog.Warn("dependency health probe failed", "component", "prometheus", "error", err)
 			health.Prometheus = "error"
 			health.Status = "degraded"
 		} else {
@@ -334,7 +332,8 @@ func (h *Handlers) GetHealth(c *gin.Context) {
 
 	if h.lokiClient != nil {
 		if err := h.lokiClient.Health(ctx); err != nil {
-			health.Loki = "error: " + err.Error()
+			slog.Warn("dependency health probe failed", "component", "loki", "error", err)
+			health.Loki = "error"
 			health.Status = "degraded"
 		} else {
 			health.Loki = "ok"
@@ -345,7 +344,8 @@ func (h *Handlers) GetHealth(c *gin.Context) {
 
 	if h.tempoClient != nil {
 		if err := h.tempoClient.Health(ctx); err != nil {
-			health.Tempo = "error: " + err.Error()
+			slog.Warn("dependency health probe failed", "component", "tempo", "error", err)
+			health.Tempo = "error"
 			health.Status = "degraded"
 		} else {
 			health.Tempo = "ok"
@@ -357,7 +357,8 @@ func (h *Handlers) GetHealth(c *gin.Context) {
 	if h.k8sClient != nil {
 		info, err := h.k8sClient.GetClusterInfo(ctx)
 		if err != nil {
-			health.K8s = "error: " + err.Error()
+			slog.Warn("dependency health probe failed", "component", "k8s", "error", err)
+			health.K8s = "error"
 			health.Status = "degraded"
 		} else {
 			health.K8s = info.Name + " " + info.Version
@@ -378,7 +379,7 @@ func (h *Handlers) GetTopology(c *gin.Context) {
 	if !ok {
 		return
 	}
-	window, ok := h.requestWindow(c)
+	tr, ok := h.requestTimeRange(c)
 	if !ok {
 		return
 	}
@@ -390,8 +391,9 @@ func (h *Handlers) GetTopology(c *gin.Context) {
 
 	h.langCatalog.WarmAsync()
 
-	serveCachedJSON(c, "topology:"+namespace+":"+window, 5*time.Second, func() (any, error) {
-		topology, err := h.topologySvc.GetTopology(c.Request.Context(), namespace, window)
+	h.serveCachedJSON(c, "topology:"+namespace+":"+tr.CacheKey, 5*time.Second, func() (any, error) {
+		ctx := prometheus.WithEvalTime(c.Request.Context(), tr.EvalSec)
+		topology, err := h.topologySvc.GetTopology(ctx, namespace, tr.Window)
 		if err != nil {
 			return nil, err
 		}

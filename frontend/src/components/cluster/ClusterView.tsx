@@ -4,6 +4,7 @@ import { api } from '../../services/api';
 import { usePolledResource } from '../../hooks/usePolledResource';
 import { ClusterInfo, PodInfo } from '../../types/api';
 import { formatAge, formatCores, formatBytes } from '../../lib/format';
+import { classifyRatio, resolveThresholds, severityTextClass } from '../../lib/thresholds';
 import { PodDetailModal } from './PodDetailModal';
 import { StatusBadge } from '../common/StatusBadge';
 import { LoadingSpinner } from '../common/LoadingSpinner';
@@ -22,10 +23,12 @@ import {
 
 export const ClusterView: React.FC = () => {
   const { activeNamespace, refreshCount, config, openLogs } = useApp();
-  const cpuWarn = config?.thresholds.cpuWarning ?? 0.7;
-  const cpuCrit = config?.thresholds.cpuCritical ?? 0.9;
-  const memWarn = config?.thresholds.memoryWarning ?? 0.7;
-  const memCrit = config?.thresholds.memoryCritical ?? 0.9;
+  const {
+    cpuWarning: cpuWarn,
+    cpuCritical: cpuCrit,
+    memoryWarning: memWarn,
+    memoryCritical: memCrit,
+  } = resolveThresholds(config?.thresholds);
 
   const { data: clusterInfo, loading, error, reload: handleRetry } = usePolledResource<ClusterInfo | null>(
     (signal) => api.getClusterInfo(activeNamespace, signal),
@@ -223,8 +226,8 @@ export const ClusterView: React.FC = () => {
                       const hasRestarts = p.restarts > 0;
                       const hasCpu = (p.cpuUsageCores ?? 0) > 0;
                       const hasMem = (p.memoryUsageBytes ?? 0) > 0;
-                      const cpuRatio = p.cpuLimitCores && p.cpuUsageCores ? p.cpuUsageCores / p.cpuLimitCores : 0;
-                      const memRatio = p.memoryLimitBytes && p.memoryUsageBytes ? p.memoryUsageBytes / p.memoryLimitBytes : 0;
+                      const cpuSeverity = classifyRatio(p.cpuUsageCores, p.cpuLimitCores, cpuWarn, cpuCrit);
+                      const memSeverity = classifyRatio(p.memoryUsageBytes, p.memoryLimitBytes, memWarn, memCrit);
 
                       return (
                         <tr
@@ -264,14 +267,8 @@ export const ClusterView: React.FC = () => {
                             {hasCpu ? (
                               <span>
                                 <ThresholdValue
-                                  severity={cpuRatio > cpuCrit ? 'crit' : cpuRatio > cpuWarn ? 'warn' : 'normal'}
-                                  className={
-                                    cpuRatio > cpuCrit
-                                      ? 'text-rose-400 font-semibold'
-                                      : cpuRatio > cpuWarn
-                                        ? 'text-amber-400 font-semibold'
-                                        : ''
-                                  }
+                                  severity={cpuSeverity}
+                                  className={cpuSeverity === 'normal' ? '' : `${severityTextClass(cpuSeverity)} font-semibold`}
                                 >
                                   {formatCores(p.cpuUsageCores)}
                                 </ThresholdValue>
@@ -287,14 +284,8 @@ export const ClusterView: React.FC = () => {
                             {hasMem ? (
                               <span>
                                 <ThresholdValue
-                                  severity={memRatio > memCrit ? 'crit' : memRatio > memWarn ? 'warn' : 'normal'}
-                                  className={
-                                    memRatio > memCrit
-                                      ? 'text-rose-400 font-semibold'
-                                      : memRatio > memWarn
-                                        ? 'text-amber-400 font-semibold'
-                                        : ''
-                                  }
+                                  severity={memSeverity}
+                                  className={memSeverity === 'normal' ? '' : `${severityTextClass(memSeverity)} font-semibold`}
                                 >
                                   {formatBytes(p.memoryUsageBytes)}
                                 </ThresholdValue>

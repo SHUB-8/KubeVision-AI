@@ -19,8 +19,8 @@
 
   /* neutral ramp (paper → ink) — deep navy cast, not gray */
   --color-slate-950: oklch(0.15 0.025 250);
+  --color-surface-terminal: oklch(0.11 0.02 250);
   --color-slate-900: oklch(0.185 0.03 250);
-  --color-slate-850: oklch(0.215 0.032 250);
   --color-slate-800: oklch(0.25 0.033 250);
   --color-slate-700: oklch(0.32 0.038 250);
   --color-slate-600: oklch(0.42 0.03 250);
@@ -56,7 +56,6 @@
   color-scheme: dark;
   --color-focus: oklch(0.8 0.1 215);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --dur-press: 160ms;
   --dur-popover: 180ms;

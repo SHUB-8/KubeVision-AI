@@ -1,8 +1,9 @@
-import React, { memo } from 'react';
+import { memo } from 'react';
 import { Handle, Position, NodeProps } from '@xyflow/react';
 import { AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
 import type { MetricSource } from '../../types/api';
 import { formatBytesRate, formatErrorRate, languageLabel } from '../../lib/format';
+import { DEFAULT_THRESHOLDS } from '../../lib/thresholds';
 import { ThresholdValue } from '../common/ThresholdValue';
 
 interface ServiceNodeData {
@@ -11,7 +12,6 @@ interface ServiceNodeData {
   directionRole?: 'service' | 'client' | 'egress';
   layoutDirection?: 'LR' | 'TB';
   namespace: string;
-  protocol?: string;
   language?: string;
   rate?: number;
   errorRate?: number;
@@ -19,7 +19,6 @@ interface ServiceNodeData {
   bytesRate?: number;
   rateSource?: MetricSource;
   latencySource?: MetricSource;
-  status?: string;
   /** Jump to the failing traces of this service (server-filtered by status). */
   onFailingTraces?: () => void;
   /** 'origin' started the cascade, 'inherited' only passed it on. */
@@ -27,10 +26,8 @@ interface ServiceNodeData {
   /** For an inherited service: the downstream service(s) that failed first. */
   errorCause?: string;
   errorCauses?: string[];
-  onFocusCause?: () => void;
   replicas?: number;
   ready?: number;
-  selected?: boolean;
   latencyWarningThreshold?: number;
   showAnnotations?: boolean;
 }
@@ -41,7 +38,7 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
   const isCrossNamespace = nodeData.type === 'cross-namespace';
   const isOutgoingEgress = isExternal && (nodeData.label === 'outgoing' || nodeData.label.includes('outgoing'));
   const hasErrors = (nodeData.errorRate || 0) > 0;
-  const latencyThreshold = nodeData.latencyWarningThreshold ?? 0.5;
+  const latencyThreshold = nodeData.latencyWarningThreshold ?? DEFAULT_THRESHOLDS.latencyWarning;
   const showAnnotations = nodeData.showAnnotations ?? true;
   const isHighLatency = (nodeData.latencyP95 || 0) > latencyThreshold;
 
@@ -108,13 +105,13 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
             id="target-top"
             type="target"
             position={Position.Top}
-            className="!bg-cyan-400 !w-2.5 !h-2.5 !border-slate-950"
+            className="bg-cyan-400! w-2.5! h-2.5! border-slate-950!"
           />
           <Handle
             id="source-bottom"
             type="source"
             position={Position.Bottom}
-            className="!bg-slate-400 !w-2.5 !h-2.5 !border-slate-950"
+            className="bg-slate-400! w-2.5! h-2.5! border-slate-950!"
           />
         </>
       ) : (
@@ -123,13 +120,13 @@ export const ServiceNode = memo(({ data, selected }: NodeProps<any>) => {
             id="target-left"
             type="target"
             position={Position.Left}
-            className="!bg-cyan-400 !w-2.5 !h-2.5 !border-slate-950"
+            className="bg-cyan-400! w-2.5! h-2.5! border-slate-950!"
           />
           <Handle
             id="source-right"
             type="source"
             position={Position.Right}
-            className="!bg-slate-400 !w-2.5 !h-2.5 !border-slate-950"
+            className="bg-slate-400! w-2.5! h-2.5! border-slate-950!"
           />
         </>
       )}

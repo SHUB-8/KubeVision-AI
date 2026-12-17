@@ -5,6 +5,7 @@ import { api } from '../../services/api';
 import { usePolledResource } from '../../hooks/usePolledResource';
 import { formatAge } from '../../lib/format';
 import { windowDurationMs } from '../../lib/logs';
+import { toEpochSecondsRange } from '../../lib/urlState';
 import type { KubernetesEvent } from '../../types/api';
 
 const LOGGABLE_KINDS = new Set([
@@ -30,6 +31,7 @@ export const EventsView: React.FC = () => {
     refreshInterval,
     timeWindow,
     setTimeWindow,
+    customRange,
     openLogs,
   } = useApp();
 
@@ -64,11 +66,12 @@ export const EventsView: React.FC = () => {
   const [snapshotMs, setSnapshotMs] = useState(() => Date.now());
   const { data: events, loading, error } = usePolledResource<KubernetesEvent[]>(
     async (signal) => {
-      const result = await api.getKubernetesEvents(activeNamespace, limit, signal);
+      const rangeBounds = toEpochSecondsRange(customRange);
+      const result = await api.getKubernetesEvents(activeNamespace, limit, signal, rangeBounds);
       setSnapshotMs(Date.now());
       return result;
     },
-    { initialData: [], refreshCount, deps: [activeNamespace, limit] }
+    { initialData: [], refreshCount, deps: [activeNamespace, limit, customRange] }
   );
 
   // The events endpoint has no window parameter — it returns the latest
@@ -76,12 +79,22 @@ export const EventsView: React.FC = () => {
   // keep the raw result so the empty state can tell "nothing in this window"
   // from "nothing at all". A malformed timestamp cannot be proven in-window.
   const windowedEvents = useMemo(() => {
+    if (customRange) {
+      return events.filter((event) => {
+        const lastSeen = Date.parse(event.lastObservedAt);
+        return (
+          Number.isFinite(lastSeen) &&
+          lastSeen >= customRange.startMs &&
+          lastSeen <= customRange.endMs
+        );
+      });
+    }
     const cutoff = snapshotMs - windowDurationMs(timeWindow);
     return events.filter((event) => {
       const lastSeen = Date.parse(event.lastObservedAt);
       return Number.isFinite(lastSeen) && lastSeen >= cutoff;
     });
-  }, [events, timeWindow, snapshotMs]);
+  }, [events, timeWindow, snapshotMs, customRange]);
 
   return (
     <div className="p-4 lg:p-8 space-y-5">
