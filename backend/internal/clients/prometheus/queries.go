@@ -46,6 +46,8 @@ type EdgeTelemetry struct {
 	DBClientLatencies      []VectorResult
 	RPCEdgeLatencies       []VectorResult
 	RPCEdgeErrors          []VectorResult
+	HTTPEdgeErrors         []VectorResult
+	DBEdgeErrors           []VectorResult
 	HTTPServerLatencies    []VectorResult
 	ClientLatencyByServer  []VectorResult
 	ServerRates            []VectorResult
@@ -237,6 +239,18 @@ func clientErrorsByEdgeQuery(namespace, window string) string {
 	return fmt.Sprintf(`(%s) / (%s)`, errors, total)
 }
 
+func httpClientErrorsByEdgeQuery(namespace, window string) string {
+	total := fmt.Sprintf(`sum(rate(http_client_request_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, http_route, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
+	errors := fmt.Sprintf(`sum(rate(http_client_request_duration_seconds_count{k8s_namespace_name=%q,http_response_status_code=~"5.."}[%s])) by (service_name, k8s_owner_name, http_route, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
+	return fmt.Sprintf(`(%s) / (%s)`, errors, total)
+}
+
+func dbClientErrorsByEdgeQuery(namespace, window string) string {
+	total := fmt.Sprintf(`sum(rate(db_client_operation_duration_seconds_count{k8s_namespace_name=%q}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
+	errors := fmt.Sprintf(`sum(rate(db_client_operation_duration_seconds_count{k8s_namespace_name=%q,error_type!=""}[%s])) by (service_name, k8s_owner_name, server_address, server_service_namespace, server_k8s_namespace_name)`, namespace, window)
+	return fmt.Sprintf(`(%s) / (%s)`, errors, total)
+}
+
 func (c *Client) FetchWorkloadRED(ctx context.Context, namespace, window string, opts WorkloadREDOptions) (WorkloadREDSnapshot, error) {
 	quantiles := opts.Quantiles
 	if len(quantiles) == 0 {
@@ -417,6 +431,8 @@ func (c *Client) FetchEdgeTelemetry(ctx context.Context, namespace, window strin
 		func() (json.RawMessage, error) { return c.Query(ctx, dbLatQ) },
 		func() (json.RawMessage, error) { return c.Query(ctx, rpcEdgeLatQ) },
 		func() (json.RawMessage, error) { return c.Query(ctx, clientErrorsByEdgeQuery(namespace, window)) },
+		func() (json.RawMessage, error) { return c.Query(ctx, httpClientErrorsByEdgeQuery(namespace, window)) },
+		func() (json.RawMessage, error) { return c.Query(ctx, dbClientErrorsByEdgeQuery(namespace, window)) },
 		func() (json.RawMessage, error) { return c.Query(ctx, serviceHTTPLatencyQuery(namespace, window, "0.95")) },
 		func() (json.RawMessage, error) { return c.Query(ctx, clientLatencyByServerQuery(namespace, window, "0.95")) },
 		func() (json.RawMessage, error) { return c.Query(ctx, serviceRatesQuery(namespace, window)) },
@@ -432,10 +448,12 @@ func (c *Client) FetchEdgeTelemetry(ctx context.Context, namespace, window strin
 		DBClientLatencies:     ParseMetricEntries(results[5]),
 		RPCEdgeLatencies:      ParseMetricEntries(results[6]),
 		RPCEdgeErrors:         ParseMetricEntries(results[7]),
-		HTTPServerLatencies:   ParseMetricEntries(results[8]),
-		ClientLatencyByServer: ParseMetricEntries(results[9]),
-		ServerRates:           ParseMetricEntries(results[10]),
-		RPCServerLatencies:    ParseMetricEntries(results[11]),
+		HTTPEdgeErrors:        ParseMetricEntries(results[8]),
+		DBEdgeErrors:          ParseMetricEntries(results[9]),
+		HTTPServerLatencies:   ParseMetricEntries(results[10]),
+		ClientLatencyByServer: ParseMetricEntries(results[11]),
+		ServerRates:           ParseMetricEntries(results[12]),
+		RPCServerLatencies:    ParseMetricEntries(results[13]),
 	}, nil
 }
 

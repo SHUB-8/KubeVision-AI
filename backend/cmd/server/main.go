@@ -200,11 +200,13 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:         net.JoinHostPort(listenHost, port),
-		Handler:      router,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 45 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:              net.JoinHostPort(listenHost, port),
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      45 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {

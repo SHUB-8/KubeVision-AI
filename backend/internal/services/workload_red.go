@@ -97,7 +97,9 @@ func AggregateWorkloadRED(snap prometheus.WorkloadREDSnapshot) map[string]*Workl
 			continue
 		}
 		if _, exists := httpErrs[svc]; !exists {
-			httpErrs[svc] = r.FloatValue()
+			if v, ok := r.TryFloatValue(); ok && v >= 0 {
+				httpErrs[svc] = v
+			}
 		}
 	}
 	rpcErrs := make(map[string]float64)
@@ -107,7 +109,9 @@ func AggregateWorkloadRED(snap prometheus.WorkloadREDSnapshot) map[string]*Workl
 			continue
 		}
 		if _, exists := rpcErrs[svc]; !exists {
-			rpcErrs[svc] = r.FloatValue()
+			if v, ok := r.TryFloatValue(); ok && v >= 0 {
+				rpcErrs[svc] = v
+			}
 		}
 	}
 
@@ -124,9 +128,11 @@ func AggregateWorkloadRED(snap prometheus.WorkloadREDSnapshot) map[string]*Workl
 		rErr, hasRPC := rpcErrs[svc]
 		hTot := httpRates[svc]
 		rTot := rpcRates[svc]
+		totalProtoRate := hTot + rTot
 		switch {
-		case hasHTTP && hasRPC && (hTot > 0 || rTot > 0):
-			w.ErrorRate = min(1.0, (hErr*hTot+rErr*rTot)/(hTot+rTot))
+		case totalProtoRate > 0:
+			// Include healthy protocol traffic even when Prometheus omits its zero-error series.
+			w.ErrorRate = min(1.0, (hErr*hTot+rErr*rTot)/totalProtoRate)
 		case hasHTTP && hasRPC:
 			w.ErrorRate = min(1.0, max(hErr, rErr))
 		case hasHTTP:
@@ -143,7 +149,7 @@ func AggregateWorkloadRED(snap prometheus.WorkloadREDSnapshot) map[string]*Workl
 		}
 		w := getOrCreate(svc)
 		if w.ErrorRate == 0 {
-			if v := r.FloatValue(); v > 0 {
+			if v, ok := r.TryFloatValue(); ok && v > 0 {
 				w.ErrorRate = v
 				w.ErrorRateSource = models.SourceClientObserved
 			}
@@ -154,7 +160,7 @@ func AggregateWorkloadRED(snap prometheus.WorkloadREDSnapshot) map[string]*Workl
 		clientLat := make(map[string]float64)
 		for _, r := range series.Client {
 			if svc := r.Metric["server_address"]; svc != "" {
-				if v := r.FloatValue(); v > 0 {
+				if v, ok := r.TryFloatValue(); ok && v > 0 {
 					clientLat[svc] = v
 				}
 			}
@@ -166,8 +172,8 @@ func AggregateWorkloadRED(snap prometheus.WorkloadREDSnapshot) map[string]*Workl
 				if svc == "" {
 					continue
 				}
-				v := r.FloatValue()
-				if v <= 0 {
+				v, ok := r.TryFloatValue()
+				if !ok || v <= 0 {
 					continue
 				}
 				if v >= histogramPegBoundary && clientLat[svc] > 0 && clientLat[svc] < 5.0 {
@@ -178,7 +184,7 @@ func AggregateWorkloadRED(snap prometheus.WorkloadREDSnapshot) map[string]*Workl
 				if cur.Value > 0 && v >= histogramPegBoundary && cur.Value < histogramPegBoundary {
 					continue
 				}
-				if cur.Value == 0 || (cur.Value >= histogramPegBoundary && v < histogramPegBoundary) {
+				if cur.Value == 0 || (cur.Value >= histogramPegBoundary && v < histogramPegBoundary) || (v > cur.Value && (v < histogramPegBoundary || cur.Value >= histogramPegBoundary)) {
 					w.Latencies[q] = LatencyValue{Value: v, Source: models.SourceMetrics}
 				}
 			}

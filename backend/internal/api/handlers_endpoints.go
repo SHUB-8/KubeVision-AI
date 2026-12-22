@@ -88,9 +88,11 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 			}
 		}
 		for _, r := range tel.HTTPErrors {
-			ep := endpointForMetric(r)
-			ep.ErrorRate = r.FloatValue()
-			ep.ErrorRateSource = models.SourceMetrics
+			if v, ok := r.TryFloatValue(); ok && v >= 0 {
+				ep := endpointForMetric(r)
+				ep.ErrorRate = v
+				ep.ErrorRateSource = models.SourceMetrics
+			}
 		}
 		for method, ratio := range tel.RPCErrors {
 			ep := ensureEndpoint(method, "RPC")
@@ -105,8 +107,8 @@ func (h *Handlers) GetServiceEndpoints(c *gin.Context) {
 			}
 		}
 		for _, r := range tel.DBErrors {
-			ep := endpointForMetric(r)
-			if v := r.FloatValue(); v > 0 {
+			if v, ok := r.TryFloatValue(); ok && v > 0 {
+				ep := endpointForMetric(r)
 				ep.ErrorRate = v
 				ep.ErrorRateSource = models.SourceClientObserved
 			}

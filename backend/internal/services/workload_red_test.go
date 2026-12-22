@@ -186,3 +186,43 @@ func TestAggregateWorkloadREDDeduplicatesAndWeightsErrorRate(t *testing.T) {
 		t.Fatalf("api ErrorRate = %v, want volume-weighted %v", w.ErrorRate, wantErr)
 	}
 }
+
+func TestAggregateWorkloadREDDualProtocolOmittedZeroErrorAndMaxLatency(t *testing.T) {
+	snap := prometheus.WorkloadREDSnapshot{
+		ServerRates: []prometheus.VectorResult{
+			{Metric: map[string]string{"k8s_owner_name": "gateway"}, Value: []any{1, "10.0"}},
+		},
+		HTTPServerRates: []prometheus.VectorResult{
+			{Metric: map[string]string{"k8s_owner_name": "gateway"}, Value: []any{1, "8.0"}},
+		},
+		RPCServerRates: []prometheus.VectorResult{
+			{Metric: map[string]string{"k8s_owner_name": "gateway"}, Value: []any{1, "2.0"}},
+		},
+		// Healthy HTTP emits no error series; RPC reports 50% errors.
+		RPCServerErrors: []prometheus.VectorResult{
+			{Metric: map[string]string{"k8s_owner_name": "gateway"}, Value: []any{1, "0.5"}},
+		},
+		// HTTP reports NaN (should be ignored rather than zeroing out RPC errors).
+		HTTPServerErrors: []prometheus.VectorResult{
+			{Metric: map[string]string{"k8s_owner_name": "gateway"}, Value: []any{1, "NaN"}},
+		},
+		Latencies: map[string]prometheus.LatencyQuantileSeries{
+			"0.95": {
+				HTTPServer: []prometheus.VectorResult{
+					{Metric: map[string]string{"k8s_owner_name": "gateway"}, Value: []any{1, "0.02"}},
+				},
+				RPCServer: []prometheus.VectorResult{
+					{Metric: map[string]string{"k8s_owner_name": "gateway"}, Value: []any{1, "0.35"}},
+				},
+			},
+		},
+	}
+
+	got := AggregateWorkloadRED(snap)["gateway"]
+	if got.ErrorRate < 0.099 || got.ErrorRate > 0.101 {
+		t.Fatalf("gateway ErrorRate = %v, want 0.10 across 8 HTTP + 2 RPC rps", got.ErrorRate)
+	}
+	if got.Latency("0.95").Value != 0.35 {
+		t.Fatalf("gateway p95 = %v, want max non-pegged 0.35", got.Latency("0.95").Value)
+	}
+}

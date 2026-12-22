@@ -176,11 +176,13 @@ func TestIncidentsEndpointsLifecycle(t *testing.T) {
 }
 
 type stubInventory struct {
-	inv        k8s.NamespaceInventory
-	clusterErr error
+	inv          k8s.NamespaceInventory
+	clusterErr   error
+	clusterCalls int
 }
 
 func (s *stubInventory) GetClusterInfo(context.Context) (*models.ClusterInfo, error) {
+	s.clusterCalls++
 	if s.clusterErr != nil {
 		return nil, s.clusterErr
 	}
@@ -339,6 +341,9 @@ func TestHandlersValidationNilGuardsAndHealthProbe(t *testing.T) {
 	if recReady.Code != http.StatusServiceUnavailable {
 		t.Fatalf("GetHealth readiness = %d, want 503", recReady.Code)
 	}
+	if inv.clusterCalls != 1 {
+		t.Fatalf("expected cached health probe to call GetClusterInfo once, got %d", inv.clusterCalls)
+	}
 
 	// GetLogs rejects invalid extraPods entries.
 	recBadExtra := httptest.NewRecorder()
@@ -442,5 +447,25 @@ func TestInternalErrorsDoNotLeakUpstreamDetails(t *testing.T) {
 	}
 	if !strings.Contains(body, `"metricsError":"upstream metrics query failed"`) {
 		t.Fatalf("metrics response missing sanitized error: %s", body)
+	}
+}
+
+func TestPodBelongsToWorkload(t *testing.T) {
+	cases := []struct {
+		pod    string
+		target string
+		want   bool
+	}{
+		{"api", "api", true},
+		{"api-0", "api", true},
+		{"api-6d8f9c7b5-abcde", "api", true},
+		{"api-fghjk", "api", true},
+		{"api-gateway-6d8f9c7b5-abcde", "api", false},
+		{"adservice-v2-6d8f9c7b5-abcde", "adservice", false},
+	}
+	for _, tc := range cases {
+		if got := podBelongsToWorkload(tc.pod, tc.target); got != tc.want {
+			t.Errorf("podBelongsToWorkload(%q, %q) = %v, want %v", tc.pod, tc.target, got, tc.want)
+		}
 	}
 }

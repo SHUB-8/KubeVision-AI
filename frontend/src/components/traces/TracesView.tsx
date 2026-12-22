@@ -261,10 +261,16 @@ export const TracesView: React.FC = () => {
   }, [selectedService, serviceFilter, setUrlState]);
 
   useEffect(() => {
-    api.getServices(activeNamespace, timeWindow, undefined, toEpochSecondsRange(customRange))
-      .then((svcs) => setServiceNames(svcs.map((s) => s.name)))
+    const controller = new AbortController();
+    api.getServices(activeNamespace, undefined, controller.signal)
+      .then((svcs) => {
+        if (!controller.signal.aborted) {
+          setServiceNames(svcs.map((s) => s.name));
+        }
+      })
       .catch(() => {});
-  }, [activeNamespace, timeWindow, customRange]);
+    return () => controller.abort();
+  }, [activeNamespace]);
 
   const handleTraceIdLookup = (e: React.FormEvent) => {
     e.preventDefault();

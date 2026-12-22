@@ -119,7 +119,7 @@ check_prerequisites() {
     log_info "BTF not detected in sysfs; OBI will use runtime probe fallbacks."
   fi
 
-  if [ -f /sys/firmware/efi/efivars ] && command -v mokutil >/dev/null 2>&1; then
+  if [ -d /sys/firmware/efi/efivars ] && command -v mokutil >/dev/null 2>&1; then
     if mokutil --sb-state 2>/dev/null | grep -qi "enabled"; then
       log_warn "Secure Boot is enabled. eBPF programs may require signed modules."
     else

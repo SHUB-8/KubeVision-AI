@@ -1,8 +1,9 @@
 # KubeVision AI
 
 Kubernetes-native observability with root-cause analysis: eBPF collection →
-polyglot storage (Prometheus / Loki / Tempo) → ML anomaly detection → Go hub
-serving a React UI.
+polyglot storage (Prometheus / Loki / Tempo) → Go hub with statistical detection
+serving a React UI (ML anomaly detection & LangGraph RCA agents planned — see
+[SPEC.md](SPEC.md)).
 
 ## Run it
 
@@ -45,8 +46,10 @@ Full runbook:
 The scripts above are for local development and the Boutique demo. An in-cluster
 Helm deployment should configure the application with `OBSERVED_NAMESPACES` and
 `OBSERVED_NAMESPACE`, provide `API_TOKEN` from a Kubernetes Secret, and grant
-the backend service account `get`, `list`, and `watch` access to core Events in
-each observed namespace. Production mode binds to `0.0.0.0` and refuses to
+the backend service account `get`, `list`, and `watch` access to core `events`
+in each observed namespace plus read access to `nodes`, `namespaces`, `pods`,
+`services`, `persistentvolumeclaims`, `deployments`, `replicasets`, and
+discovery `/version`. Production mode binds to `0.0.0.0` and refuses to
 start without an API token of at least 32 characters. Cross-origin UI hosting
 also requires an explicit `CORS_ALLOWED_ORIGINS` allowlist; same-origin hosting
 does not.

@@ -7,6 +7,7 @@ import (
 	"github.com/kubevision/backend/internal/clients/loki"
 	"github.com/kubevision/backend/internal/clients/tempo"
 	"github.com/kubevision/backend/models"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"slices"
@@ -338,32 +339,39 @@ func (h *Handlers) GetTraceLogs(c *gin.Context) {
 		queryNamespaces[namespace] = struct{}{}
 	}
 
+	parseNano := func(s string) int64 {
+		v, _ := strconv.ParseInt(s, 10, 64)
+		return v
+	}
 	queryWindowForward := func(wStart, wEnd int64, budget int) ([]models.LogEntry, bool, error) {
 		if wEnd <= wStart || budget <= 0 {
 			return nil, false, nil
 		}
 		var combined []models.LogEntry
 		truncated := false
+		startStr := strconv.FormatInt(wStart, 10)
+		endStr := strconv.FormatInt(wEnd, 10)
+		var queries []struct{ ns, logQL string }
 		for ns := range queryNamespaces {
 			var exactPods []string
 			for p := range podsByNS[ns] {
 				exactPods = append(exactPods, p)
 			}
-			var logQL string
 			if len(exactPods) > 0 {
-				logQL = loki.BuildLogQLForPods(ns, exactPods, "")
-			} else {
-				svcs := fallbackServicesByNS[ns]
-				if len(svcs) == 0 {
-					svcs = services
-				}
-				logQL = loki.BuildLogQLForServices(ns, svcs, "")
+				queries = append(queries, struct{ ns, logQL string }{ns, loki.BuildLogQLForPods(ns, exactPods, "")})
 			}
+			if svcs := fallbackServicesByNS[ns]; len(svcs) > 0 {
+				queries = append(queries, struct{ ns, logQL string }{ns, loki.BuildLogQLForServices(ns, svcs, "")})
+			} else if len(exactPods) == 0 && len(services) > 0 {
+				queries = append(queries, struct{ ns, logQL string }{ns, loki.BuildLogQLForServices(ns, services, "")})
+			}
+		}
+		for _, q := range queries {
 			batch, err := h.lokiClient.QueryRangeWithDirection(
 				c.Request.Context(),
-				logQL,
-				strconv.FormatInt(wStart, 10),
-				strconv.FormatInt(wEnd, 10),
+				q.logQL,
+				startStr,
+				endStr,
 				budget+1,
 				"forward",
 			)
@@ -376,6 +384,9 @@ func (h *Handlers) GetTraceLogs(c *gin.Context) {
 			}
 			combined = append(combined, batch...)
 		}
+		slices.SortStableFunc(combined, func(a, b models.LogEntry) int {
+			return cmp.Compare(parseNano(a.Timestamp), parseNano(b.Timestamp))
+		})
 		if len(combined) > budget {
 			truncated = true
 			combined = combined[:budget]
@@ -393,20 +404,25 @@ func (h *Handlers) GetTraceLogs(c *gin.Context) {
 		return
 	}
 	if len(entries) < traceLogLimit {
-		rem := traceLogLimit - len(entries)
-		if startNS < minStart {
-			pre, preTrunc, preErr := queryWindowForward(startNS, minStart-1, rem)
-			if preErr == nil {
-				entries = append(entries, pre...)
-				truncated = truncated || preTrunc
-			}
-		}
-		if len(entries) < traceLogLimit && endNS > coreEnd {
-			rem = traceLogLimit - len(entries)
+		// Prioritize forward post-trace padding so delayed collector-flushed logs are not dropped.
+		if endNS > coreEnd {
+			rem := traceLogLimit - len(entries)
 			post, postTrunc, postErr := queryWindowForward(coreEnd+1, endNS, rem)
-			if postErr == nil {
+			if postErr != nil {
+				slog.Warn("trace log post-padding query failed", "traceId", traceID, "error", postErr)
+			} else {
 				entries = append(entries, post...)
 				truncated = truncated || postTrunc
+			}
+		}
+		if len(entries) < traceLogLimit && startNS < minStart {
+			rem := traceLogLimit - len(entries)
+			pre, preTrunc, preErr := queryWindowForward(startNS, minStart-1, rem)
+			if preErr != nil {
+				slog.Warn("trace log pre-padding query failed", "traceId", traceID, "error", preErr)
+			} else {
+				entries = append(entries, pre...)
+				truncated = truncated || preTrunc
 			}
 		}
 	}
@@ -444,24 +460,67 @@ func (h *Handlers) GetTraceLogs(c *gin.Context) {
 	})
 }
 
+var (
+	// Deployment ReplicaSet pod: <name>-<rsHash 6-10>-<podHash 5>
+	deployPodSuffixRe = regexp.MustCompile(`^[a-z0-9]{6,10}-[a-z0-9]{5}$`)
+	// DaemonSet / Job / ReplicaSet pod: <name>-<hash 5> or StatefulSet <name>-<ordinal>
+	shortPodSuffixRe = regexp.MustCompile(`^([0-9]+|[bcdfghjklmnpqrstvwxz2456789]{5})$`)
+)
+
+func podBelongsToWorkload(pod, target string) bool {
+	if pod == target {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(pod, target+"-")
+	if !ok || suffix == "" {
+		return false
+	}
+	return deployPodSuffixRe.MatchString(suffix) || shortPodSuffixRe.MatchString(suffix)
+}
+
 func (h *Handlers) resolveWorkloadPods(c *gin.Context, namespace, target string) []string {
-	if target == "" || h.k8sClient == nil {
+	return h.resolveWorkloadPodsWithHistory(c, namespace, target, "", "", nil)
+}
+
+func (h *Handlers) resolveWorkloadPodsWithHistory(c *gin.Context, namespace, target, startNS, endNS string, cachedLokiPods []string) []string {
+	if target == "" {
 		return nil
 	}
-	pods, err := h.k8sClient.GetPods(c.Request.Context(), namespace)
-	if err != nil {
-		return nil
-	}
+	seen := make(map[string]struct{})
 	var exact []string
-	for _, p := range pods {
-		if p.Name == target || p.WorkloadName == target {
-			exact = append(exact, p.Name)
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, dup := seen[name]; !dup {
+			seen[name] = struct{}{}
+			exact = append(exact, name)
+		}
+	}
+	if h.k8sClient != nil {
+		if pods, err := h.k8sClient.GetPods(c.Request.Context(), namespace); err == nil {
+			for _, p := range pods {
+				if p.Name == target || p.WorkloadName == target {
+					add(p.Name)
+				}
+			}
+		}
+	}
+	lokiPods := cachedLokiPods
+	if lokiPods == nil && h.lokiClient != nil && startNS != "" && endNS != "" {
+		if discovered, err := h.lokiClient.GetPodLabelValues(c.Request.Context(), namespace, startNS, endNS); err == nil {
+			lokiPods = discovered
+		}
+	}
+	for _, pod := range lokiPods {
+		if podBelongsToWorkload(pod, target) {
+			add(pod)
 		}
 	}
 	return exact
 }
 
-func (h *Handlers) resolveLogTargets(c *gin.Context, namespace string, targets []string, filter string) string {
+func (h *Handlers) resolveLogTargets(c *gin.Context, namespace string, targets []string, filter, startNS, endNS string) string {
 	seen := make(map[string]struct{}, len(targets))
 	unique := make([]string, 0, len(targets))
 	for _, t := range targets {
@@ -476,8 +535,14 @@ func (h *Handlers) resolveLogTargets(c *gin.Context, namespace string, targets [
 	if len(unique) == 0 {
 		return loki.BuildLogQL(namespace, "", filter)
 	}
+	var lokiPods []string
+	if h.lokiClient != nil && startNS != "" && endNS != "" {
+		if discovered, err := h.lokiClient.GetPodLabelValues(c.Request.Context(), namespace, startNS, endNS); err == nil {
+			lokiPods = discovered
+		}
+	}
 	if len(unique) == 1 {
-		if exactPods := h.resolveWorkloadPods(c, namespace, unique[0]); len(exactPods) > 0 {
+		if exactPods := h.resolveWorkloadPodsWithHistory(c, namespace, unique[0], startNS, endNS, lokiPods); len(exactPods) > 0 {
 			return loki.BuildLogQLForPods(namespace, exactPods, filter)
 		}
 		return loki.BuildLogQL(namespace, unique[0], filter)
@@ -486,7 +551,7 @@ func (h *Handlers) resolveLogTargets(c *gin.Context, namespace string, targets [
 	var exactPods []string
 	allResolved := true
 	for _, target := range unique {
-		resolved := h.resolveWorkloadPods(c, namespace, target)
+		resolved := h.resolveWorkloadPodsWithHistory(c, namespace, target, startNS, endNS, lokiPods)
 		if len(resolved) == 0 {
 			allResolved = false
 			break
@@ -552,7 +617,6 @@ func (h *Handlers) GetLogs(c *gin.Context) {
 		limit = parsed
 	}
 
-	logQL := h.resolveLogTargets(c, namespace, targets, filter)
 	now := time.Now()
 	start := fmt.Sprintf("%d", now.Add(-1*time.Hour).UnixNano())
 	end := fmt.Sprintf("%d", now.UnixNano())
@@ -573,6 +637,8 @@ func (h *Handlers) GetLogs(c *gin.Context) {
 		c.JSON(http.StatusOK, []models.LogEntry{})
 		return
 	}
+
+	logQL := h.resolveLogTargets(c, namespace, targets, filter, start, end)
 
 	entries, err := h.lokiClient.QueryRange(c.Request.Context(), logQL, start, end, limit)
 	if err != nil {
@@ -653,7 +719,14 @@ func (h *Handlers) GetLogVolume(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	exactPods := h.resolveWorkloadPods(c, namespace, target)
+	exactPods := h.resolveWorkloadPodsWithHistory(
+		c,
+		namespace,
+		target,
+		strconv.FormatInt(start.UnixNano(), 10),
+		strconv.FormatInt(end.UnixNano(), 10),
+		nil,
+	)
 	buckets, err := h.lokiClient.GetLogVolumeWithPods(c.Request.Context(), namespace, target, exactPods, start.Unix(), end.Unix(), resolvedStep)
 	if err != nil {
 		respondInternalError(c, "query log volume", err)

@@ -136,7 +136,7 @@ func (b *Baseliner) CalculateBaselinesWithOptions(ctx context.Context, namespace
 			endpoint = "/"
 		}
 		if !opts.Force {
-			if prev, hasPrev := existingBaselines[service+"\x00"+endpoint+"\x00"+metric]; hasPrev && prev > 0 {
+			if prev, hasPrev := existingBaselines[service+"\x00"+endpoint+"\x00"+metric]; hasPrev && prev >= 0 {
 				v = ewmaAlpha*v + (1-ewmaAlpha)*prev
 			}
 		}
@@ -157,7 +157,9 @@ func (b *Baseliner) CalculateBaselinesWithOptions(ctx context.Context, namespace
 		if w.Rate > 0 || w.RateSource != "" {
 			save(svc, "/", "rate", w.Rate)
 		}
-		save(svc, "/", "error_rate", w.ErrorRate)
+		if w.Rate > 0 {
+			save(svc, "/", "error_rate", w.ErrorRate)
+		}
 		for q, lat := range w.Latencies {
 			if lat.Value > 0 {
 				save(svc, "/", quantileMetricName(q), lat.Value)
@@ -167,6 +169,7 @@ func (b *Baseliner) CalculateBaselinesWithOptions(ctx context.Context, namespace
 
 	// 2. Per-endpoint rates, error rates, and latency quantiles (HTTP + gRPC)
 	type epKey struct{ svc, ep string }
+	epRates := make(map[epKey]float64)
 	epErrRates := make(map[epKey]float64)
 
 	saveEndpointRates := func(entries []prometheus.VectorResult, format func(map[string]string) string) {
@@ -176,8 +179,16 @@ func (b *Baseliner) CalculateBaselinesWithOptions(ctx context.Context, namespace
 			if svc == "" || ep == "" || isHealthEndpoint(ep) {
 				continue
 			}
-			epErrRates[epKey{svc, ep}] = 0
-			save(svc, ep, "rate", r.FloatValue())
+			rate, ok := r.TryFloatValue()
+			if !ok {
+				continue
+			}
+			k := epKey{svc, ep}
+			epRates[k] += rate
+			if rate > 0 {
+				epErrRates[k] = 0
+			}
+			save(svc, ep, "rate", rate)
 		}
 	}
 	collectEndpointErrors := func(entries []prometheus.VectorResult, format func(map[string]string) string) {
@@ -187,8 +198,12 @@ func (b *Baseliner) CalculateBaselinesWithOptions(ctx context.Context, namespace
 			if svc == "" || ep == "" || isHealthEndpoint(ep) {
 				continue
 			}
-			if v, ok := finiteMetric(r.FloatValue()); ok {
-				epErrRates[epKey{svc, ep}] = v
+			k := epKey{svc, ep}
+			if epRates[k] <= 0 {
+				continue
+			}
+			if v, ok := r.TryFloatValue(); ok && v >= 0 {
+				epErrRates[k] = v
 			}
 		}
 	}
@@ -200,7 +215,9 @@ func (b *Baseliner) CalculateBaselinesWithOptions(ctx context.Context, namespace
 	collectEndpointErrors(epTel.RPCErrors, formatRPCEndpointName)
 
 	for k, v := range epErrRates {
-		save(k.svc, k.ep, "error_rate", v)
+		if epRates[k] > 0 {
+			save(k.svc, k.ep, "error_rate", v)
+		}
 	}
 
 	saveEndpointLatencies := func(entries []prometheus.VectorResult, format func(map[string]string) string, metricName string) {

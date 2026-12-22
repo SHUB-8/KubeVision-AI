@@ -606,13 +606,13 @@ export const LogsView: React.FC = () => {
     resetFilterState();
   };
 
-  const applyPodNow = (value: string) => {
+  const applyPodNow = useCallback((value: string) => {
     setPodQuery(value);
     setDebouncedPod(value);
     setCallerPivotActive(false);
     setSeedIdentifiers([]);
     if (!value) setIncludeCallers(false);
-  };
+  }, []);
 
   useEffect(() => {
     const trimmed = debouncedPod.trim();
@@ -874,11 +874,11 @@ export const LogsView: React.FC = () => {
     }
   };
 
-  const isolatePod = (pod: string) => {
+  const isolatePod = useCallback((pod: string) => {
     // Local filter only — typing/filtering here must not leak into the
     // Traces page. selectedService stays a one-way drill-down channel.
     applyPodNow(pod);
-  };
+  }, [applyPodNow]);
 
   return (
     <div className="flex-1 min-h-0 flex flex-col p-4 lg:px-8 lg:py-4 gap-3 overflow-hidden">

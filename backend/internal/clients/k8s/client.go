@@ -116,24 +116,7 @@ func (c *Client) GetPods(ctx context.Context, namespace string) ([]models.PodInf
 		pods := make([]models.PodInfo, 0, len(list.Items))
 		for i := range list.Items {
 			p := &list.Items[i]
-			var restarts int32
-			var waitingReason, terminatedReason string
-			ready := len(p.Status.ContainerStatuses) > 0
-			for _, cs := range p.Status.ContainerStatuses {
-				restarts += cs.RestartCount
-				if !cs.Ready {
-					ready = false
-				}
-				if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" && waitingReason == "" {
-					waitingReason = cs.State.Waiting.Reason
-				}
-				if cs.State.Terminated != nil && cs.State.Terminated.Reason != "" && terminatedReason == "" {
-					terminatedReason = cs.State.Terminated.Reason
-				}
-				if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason != "" && terminatedReason == "" {
-					terminatedReason = cs.LastTerminationState.Terminated.Reason
-				}
-			}
+			status, ready, restarts, waitingReason, terminatedReason := extractPodHealth(p)
 			images := make([]string, 0, len(p.Spec.Containers))
 			for _, ctr := range p.Spec.Containers {
 				if ctr.Image != "" {
@@ -143,7 +126,7 @@ func (c *Client) GetPods(ctx context.Context, namespace string) ([]models.PodInf
 			pods = append(pods, models.PodInfo{
 				Name:             p.Name,
 				Namespace:        p.Namespace,
-				Status:           string(p.Status.Phase),
+				Status:           status,
 				Ready:            ready,
 				Node:             p.Spec.NodeName,
 				IP:               p.Status.PodIP,
@@ -157,6 +140,103 @@ func (c *Client) GetPods(ctx context.Context, namespace string) ([]models.PodInf
 		}
 		return pods, nil
 	})
+}
+
+func waitingReasonSeverity(reason string) int {
+	switch reason {
+	case "CrashLoopBackOff":
+		return 100
+	case "ImagePullBackOff", "ErrImagePull", "InvalidImageName":
+		return 90
+	case "CreateContainerConfigError", "CreateContainerError", "RunContainerError":
+		return 80
+	case "PodInitializing", "ContainerCreating":
+		return 20
+	case "":
+		return 0
+	default:
+		return 50
+	}
+}
+
+func terminatedReasonSeverity(reason string) int {
+	switch reason {
+	case "OOMKilled":
+		return 100
+	case "Error", "StartError", "ContainerCannotRun", "DeadlineExceeded":
+		return 80
+	case "Completed":
+		return 10
+	case "":
+		return 0
+	default:
+		return 50
+	}
+}
+
+func extractPodHealth(p *corev1.Pod) (status string, ready bool, restarts int32, waitingReason, terminatedReason string) {
+	status = string(p.Status.Phase)
+	ready = len(p.Status.ContainerStatuses) > 0
+
+	pickWaiting := func(reason string) {
+		if waitingReasonSeverity(reason) > waitingReasonSeverity(waitingReason) {
+			waitingReason = reason
+		}
+	}
+	pickTerminated := func(reason string) {
+		if terminatedReasonSeverity(reason) > terminatedReasonSeverity(terminatedReason) {
+			terminatedReason = reason
+		}
+	}
+
+	for _, cs := range p.Status.InitContainerStatuses {
+		restarts += cs.RestartCount
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			pickWaiting(cs.State.Waiting.Reason)
+			ready = false
+		}
+		if cs.State.Terminated != nil {
+			if cs.State.Terminated.Reason != "" {
+				pickTerminated(cs.State.Terminated.Reason)
+			}
+			if cs.State.Terminated.ExitCode != 0 {
+				ready = false
+			}
+		}
+		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason != "" {
+			pickTerminated(cs.LastTerminationState.Terminated.Reason)
+		}
+	}
+
+	for _, cs := range p.Status.ContainerStatuses {
+		restarts += cs.RestartCount
+		if !cs.Ready {
+			ready = false
+		}
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			pickWaiting(cs.State.Waiting.Reason)
+		}
+		if cs.State.Terminated != nil && cs.State.Terminated.Reason != "" {
+			pickTerminated(cs.State.Terminated.Reason)
+		}
+		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason != "" {
+			pickTerminated(cs.LastTerminationState.Terminated.Reason)
+		}
+	}
+
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodReady && cond.Status != corev1.ConditionTrue {
+			ready = false
+			break
+		}
+	}
+
+	if p.DeletionTimestamp != nil {
+		status = "Terminating"
+		ready = false
+	}
+
+	return status, ready, restarts, waitingReason, terminatedReason
 }
 
 func (c *Client) GetClusterInfo(ctx context.Context) (*models.ClusterInfo, error) {

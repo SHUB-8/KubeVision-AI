@@ -222,41 +222,31 @@ Base path: `/api/v1` (`backend/internal/api/routes.go` — **21 route handlers**
 
 ### 5.1 Documentation vs. Code Conflicts
 
-1. **Roadmap Written in Present Tense (`PRD.md`, `README.md`, `docs/architecture.md`):**
-   - `README.md:3-4` ("→ ML anomaly detection → Go hub") describes an unbuilt ML pipeline alongside shipped components; the deployment section (`README.md:43-52`) now speaks in "should configure" terms and is accurate on env/token/CORS, though its RBAC list is incomplete (item 4).
-   - `PRD.md:22-82` and `docs/architecture.md:5,169-242` describe Python ML, Prophet, `internal/gateway`, Redis/KEDA, LangGraph agents, and hot-reloadable `config:*` namespaces in present tense; none exist in the codebase (`docs/architecture.md:219,247,249,250` and `IncidentsView.tsx` acknowledge they are planned).
-2. **Alerting Gap (`deploy/helm/prometheus-values.yaml`):**
-   - `alertmanager.enabled: false` carries the comment `# KubeVision handles alerting (gateway module)`, but no gateway or alerting engine exists.
-3. **Collector Naming & Hybrid Tracing Contradictions:**
+1. **Roadmap Written in Present Tense (`PRD.md`, `docs/architecture.md`):**
+   - `README.md` intro now distinguishes shipped statistical detection from planned ML/RCA agents, and its RBAC list matches `k8s/client.go`.
+   - `PRD.md:22-82` and `docs/architecture.md:5,169-242` still describe Python ML, Prophet, `internal/gateway`, Redis/KEDA, LangGraph agents, and hot-reloadable `config:*` namespaces in present tense; none exist in the codebase (`docs/architecture.md:219,247,249,250` and `IncidentsView.tsx` acknowledge they are planned).
+2. **Collector Naming & Hybrid Tracing Contradictions:**
    - `PRD.md:29,72` and `../kubevision-extra/diagrams_mermaid.md:206,217,254,286` still reference "Grafana Beyla" and `BEYLA_*` / `SDK spans`, whereas `deploy/k8s/collection/obi-daemonset.yaml` runs `otel/ebpf-instrument:v1.0.0` (OBI) with `OTEL_EBPF_*` and zero SDKs.
    - `docs/architecture.md:9` states hybrid OTel SDK tracing is planned while `docs/architecture.md:101,303,318` states KubeVision never carries an SDK.
-4. **RBAC Documentation Incomplete (`README.md:47-49`, `scripts/README.md:130-132`):**
-   - Docs mention only `get`, `list`, and `watch` on core `events`, omitting that the backend reads `nodes`, `namespaces`, `pods`, `services`, `persistentvolumeclaims`, `deployments`, `replicasets`, and discovery `/version` (`k8s/client.go`, `k8s/inventory.go`).
-5. **Config UI & Badger Key Space Overstatement (`docs/architecture.md:258-295`):**
+3. **Config UI & Badger Key Space Overstatement (`docs/architecture.md:258-295`):**
    - Docs list 6 `config:*` prefixes (`detection`, `llm`, `retention`, `forecaster`, `gateway`, `ui`) and versioned `AuditRecord` rollback; code only implements `config:ui_settings` (`handlers_config.go`).
-6. **Default Namespace Drift (`scripts/README.md:117-120`):**
-   - Runbook says `OBSERVED_NAMESPACE` defaults to `boutique`; the binary default is now `default` (`models/config.go`), while the dev scripts still export `boutique` for the demo app.
-7. **Gitignored Design Docs (`.gitignore:34`):**
+4. **Gitignored Design Docs (`.gitignore:34`):**
    - `docs/` (containing `docs/architecture.md`) is gitignored while tracked files (`deploy/helm/prometheus-values.yaml`) cite `docs/architecture.md`.
 
 ### 5.2 Existing Tech Debt & Fragile Areas (Verified in Current Code)
 
 - **Backend Security, Caching & Fan-Out:**
   - All 16 `GET` routes are unauthenticated even when `KUBEVISION_MODE=production` binds `0.0.0.0` (`routes.go`, deferred by decision in §6).
-  - `GET /events` applies `start`/`end` filtering after the limit-bounded index read (`handlers_cluster.go`), so a time-filtered query can miss older in-range events if the newest `limit` events fall outside the range.
   - `tempo.SearchTracesWithOptions` oversamples `max(limit*6, 120)` candidates and enriches up to 80 uncached traces per search (`tempo/client.go`), bounded by a 2s enrichment budget.
-  - `HTTP` server (`main.go`) sets `ReadTimeout 15s`, `WriteTimeout 45s`, `IdleTimeout 60s` but no `ReadHeaderTimeout` or `MaxHeaderBytes`; downstream HTTP clients use a `30s` timeout.
-  - `GET /health` performs live Prometheus + Loki + Tempo + K8s probes on every call (5s budget) with no caching; concurrent scrapes multiply upstream probes.
+  - Resolved: `GET /events` now filters `start`/`end` inside `store.ListK8sEventsInRange` (index scan + legacy fallback); `GET /health` caches probes for 5s via `cache.TTLSingleflight`; `http.Server` sets `ReadHeaderTimeout: 5s` and `MaxHeaderBytes: 1MiB`.
 - **Backend Correctness:**
   - Remaining `400` responses echo internal error text from `ShouldBindJSON`, `validateThresholds`, `parseTraceWindow`, and `ResolveLogVolumeStep` (`handlers_config.go`, `handlers_traces.go`); currently input-derived messages only, but not centralized like 5xx responses.
 - **Frontend Bugs & Debt:**
   - **Inert Theme:** `UISettings.theme` is validated and persisted, but the dashboard is dark-only (`index.html`, `index.css`).
-  - **Logs Page Scale:** `LogsView.tsx` renders up to 500 rows via unvirtualized `filteredLogs.map(...)`, and `LogEntryRow` re-parses/re-unwraps JSON on each render.
-  - **Traces Datalist Fetch:** `TracesView.tsx` issues a separate `api.getServices` request for the service `<datalist>` on every namespace/window/custom-range change (in addition to trace polling; server-side 5s cache softens it).
-  - **Custom Namespace Input:** `Header.tsx` validates DNS-1123 syntax only and still allows namespaces outside `OBSERVED_NAMESPACES`, which trigger `400`s across views when the allowlist is static.
+  - **Logs Page Scale:** `LogsView.tsx` renders up to 500 rows via unvirtualized `filteredLogs.map(...)` (resolved: `LogEntryRow` is now `React.memo`-wrapped with memoized JSON unwrap/level/timestamp parsing and stable `useCallback` `isolatePod`).
+  - Resolved: `TracesView.tsx` now fetches `api.getServices` for the `<datalist>` only when `activeNamespace` changes (with `AbortController`), and `Header.tsx` rejects custom namespaces absent from the loaded `/api/v1/namespaces` list.
 - **Ops & Repo Debt:**
-  - `scripts/setup.sh:122` tests `[ -f /sys/firmware/efi/efivars ]` (a directory, so the Secure Boot check never executes).
-  - `scripts/dev-up.sh:198` hardcodes `VITE_API_TARGET=http://localhost:8090` regardless of `PORT`.
+  - Resolved: `scripts/setup.sh` checks `-d /sys/firmware/efi/efivars`, `scripts/dev-up.sh` uses `PORT` for `VITE_API_TARGET`, `scripts/README.md` documents the `default` binary default and full RBAC list, and `deploy/helm/prometheus-values.yaml` clarifies the planned gateway comment.
   - `deploy/k8s/collection/obi-configmap.yaml` uses OBI Config v1 (`discovery:` / `routes:`), which is frozen in OBI `v1.0.0` (no new features/bug fixes), and `obi-daemonset.yaml` does not override `OTEL_EBPF_BPF_MAX_TRANSACTION_TIME` (default `5m` in OBI `v1.0.0` `pkg/obi/config.go`).
   - Prometheus & Tempo use `emptyDir` (`stack pause` wipes metrics/trace history). No `Dockerfile`, no app manifests, no CI workflow, and no `LICENSE`.
 

@@ -83,12 +83,17 @@ func TestMemoryStoreDomainOperations(t *testing.T) {
 	}
 
 	// Events ordering
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Second)
 	_ = store.UpsertK8sEvent(models.KubernetesEvent{UID: "old", Namespace: "boutique", LastObservedAt: now.Add(-10 * time.Minute).Format(time.RFC3339Nano)})
+	_ = store.UpsertK8sEvent(models.KubernetesEvent{UID: "mid", Namespace: "boutique", LastObservedAt: now.Add(-5 * time.Minute).Format(time.RFC3339Nano)})
 	_ = store.UpsertK8sEvent(models.KubernetesEvent{UID: "new", Namespace: "boutique", LastObservedAt: now.Add(-1 * time.Minute).Format(time.RFC3339Nano)})
 	events, err := store.ListK8sEvents("boutique", 1)
 	if err != nil || len(events) != 1 || events[0].UID != "new" {
 		t.Fatalf("expected newest event first, got %+v err=%v", events, err)
+	}
+	ranged, err := store.ListK8sEventsInRange("boutique", 1, now.Add(-12*time.Minute).Unix(), now.Add(-4*time.Minute).Unix())
+	if err != nil || len(ranged) != 1 || ranged[0].UID != "mid" {
+		t.Fatalf("expected in-range event mid despite newer out-of-range event, got %+v err=%v", ranged, err)
 	}
 
 	// Incident NotFound sentinel

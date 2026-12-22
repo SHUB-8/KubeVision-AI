@@ -67,9 +67,23 @@ func (s *Store) UpsertK8sEvent(event models.KubernetesEvent) error {
 }
 
 func (s *Store) ListK8sEvents(namespace string, limit int) ([]models.KubernetesEvent, error) {
+	return s.ListK8sEventsInRange(namespace, limit, 0, 0)
+}
+
+func (s *Store) ListK8sEventsInRange(namespace string, limit int, startSec, endSec int64) ([]models.KubernetesEvent, error) {
+	hasRange := startSec > 0 && endSec > startSec
+	var startNano, endNano int64
+	if hasRange {
+		startNano = time.Unix(startSec, 0).UTC().UnixNano()
+		// Include fractional seconds within endSec to match second-level ts.Unix() <= endSec bounds.
+		endNano = time.Unix(endSec+1, 0).UTC().UnixNano() - 1
+	}
+
 	events := []models.KubernetesEvent{}
 	seenUID := make(map[string]struct{})
+	indexedFound := false
 	err := s.IterateValues(k8sEventIndexPrefix+namespace+":", func(val []byte) error {
+		indexedFound = true
 		var event models.KubernetesEvent
 		if err := json.Unmarshal(val, &event); err != nil || event.Namespace != namespace {
 			return nil
@@ -78,6 +92,18 @@ func (s *Store) ListK8sEvents(namespace string, limit int) ([]models.KubernetesE
 			return nil
 		}
 		seenUID[event.UID] = struct{}{}
+		if hasRange {
+			obsNano := k8sEventTimestampNano(event.LastObservedAt)
+			if obsNano == 0 {
+				return nil
+			}
+			if obsNano < startNano {
+				return ErrStopIteration
+			}
+			if obsNano > endNano {
+				return nil
+			}
+		}
 		events = append(events, event)
 		if limit > 0 && len(events) >= limit {
 			return ErrStopIteration
@@ -87,7 +113,7 @@ func (s *Store) ListK8sEvents(namespace string, limit int) ([]models.KubernetesE
 	if err != nil {
 		return nil, err
 	}
-	if len(events) > 0 {
+	if indexedFound {
 		return events, nil
 	}
 
@@ -97,9 +123,16 @@ func (s *Store) ListK8sEvents(namespace string, limit int) ([]models.KubernetesE
 		if err := json.Unmarshal(val, &event); err != nil {
 			return nil
 		}
-		if event.Namespace == namespace {
-			events = append(events, event)
+		if event.Namespace != namespace {
+			return nil
 		}
+		if hasRange {
+			obsNano := k8sEventTimestampNano(event.LastObservedAt)
+			if obsNano == 0 || obsNano < startNano || obsNano > endNano {
+				return nil
+			}
+		}
+		events = append(events, event)
 		return nil
 	})
 	if err != nil {
@@ -198,9 +231,14 @@ func (s *Store) GetBaselineValue(namespace, service, metric, window string) (flo
 }
 
 func (s *Store) ListBaselines(namespace, service, window string) ([]models.Baseline, error) {
-	prefix := fmt.Sprintf("%s%s:%s:", baselineKeyPrefix, namespace, service)
-	if namespace == "" {
+	var prefix string
+	switch {
+	case namespace == "":
 		prefix = baselineKeyPrefix
+	case service == "":
+		prefix = baselineKeyPrefix + namespace + ":"
+	default:
+		prefix = fmt.Sprintf("%s%s:%s:", baselineKeyPrefix, namespace, service)
 	}
 	data, err := s.List(prefix)
 	if err != nil {
@@ -212,7 +250,10 @@ func (s *Store) ListBaselines(namespace, service, window string) ([]models.Basel
 		if err := json.Unmarshal(raw, &bl); err != nil {
 			continue
 		}
-		if bl.Service != service {
+		if namespace != "" && bl.Namespace != namespace {
+			continue
+		}
+		if service != "" && bl.Service != service {
 			continue
 		}
 		if window != "" && bl.Window != window {

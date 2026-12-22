@@ -228,7 +228,7 @@ func TestEdgeBuilderPreservesVerbatimRPCAndServerAddresses(t *testing.T) {
 			"rpc_method":     "/hipstershop.AdService/GetAds",
 		},
 		Value: []any{1700000000, "2.5"},
-	}}, "gRPC", true, true)
+	}}, "gRPC", true, b.rpcSeriesRates, func(m map[string]string) string { return m["rpc_method"] })
 	edges := b.finalizeEdges(map[string]float64{})
 	if len(edges) != 1 {
 		t.Fatalf("expected 1 edge, got %+v", edges)
@@ -238,5 +238,57 @@ func TestEdgeBuilderPreservesVerbatimRPCAndServerAddresses(t *testing.T) {
 	}
 	if len(edges[0].ServerAddresses) != 1 || edges[0].ServerAddresses[0] != "adservice" {
 		t.Fatalf("expected verbatim serverAddresses [adservice], got %+v", edges[0].ServerAddresses)
+	}
+}
+
+func TestEdgeBuilderHTTPErrorsDBErrorsAndResidualFlowSplit(t *testing.T) {
+	nodeMap := map[string]models.Node{
+		"gateway": {ID: "gateway", Type: "service"},
+		"orders":  {ID: "orders", Type: "service"},
+		"db":      {ID: "db", Type: "service"},
+		"batch-a": {ID: "batch-a", Type: "service"},
+		"batch-b": {ID: "batch-b", Type: "service"},
+	}
+	b := newEdgeBuilder("shop", map[string]string{}, map[string]string{
+		"orders": "HTTP/1.1",
+		"db":     "RESP",
+	}, nodeMap)
+	httpKey := func(m map[string]string) string { return m["http_route"] }
+	b.addClientRates([]rawMetricEntry{{
+		Metric: map[string]string{"k8s_owner_name": "gateway", "server_address": "orders", "http_route": "/buy"},
+		Value:  []any{1, "4.0"},
+	}}, "HTTP/1.1", false, b.httpSeriesRates, httpKey)
+	b.addClientRates([]rawMetricEntry{{
+		Metric: map[string]string{"k8s_owner_name": "orders", "server_address": "db"},
+		Value:  []any{1, "10.0"},
+	}}, "", false, b.dbSeriesRates, nil)
+	b.applyClientErrors([]rawMetricEntry{{
+		Metric: map[string]string{"k8s_owner_name": "gateway", "server_address": "orders", "http_route": "/buy"},
+		Value:  []any{1, "0.25"},
+	}}, "HTTP/1.1", false, b.httpSeriesRates, httpKey)
+	b.applyClientErrors([]rawMetricEntry{{
+		Metric: map[string]string{"k8s_owner_name": "orders", "server_address": "db"},
+		Value:  []any{1, "0.10"},
+	}}, "", false, b.dbSeriesRates, nil)
+
+	// Two unmeasured flows into orders share the residual 6 rps proportionally by bytesRate (1:2 => 2 rps and 4 rps).
+	b.processFlows([]rawMetricEntry{
+		{Metric: map[string]string{"k8s_src_owner_name": "batch-a", "k8s_dst_owner_name": "orders", "k8s_src_namespace": "shop", "k8s_dst_namespace": "shop", "direction": "request"}, Value: []any{1, "100"}},
+		{Metric: map[string]string{"k8s_src_owner_name": "batch-b", "k8s_dst_owner_name": "orders", "k8s_src_namespace": "shop", "k8s_dst_namespace": "shop", "direction": "request"}, Value: []any{1, "200"}},
+	})
+
+	edges := b.finalizeEdges(map[string]float64{"orders": 10.0})
+	byEdge := map[string]models.Edge{}
+	for _, e := range edges {
+		byEdge[e.Source+"->"+e.Target] = e
+	}
+	if byEdge["gateway->orders"].ErrorRate != 0.25 {
+		t.Fatalf("expected HTTP edge error 0.25, got %+v", byEdge["gateway->orders"])
+	}
+	if byEdge["orders->db"].ErrorRate != 0.10 {
+		t.Fatalf("expected DB edge error 0.10, got %+v", byEdge["orders->db"])
+	}
+	if byEdge["batch-a->orders"].Rate != 2.0 || byEdge["batch-b->orders"].Rate != 4.0 {
+		t.Fatalf("expected residual split 2.0 / 4.0, got %v / %v", byEdge["batch-a->orders"].Rate, byEdge["batch-b->orders"].Rate)
 	}
 }

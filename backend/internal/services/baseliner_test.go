@@ -250,6 +250,58 @@ func TestBaselinerFreezesServicesWithActiveRedIncidents(t *testing.T) {
 	}
 }
 
+func TestBaselinerSmoothsZeroBaselineAndSkipsIdleErrorDecay(t *testing.T) {
+	store := storage.NewMemoryStore()
+	defer store.Close()
+
+	// Seed healthy zero error baseline for api and existing 0.12 baseline for idle.
+	_ = store.SaveBaselinesBatch([]models.Baseline{
+		{Namespace: "boutique", Service: "api", Endpoint: "/", Metric: "error_rate", Window: "5m", Value: 0.0},
+		{Namespace: "boutique", Service: "idle", Endpoint: "/", Metric: "error_rate", Window: "5m", Value: 0.12},
+	})
+
+	promStub := &stubMetricsReader{
+		redSnap: prometheus.WorkloadREDSnapshot{
+			RatesOK:  true,
+			ErrorsOK: true,
+			ServerRates: []prometheus.VectorResult{
+				{Metric: map[string]string{"k8s_owner_name": "api"}, Value: []any{1, "10.0"}},
+				{Metric: map[string]string{"k8s_owner_name": "idle"}, Value: []any{1, "0.0"}},
+			},
+			HTTPServerRates: []prometheus.VectorResult{
+				{Metric: map[string]string{"k8s_owner_name": "api"}, Value: []any{1, "10.0"}},
+			},
+			HTTPServerErrors: []prometheus.VectorResult{
+				{Metric: map[string]string{"k8s_owner_name": "api"}, Value: []any{1, "0.5"}},
+				{Metric: map[string]string{"k8s_owner_name": "idle"}, Value: []any{1, "NaN"}},
+			},
+		},
+	}
+
+	b := NewBaseliner(store, promStub)
+	if err := b.CalculateBaselines(context.Background(), "boutique", "5m"); err != nil {
+		t.Fatalf("CalculateBaselines: %v", err)
+	}
+
+	apiErr, err := store.GetBaselineValue("boutique", "api", "error_rate", "5m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// EWMA(0.2) of 0.5 against prior 0.0 = 0.10 (not raw 0.5).
+	if apiErr < 0.099 || apiErr > 0.101 {
+		t.Fatalf("expected api error baseline smoothed to 0.10, got %v", apiErr)
+	}
+
+	idleErr, err := store.GetBaselineValue("boutique", "idle", "error_rate", "5m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Idle service with NaN/0 traffic must keep its prior 0.12 baseline intact.
+	if idleErr != 0.12 {
+		t.Fatalf("expected idle error baseline preserved at 0.12, got %v", idleErr)
+	}
+}
+
 func containsSubstr(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexSubstr(s, sub) >= 0)
 }

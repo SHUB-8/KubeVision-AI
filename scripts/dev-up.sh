@@ -195,7 +195,7 @@ start_frontend_dev() {
     LOG "Vite dev server already running"
   else
     LOG "Starting vite dev server (logs: $RUN_DIR/frontend.log)"
-    VITE_API_TARGET=http://localhost:8090 nohup npm --prefix frontend run dev \
+    VITE_API_TARGET="http://localhost:${PORT:-8090}" nohup npm --prefix frontend run dev \
       > "$RUN_DIR/frontend.log" 2>&1 &
     echo $! > "$RUN_DIR/frontend.pid"
     sleep 2

@@ -42,8 +42,8 @@ func (h *Handlers) GetServices(c *gin.Context) {
 		serviceMap := make(map[string]*models.Service)
 		phaseCounts := make(map[string][3]int)
 		for _, pod := range inv.Pods {
-			// Completed Job pods are terminal and should not count toward live service replicas or readiness.
-			if pod.Status == "Succeeded" {
+			// Completed Job and terminating pods should not count toward live service replicas or readiness.
+			if pod.Status == "Succeeded" || pod.Status == "Terminating" {
 				continue
 			}
 			svcName := k8s.PodWorkloadName(pod)

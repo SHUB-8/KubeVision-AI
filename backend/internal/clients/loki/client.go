@@ -190,6 +190,32 @@ func (c *Client) Health(ctx context.Context) error {
 	return httpclient.ProbeHealth(ctx, c.client, fmt.Sprintf("%s/loki/api/v1/labels?limit=1", c.baseURL), "loki")
 }
 
+type lokiLabelValuesResponse struct {
+	Status string   `json:"status"`
+	Data   []string `json:"data"`
+}
+
+// GetPodLabelValues discovers pod names seen in Loki for namespace during [start, end] (Unix ns).
+func (c *Client) GetPodLabelValues(ctx context.Context, namespace, start, end string) ([]string, error) {
+	params := url.Values{}
+	params.Set("query", fmt.Sprintf(`{kubernetes_namespace_name=%s}`, strconv.Quote(namespace)))
+	if start != "" {
+		params.Set("start", start)
+	}
+	if end != "" {
+		params.Set("end", end)
+	}
+	u := fmt.Sprintf("%s/loki/api/v1/label/kubernetes_pod_name/values?%s", c.baseURL, params.Encode())
+	resp, err := httpclient.GetJSON[lokiLabelValuesResponse](ctx, c.client, u, "Loki pod label values")
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != "success" {
+		return nil, fmt.Errorf("Loki label values status %q", resp.Status)
+	}
+	return resp.Data, nil
+}
+
 // normalizeLogLine unwraps structured log envelopes. Fluent Bit forwards some
 // containers' output as the full record JSON (with embedded kubernetes
 // metadata); the actual message lives in the "log" field.

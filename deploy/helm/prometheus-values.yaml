@@ -2,7 +2,7 @@
 # Installed via: helm upgrade --install prometheus prometheus-community/kube-prometheus-stack -n monitoring -f <this file>
 
 alertmanager:
-  enabled: false   # KubeVision handles alerting (gateway module)
+  enabled: false   # Go Hub runs statistical detection; gateway/alert routing module is planned
 grafana:
   enabled: false   # KubeVision is the dashboard
 

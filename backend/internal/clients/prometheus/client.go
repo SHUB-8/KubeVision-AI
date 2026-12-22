@@ -154,16 +154,34 @@ type VectorResult struct {
 	Value  []any             `json:"value"`
 }
 
-func (v VectorResult) FloatValue() float64 {
-	if len(v.Value) >= 2 {
-		switch val := v.Value[1].(type) {
-		case float64:
-			return FiniteMetricValue(val)
-		case string:
-			if f, err := strconv.ParseFloat(val, 64); err == nil {
-				return FiniteMetricValue(f)
-			}
+// TryFloatValue parses the vector sample and returns (value, true) only when the
+// value is present, numeric, and finite (not NaN or Inf).
+func (v VectorResult) TryFloatValue() (float64, bool) {
+	if len(v.Value) < 2 {
+		return 0, false
+	}
+	var f float64
+	switch val := v.Value[1].(type) {
+	case float64:
+		f = val
+	case string:
+		parsed, err := strconv.ParseFloat(val, 64)
+		if err != nil {
+			return 0, false
 		}
+		f = parsed
+	default:
+		return 0, false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func (v VectorResult) FloatValue() float64 {
+	if f, ok := v.TryFloatValue(); ok {
+		return f
 	}
 	return 0
 }

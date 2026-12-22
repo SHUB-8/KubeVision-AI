@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/kubevision/backend/internal/clients/k8s"
@@ -176,24 +175,10 @@ func (h *Handlers) GetK8sEvents(c *gin.Context) {
 		}
 	}
 
-	events, err := h.store.ListK8sEvents(namespace, limit)
+	events, err := h.store.ListK8sEventsInRange(namespace, limit, startSec, endSec)
 	if err != nil {
 		respondInternalError(c, "list kubernetes events", err)
 		return
-	}
-	if startSec > 0 && endSec > startSec {
-		filtered := make([]models.KubernetesEvent, 0, len(events))
-		for _, ev := range events {
-			ts, parseErr := time.Parse(time.RFC3339, ev.LastObservedAt)
-			if parseErr != nil {
-				continue
-			}
-			sec := ts.Unix()
-			if sec >= startSec && sec <= endSec {
-				filtered = append(filtered, ev)
-			}
-		}
-		events = filtered
 	}
 	c.JSON(http.StatusOK, events)
 }

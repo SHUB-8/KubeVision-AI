@@ -36,6 +36,7 @@ type Handlers struct {
 	detector           *services.Detector
 	langCatalog        *services.LanguageCatalog
 	responseCache      *cache.TTLSingleflight[[]byte]
+	healthCache        *cache.TTLSingleflight[models.HealthResponse]
 }
 
 func isNilInterface(v any) bool {
@@ -312,10 +313,19 @@ func containsNamespace(namespaces []string, target string) bool {
 	return false
 }
 
-func (h *Handlers) GetHealth(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
-	defer cancel()
+const healthProbeCacheTTL = 5 * time.Second
 
+func (h *Handlers) ensureHealthCache() *cache.TTLSingleflight[models.HealthResponse] {
+	if h.healthCache == nil {
+		h.healthCache = cache.NewTTLSingleflight[models.HealthResponse](cache.Options[models.HealthResponse]{
+			MaxEntries:      1,
+			DetachedTimeout: 5 * time.Second,
+		})
+	}
+	return h.healthCache
+}
+
+func (h *Handlers) probeHealth(ctx context.Context) models.HealthResponse {
 	health := models.HealthResponse{Status: "ok"}
 
 	if h.promClient != nil {
@@ -365,6 +375,21 @@ func (h *Handlers) GetHealth(c *gin.Context) {
 		}
 	} else {
 		health.K8s = "not connected"
+	}
+
+	return health
+}
+
+func (h *Handlers) GetHealth(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	health, err := h.ensureHealthCache().GetOrLoad(ctx, "health", healthProbeCacheTTL, func(probeCtx context.Context) (models.HealthResponse, error) {
+		return h.probeHealth(probeCtx), nil
+	})
+	if err != nil {
+		respondInternalError(c, "probe health", err)
+		return
 	}
 
 	statusCode := http.StatusOK

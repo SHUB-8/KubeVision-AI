@@ -76,7 +76,9 @@ type edgeBuilder struct {
 	knownServices   map[string]string
 	edgeMap         map[string]*edgeAccumulator
 	serverLatencies map[string]float64
+	httpSeriesRates map[string]float64
 	rpcSeriesRates  map[string]float64
+	dbSeriesRates   map[string]float64
 	edgeErrNum      map[string]float64
 	edgeFallbackErr map[string]float64
 	seenFlows       map[string]struct{}
@@ -105,7 +107,9 @@ func newEdgeBuilder(
 		knownServices:   knownServices,
 		edgeMap:         make(map[string]*edgeAccumulator),
 		serverLatencies: make(map[string]float64),
+		httpSeriesRates: make(map[string]float64),
 		rpcSeriesRates:  make(map[string]float64),
+		dbSeriesRates:   make(map[string]float64),
 		edgeErrNum:      make(map[string]float64),
 		edgeFallbackErr: make(map[string]float64),
 		seenFlows:       make(map[string]struct{}),
@@ -208,15 +212,19 @@ func sortedMapKeys(m map[string]struct{}) []string {
 	return keys
 }
 
-func (b *edgeBuilder) addClientRates(entries []rawMetricEntry, protocol string, resolveRPC, trackRPCSeries bool) {
+func (b *edgeBuilder) addClientRates(entries []rawMetricEntry, protocol string, resolveRPC bool, seriesRates map[string]float64, seriesSubKey func(map[string]string) string) {
 	for _, r := range entries {
 		src, target, targetNS, ok := b.resolveClientEdge(r, resolveRPC)
 		if !ok {
 			continue
 		}
 		rate := r.FloatValue()
-		if trackRPCSeries {
-			b.rpcSeriesRates[rpcSeriesKey(src, r.Metric["server_address"], targetNS, r.Metric["rpc_method"])] += rate
+		if seriesRates != nil {
+			sub := ""
+			if seriesSubKey != nil {
+				sub = seriesSubKey(r.Metric)
+			}
+			seriesRates[rpcSeriesKey(src, r.Metric["server_address"], targetNS, sub)] += rate
 		}
 		e := b.getOrCreate(src, target, b.namespace, targetNS)
 		recordEdgeIdentifiers(e, r.Metric)
@@ -247,22 +255,26 @@ func (b *edgeBuilder) addClientLatencies(entries []rawMetricEntry, source string
 	}
 }
 
-func (b *edgeBuilder) applyClientErrors(entries []rawMetricEntry) {
+func (b *edgeBuilder) applyClientErrors(entries []rawMetricEntry, defaultProto string, resolveRPC bool, seriesRates map[string]float64, seriesSubKey func(map[string]string) string) {
 	for _, r := range entries {
-		src, target, targetNS, ok := b.resolveClientEdge(r, true)
+		src, target, targetNS, ok := b.resolveClientEdge(r, resolveRPC)
 		if !ok {
 			continue
 		}
-		ratio := r.FloatValue()
-		if ratio <= 0 {
+		ratio, valid := r.TryFloatValue()
+		if !valid || ratio <= 0 {
 			continue
 		}
 		k := b.edgeKey(src, target, b.namespace, targetNS)
 		e := b.getOrCreate(src, target, b.namespace, targetNS)
-		if e.protocol == "" {
-			e.protocol = "gRPC"
+		if e.protocol == "" && defaultProto != "" {
+			e.protocol = defaultProto
 		}
-		if sRate := b.rpcSeriesRates[rpcSeriesKey(src, r.Metric["server_address"], targetNS, r.Metric["rpc_method"])]; sRate > 0 {
+		sub := ""
+		if seriesSubKey != nil {
+			sub = seriesSubKey(r.Metric)
+		}
+		if sRate := seriesRates[rpcSeriesKey(src, r.Metric["server_address"], targetNS, sub)]; sRate > 0 {
 			b.edgeErrNum[k] += ratio * sRate
 		} else if ratio > b.edgeFallbackErr[k] {
 			b.edgeFallbackErr[k] = ratio
@@ -273,16 +285,26 @@ func (b *edgeBuilder) applyClientErrors(entries []rawMetricEntry) {
 func (b *edgeBuilder) applyServerLatencies(entries []rawMetricEntry) {
 	for _, r := range entries {
 		svc := prometheus.MetricServiceName(r.Metric)
-		lat := r.FloatValue()
-		if svc == "" || lat <= 0 {
+		lat, ok := r.TryFloatValue()
+		if svc == "" || !ok || lat <= 0 {
 			continue
 		}
-		if existing, exists := b.serverLatencies[svc]; exists && existing > 0 && lat >= histogramPegBoundary && existing < histogramPegBoundary {
-			continue
+		existing, exists := b.serverLatencies[svc]
+		if exists && existing > 0 {
+			// Prefer non-pegged values; among comparable values keep the higher spike.
+			if lat >= histogramPegBoundary && existing < histogramPegBoundary {
+				continue
+			}
+			if (lat >= histogramPegBoundary) == (existing >= histogramPegBoundary) && lat <= existing {
+				continue
+			}
 		}
 		b.serverLatencies[svc] = lat
 		for _, e := range b.edgeMap {
-			if e.target == svc && (e.targetNamespace == "" || e.targetNamespace == b.namespace) && (e.latencyP95 == 0 || (e.latencyP95 >= histogramPegBoundary && lat < histogramPegBoundary)) {
+			if e.target == svc && (e.targetNamespace == "" || e.targetNamespace == b.namespace) &&
+				(e.latencyP95 == 0 ||
+					(e.latencyP95 >= histogramPegBoundary && lat < histogramPegBoundary) ||
+					((lat < histogramPegBoundary || e.latencyP95 >= histogramPegBoundary) && lat > e.latencyP95)) {
 				e.latencyP95 = lat
 				e.latencySource = models.SourceMetrics
 			}
@@ -333,6 +355,21 @@ func (b *edgeBuilder) buildServerRateMap(entries []rawMetricEntry) map[string]fl
 }
 
 func (b *edgeBuilder) finalizeEdges(srvRateMap map[string]float64) []models.Edge {
+	// Precompute measured inbound rates and unmeasured flow weights per target node
+	// so unmeasured flow edges share only the residual server rate instead of duplicating it.
+	measuredInbound := make(map[string]float64)
+	unmeasuredBytes := make(map[string]float64)
+	unmeasuredCount := make(map[string]int)
+	for _, e := range b.edgeMap {
+		tKey := b.nodeKey(e.target, e.targetNamespace)
+		if e.rate > 0 {
+			measuredInbound[tKey] += e.rate
+		} else {
+			unmeasuredBytes[tKey] += e.bytesRate
+			unmeasuredCount[tKey]++
+		}
+	}
+
 	edges := make([]models.Edge, 0, len(b.edgeMap))
 	for k, e := range b.edgeMap {
 		if errNum := b.edgeErrNum[k]; errNum > 0 && e.rate > 0 {
@@ -342,9 +379,19 @@ func (b *edgeBuilder) finalizeEdges(srvRateMap map[string]float64) []models.Edge
 		}
 		// Estimate from a namespace-aware peer before replacing names with topology node IDs.
 		if e.rate == 0 {
-			if targetRate := srvRateMap[b.nodeKey(e.target, e.targetNamespace)]; targetRate > 0 {
-				e.rate = targetRate
-				e.rateSource = models.SourceEstimated
+			tKey := b.nodeKey(e.target, e.targetNamespace)
+			if targetRate := srvRateMap[tKey]; targetRate > 0 {
+				residual := targetRate - measuredInbound[tKey]
+				if residual > 0 {
+					if totalBytes := unmeasuredBytes[tKey]; totalBytes > 0 {
+						e.rate = residual * (e.bytesRate / totalBytes)
+					} else if count := unmeasuredCount[tKey]; count > 0 {
+						e.rate = residual / float64(count)
+					}
+					if e.rate > 0 {
+						e.rateSource = models.SourceEstimated
+					}
+				}
 			} else if srcRate := srvRateMap[b.nodeKey(e.source, e.sourceNamespace)]; srcRate > 0 {
 				e.rate = srcRate
 				e.rateSource = models.SourceEstimated
@@ -417,10 +464,12 @@ func (s *TopologyService) buildEdges(
 	}
 
 	b := newEdgeBuilder(namespace, ipToService, svcProtocols, nodeMap)
+	httpRouteKey := func(m map[string]string) string { return m["http_route"] }
+	rpcMethodKey := func(m map[string]string) string { return m["rpc_method"] }
 
 	// Layer 1: L7 Outbound Client Metrics (HTTP, gRPC)
-	b.addClientRates(tel.HTTPClientRates, "HTTP/1.1", false, false)
-	b.addClientRates(tel.RPCClientRates, "gRPC", true, true)
+	b.addClientRates(tel.HTTPClientRates, "HTTP/1.1", false, b.httpSeriesRates, httpRouteKey)
+	b.addClientRates(tel.RPCClientRates, "gRPC", true, b.rpcSeriesRates, rpcMethodKey)
 
 	// Layer 2: eBPF Network Flow Metrics (TCP, RESP, DBs, uninstrumented clients)
 	b.processFlows(tel.InboundFlows)
@@ -428,12 +477,14 @@ func (s *TopologyService) buildEdges(
 
 	// Layer 1: DB/cache client metrics (only measured source for datastores;
 	// db_server_* histograms mis-pair operations on persistent connections).
-	b.addClientRates(tel.DBClientRates, "", false, false)
+	b.addClientRates(tel.DBClientRates, "", false, b.dbSeriesRates, nil)
 	b.addClientLatencies(tel.DBClientLatencies, models.SourceClientObserved, false)
 
-	// Client edge latency and error rate
+	// Client edge latency and error rates across RPC, HTTP, and DB
 	b.addClientLatencies(tel.RPCEdgeLatencies, models.SourceMetrics, true)
-	b.applyClientErrors(tel.RPCEdgeErrors)
+	b.applyClientErrors(tel.RPCEdgeErrors, "gRPC", true, b.rpcSeriesRates, rpcMethodKey)
+	b.applyClientErrors(tel.HTTPEdgeErrors, "HTTP/1.1", false, b.httpSeriesRates, httpRouteKey)
+	b.applyClientErrors(tel.DBEdgeErrors, "", false, b.dbSeriesRates, nil)
 
 	// Server latencies (HTTP and gRPC) + server-level client latency fallback
 	b.applyServerLatencies(tel.HTTPServerLatencies)

@@ -115,7 +115,7 @@ Common questions:
   serviceaccount/clusterrole/clusterrolebinding/configmap/service/servicemonitor/daemonset).
   Edit + `kubectl apply -f <file>` (or `./scripts/setup.sh stack`).
 - **Backend env vars** (when running locally): `PORT`, `PROMETHEUS_URL`,
-  `LOKI_URL`, `TEMPO_URL`, `DB_PATH`, `OBSERVED_NAMESPACE` (default `boutique`),
+  `LOKI_URL`, `TEMPO_URL`, `DB_PATH`, `OBSERVED_NAMESPACE` (binary default `default`; dev scripts export `boutique`),
   `OBSERVED_NAMESPACES` (comma-separated namespace allowlist; the selected
   default must be included), `FRONTEND_DIR`. The scripts forward `PORT` and
   `DB_PATH` from your shell if set.
@@ -129,7 +129,9 @@ Common questions:
 - The Warning Events informer upserts on both add and update, retaining the
   latest event state for seven days. An in-cluster Helm deployment must grant
   the backend ServiceAccount `get`, `list`, and `watch` on core `events` in each
-  configured observed namespace.
+  configured observed namespace, plus read access to `nodes`, `namespaces`,
+  `pods`, `services`, `persistentvolumeclaims`, `deployments`, `replicasets`,
+  and discovery `/version`.
 
 The local scripts remain demo/development tooling. A future Helm chart should
 own production defaults, Secret wiring, namespace selection, and scoped Event

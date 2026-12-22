@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { LogEntry } from '../../types/api';
 import { classifyLogLevel, unwrapLogLine } from '../../lib/logs';
 import { Copy, Check } from 'lucide-react';
@@ -22,7 +22,7 @@ const middleEllipsis = (value: string, head = 15, tail = 4): string => {
   return `${value.slice(0, head)}…${value.slice(-tail)}`;
 };
 
-export const LogEntryRow: React.FC<LogEntryRowProps> = ({
+export const LogEntryRow: React.FC<LogEntryRowProps> = React.memo(({
   entry,
   rawMode,
   showK8sMetadata = true,
@@ -38,13 +38,14 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({
     }).catch(() => {});
   };
 
+  const isRaw = Boolean(rawMode);
   const {
     message: displayMessage,
     errorDetail,
     isEmpty: isEmptyLine,
-  } = unwrapLogLine(entry.line, Boolean(rawMode));
+  } = useMemo(() => unwrapLogLine(entry.line, isRaw), [entry.line, isRaw]);
 
-  const level = classifyLogLevel(entry.line, Boolean(rawMode));
+  const level = useMemo(() => classifyLogLevel(entry.line, isRaw), [entry.line, isRaw]);
   const levelBadgeColor =
     level === 'ERROR'
       ? 'text-rose-400 bg-rose-500/10 border-rose-500/30 font-bold'
@@ -55,16 +56,18 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({
           : 'text-cyan-400 bg-cyan-500/10 border-cyan-500/20';
 
   // Format timestamp (nanoseconds to date)
-  let formattedTime = 'Recent';
-  try {
-    const tsNum = Number(entry.timestamp);
-    if (!isNaN(tsNum)) {
-      const ms = tsNum > 1e15 ? tsNum / 1e6 : tsNum;
-      formattedTime = new Date(ms).toLocaleTimeString();
+  const formattedTime = useMemo(() => {
+    try {
+      const tsNum = Number(entry.timestamp);
+      if (!isNaN(tsNum)) {
+        const ms = tsNum > 1e15 ? tsNum / 1e6 : tsNum;
+        return new Date(ms).toLocaleTimeString();
+      }
+    } catch {
+      // fallback
     }
-  } catch {
-    // fallback
-  }
+    return 'Recent';
+  }, [entry.timestamp]);
 
   const podName = entry.labels?.kubernetes_pod_name || entry.labels?.pod || entry.stream || 'pod';
   const podLabel = middleEllipsis(podName);
@@ -129,4 +132,6 @@ export const LogEntryRow: React.FC<LogEntryRowProps> = ({
       </span>
     </div>
   );
-};
+});
+
+LogEntryRow.displayName = 'LogEntryRow';

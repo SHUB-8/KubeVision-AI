@@ -170,6 +170,10 @@ export const Header: React.FC = () => {
       setNsError(`Invalid DNS-1123 namespace "${candidate}"`);
       return;
     }
+    if (clusterNamespaces.length > 0 && !clusterNamespaces.includes(candidate)) {
+      setNsError(`Namespace "${candidate}" is not in observed namespaces`);
+      return;
+    }
     setNsError(null);
     setActiveNamespace(candidate);
     setNsInput('');

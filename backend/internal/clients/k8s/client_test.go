@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kubevision/backend/models"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -220,5 +221,69 @@ func TestGetDeploymentRolloutsAndPodImages(t *testing.T) {
 	}
 	if len(pods) != 1 || len(pods[0].Images) != 1 || pods[0].Images[0] != "repo/checkout:v1.0.1" {
 		t.Fatalf("expected pod image metadata, got %+v", pods)
+	}
+}
+
+func TestGetPodsHealthExtraction(t *testing.T) {
+	now := metav1.Now()
+	cs := fake.NewClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "init-fail", Namespace: "app"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				InitContainerStatuses: []corev1.ContainerStatus{{
+					Name:         "init-db",
+					RestartCount: 4,
+					State:        corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+				}},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "not-ready-cond", Namespace: "app"},
+			Status: corev1.PodStatus{
+				Phase:             corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "app", Ready: true}},
+				Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "terminating-pod", Namespace: "app", DeletionTimestamp: &now, Finalizers: []string{"test"}},
+			Status: corev1.PodStatus{
+				Phase:             corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "app", Ready: true}},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "multi-ctr", Namespace: "app"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "sidecar", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}},
+					{Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+				},
+			},
+		},
+	)
+
+	client := NewClientWithClientset(cs, "k3s")
+	pods, err := client.GetPods(context.Background(), "app")
+	if err != nil {
+		t.Fatalf("GetPods: %v", err)
+	}
+	byName := map[string]models.PodInfo{}
+	for _, p := range pods {
+		byName[p.Name] = p
+	}
+	if p := byName["init-fail"]; p.Ready || p.Restart != 4 || p.WaitingReason != "CrashLoopBackOff" {
+		t.Fatalf("unexpected init-fail: %+v", p)
+	}
+	if p := byName["not-ready-cond"]; p.Ready {
+		t.Fatalf("expected PodReady=False pod to be unready: %+v", p)
+	}
+	if p := byName["terminating-pod"]; p.Status != "Terminating" || p.Ready {
+		t.Fatalf("expected terminating pod status/unready: %+v", p)
+	}
+	if p := byName["multi-ctr"]; p.WaitingReason != "CrashLoopBackOff" {
+		t.Fatalf("expected higher-severity WaitingReason CrashLoopBackOff, got %+v", p)
 	}
 }
